@@ -3,12 +3,13 @@ namespace bloodstack_otel
 // bloodstack-otel: OpenTelemetry-style observability in pure Blood Lang.
 //
 // Traces, metrics, and structured logs with OTLP/JSON payload builders and
-// W3C Trace Context + Baggage propagation. This package performs no I/O:
-// time is explicit (unix nanoseconds supplied by the caller), IDs come
-// from a seeded generator the caller seeds from real entropy, and the
-// caller POSTs the JSON payloads built here to its collector. That keeps
-// every behaviour deterministic and testable without clock, random, or
-// network capabilities.
+// W3C Trace Context + Baggage propagation. This package performs no I/O
+// of its own: time is explicit (unix nanoseconds supplied by the caller)
+// and the caller POSTs the JSON payloads built here to its collector.
+// Trace/span IDs come from a ChaCha20 keystream generator: production
+// constructors draw the 256-bit key from OS entropy through the
+// caller-provided std.sys.Random service (fail-closed), while the seeded
+// constructor stays deterministic for tests and replays.
 
 // ---------- attributes ----------
 
@@ -22,23 +23,33 @@ pub struct Attr {
     pub b: bool
 }
 
+// Constructors sanitise immediately: a sensitive key (authorization,
+// password, user.email, db.statement, ...) never holds its raw value,
+// and string values have credential patterns redacted. The per-signal
+// allowlist is enforced at each signal's ingest point and again at
+// export (constructors cannot know the signal), so a hand-built Attr
+// literal cannot bypass either layer.
 pub fn attr_str(key: str, value: str) -> Attr {
-    Attr { key: key.clone(), kind: 0, s: value.clone(), i: 0, f: 0.0, b: false }
+    sanitize_attr(Attr { key: key.clone(), kind: 0, s: value.clone(), i: 0, f: 0.0, b: false })
 }
 pub fn attr_int(key: str, value: i64) -> Attr {
-    Attr { key: key.clone(), kind: 1, s: "", i: value, f: 0.0, b: false }
+    sanitize_attr(Attr { key: key.clone(), kind: 1, s: "", i: value, f: 0.0, b: false })
 }
 pub fn attr_float(key: str, value: f64) -> Attr {
-    Attr { key: key.clone(), kind: 2, s: "", i: 0, f: value, b: false }
+    sanitize_attr(Attr { key: key.clone(), kind: 2, s: "", i: 0, f: value, b: false })
 }
 pub fn attr_bool(key: str, value: bool) -> Attr {
-    Attr { key: key.clone(), kind: 3, s: "", i: 0, f: 0.0, b: value }
+    sanitize_attr(Attr { key: key.clone(), kind: 3, s: "", i: 0, f: 0.0, b: value })
 }
 
 // Canonical identity of an attribute set, used to key metric points.
 // Order-insensitive for the caller: attributes are sorted by key here
 // via repeated selection (sets are small).
-pub fn attrs_key(attrs: Vec<Attr>) -> str {
+// Length-prefixed encoding: values containing separators can never
+// forge another set's key (no series merging across tenants), and
+// duplicate keys resolve last-wins before keying.
+pub fn attrs_key(input: Vec<Attr>) -> str {
+    let attrs = dedup_attrs(input)
     let used = Vec.new<bool>()
     for _a in attrs { used.push(false) }
     let out = ""
@@ -54,20 +65,26 @@ pub fn attrs_key(attrs: Vec<Attr>) -> str {
         }
         used[best] = true
         let a = attrs[best]
-        if a.kind == 1 { out.push("${a.key}=i:${a.i};") }
-        else if a.kind == 2 { out.push("${a.key}=f:${a.f};") }
-        else if a.kind == 3 { out.push("${a.key}=b:${a.b};") }
-        else { out.push("${a.key}=s:${a.s};") }
+        let v = if a.kind == 1 { "${a.i}" }
+            else if a.kind == 2 { if a.f == 0.0 { "0" } else { "${a.f}" } }
+            else if a.kind == 3 { "${a.b}" }
+            else { a.s.clone() }
+        let tag = if a.kind == 1 { "i" } else if a.kind == 2 { "f" }
+            else if a.kind == 3 { "b" } else { "s" }
+        out.push("${a.key.len()}:${a.key}=${tag}:${v.len()}:${v};")
         n = n + 1
     }
     out
 }
 
+// Last-wins upsert. Keys compare case-insensitively: "http.route"
+// and "HTTP.ROUTE" are one attribute, so a case variant cannot
+// shadow the real key downstream or mint a second metric series.
 pub fn upsert_attr(attrs: Vec<Attr>, attr: Attr) -> Vec<Attr> {
     let out = Vec.new<Attr>()
     let done = false
     for a in attrs {
-        if a.key == attr.key {
+        if ascii_lower(a.key) == ascii_lower(attr.key) {
             if !done { out.push(attr.clone()); done = true }
         } else { out.push(a.clone()) }
     }
@@ -80,9 +97,23 @@ pub fn find_attr(attrs: Vec<Attr>, key: str) -> Option<Attr> {
     .None
 }
 
+pub fn find_attr_ci(attrs: Vec<Attr>, key: str) -> Option<Attr> {
+    for a in attrs {
+        if ascii_lower(a.key) == ascii_lower(key) { return .Some(a.clone()) }
+    }
+    .None
+}
+
 // ---------- JSON primitives (shared by export + log formatting) ----------
 
 pub fn json_escape(s: str) -> str {
+    // Beyond the JSON-required escapes (differential r5): < > & are
+    // \u-escaped so a log body/attribute containing "</script>"
+    // cannot break out when a payload or log_json line is embedded
+    // in an HTML page or inline script (log-viewer XSS), DEL is
+    // escaped, and U+2028/U+2029 (JS line separators) cannot split
+    // a one-line log record in JS-based pipelines. All are still
+    // plain JSON string escapes; collectors decode the same text.
     let buf = std.bytes.Bytes.new()
     let hexd = "0123456789abcdef"
     let i: u64 = 0
@@ -96,7 +127,16 @@ pub fn json_escape(s: str) -> str {
         else if b == 9 { buf.push_str("\\t") }
         else if b == 8 { buf.push_str("\\b") }
         else if b == 12 { buf.push_str("\\f") }
-        else if b < 32 {
+        else if b == 60 { buf.push_str("\\u003c") }
+        else if b == 62 { buf.push_str("\\u003e") }
+        else if b == 38 { buf.push_str("\\u0026") }
+        else if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 128
+            && (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            if s.byte(i + 2) == 168 { buf.push_str("\\u2028") }
+            else { buf.push_str("\\u2029") }
+            i = i + 2
+        }
+        else if b < 32 || b == 127 {
             buf.push_str("\\u00")
             buf.push_byte(hexd.byte((b >> 4).to_u64()))
             buf.push_byte(hexd.byte((b & 15).to_u64()))
@@ -117,7 +157,15 @@ pub fn json_f64(x: f64) -> str {
     "${x}"
 }
 
-pub fn attr_json(a: Attr) -> str {
+// Signal-agnostic export: only the common allowlist keeps values;
+// anything else is redacted. Signal export
+// paths use attr_json_for with that signal's allowlist.
+pub fn attr_json(raw: Attr) -> str {
+    attr_json_for(signal_common(), raw, Vec.new<str>())
+}
+
+pub fn attr_json_for(signal: u64, raw: Attr, caller_entries: Vec<str>) -> str {
+    let a = sanitize_attr_for(signal, raw, caller_entries)
     if a.kind == 1 {
         return "{\"key\":${json_str(a.key)},\"value\":{\"intValue\":\"${a.i}\"}}"
     }
@@ -131,12 +179,20 @@ pub fn attr_json(a: Attr) -> str {
 }
 
 pub fn attrs_json(attrs: Vec<Attr>) -> str {
+    attrs_json_for(signal_common(), attrs, Vec.new<str>())
+}
+
+// Export boundary for one signal: invalid keys dropped, duplicates
+// last-wins, and any key not on the signal allowlist (built-in plus
+// caller entries) redacted — even for hand-built Attr literals.
+pub fn attrs_json_for(signal: u64, attrs: Vec<Attr>, caller_entries: Vec<str>) -> str {
+    let clean = normalize_attrs_for(signal, attrs, max_attrs_per_set(), caller_entries).attrs
     let out = "["
     let i: u64 = 0
     loop {
-        if i >= attrs.len() { break }
+        if i >= clean.len() { break }
         if i > 0 { out.push(",") }
-        out.push(attr_json(attrs[i]))
+        out.push(attr_json_for(signal, clean[i], caller_entries))
         i = i + 1
     }
     out.push("]")
@@ -170,25 +226,235 @@ fn all_zero(s: str) -> bool {
 pub fn valid_trace_id(s: str) -> bool { s.len() == 32 && is_lower_hex(s) && !all_zero(s) }
 pub fn valid_span_id(s: str) -> bool { s.len() == 16 && is_lower_hex(s) && !all_zero(s) }
 
-// Seeded xorshift64* generator. Seed it from real entropy in production
-// (the seed is the caller's responsibility); a fixed seed makes tests
-// and replays deterministic. Never emits an all-zero ID.
+// ChaCha20 keystream ID generator (original 64-bit-nonce variant:
+// 256-bit key, 64-bit counter, 64-bit nonce). Observing emitted IDs
+// does not reveal the key or predict future IDs, unlike the previous
+// xorshift64* whose state was recoverable from its output. The key
+// material decides the real entropy: from_os_entropy /
+// from_entropy_bytes install a full 256-bit key; the seeded
+// constructor expands a 64-bit seed and is for tests/replays only.
 pub struct IdGenerator {
-    pub state: u64
-}
-
-pub fn IdGenerator.new(seed: u64) -> IdGenerator {
-    IdGenerator { state: if seed == 0 { 88172645463325252 } else { seed } }
+    pub key: Vec<u32>
+    pub nonce: Vec<u32>
+    pub counter: u64
+    pub buf: Vec<u64>
+    pub buf_pos: u64
+    // Honest entropy accounting: 256 for entropy constructors, 64 for
+    // the seeded constructor.
+    pub entropy_bits: u64
 }
 
 @overflow(wrap)
+fn splitmix64(seed: u64) -> u64 {
+    let z = (seed ^ (seed >> 30)) * 11400714819323198485
+    let y = (z ^ (z >> 27)) * 14029467366897019727
+    y ^ (y >> 31)
+}
+
+fn generator_from_key(key: Vec<u32>, nonce: Vec<u32>, entropy_bits: u64) -> IdGenerator {
+    IdGenerator {
+        key: key.clone(), nonce: nonce.clone(), counter: 0,
+        buf: Vec.new<u64>(), buf_pos: 0, entropy_bits: entropy_bits,
+    }
+}
+
+// Deterministic seeded constructor for tests and replays. The seed is
+// expanded to a ChaCha key, but the entropy is still only the seed:
+// a fixed or guessable seed (42, a timestamp, a pid) mints
+// predictable, colliding IDs across replicas. Production code uses
+// from_os_entropy (or Tracer.from_os_entropy).
+@overflow(wrap)
+pub fn IdGenerator.new(seed: u64) -> IdGenerator {
+    let key = Vec.new<u32>()
+    let state = if seed == 0 { 88172645463325252 } else { seed }
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let w = splitmix64(state + i * 11400714819323198485)
+        key.push((w & 4294967295).to_u32())
+        key.push((w >> 32).to_u32())
+        i = i + 1
+    }
+    let nonce = Vec.new<u32>()
+    nonce.push(0); nonce.push(0)
+    generator_from_key(key, nonce, 64)
+}
+
+// Checked seeded constructor: refuses zero and weak (< 2^32) seeds,
+// which are brute-forceable even through ChaCha. Prefer
+// from_os_entropy; this exists for callers who already hold a
+// high-entropy 64-bit seed from their own entropy source.
+pub fn IdGenerator.new_checked(seed: u64) -> Option<IdGenerator> {
+    if seed_is_weak(seed) { return .None }
+    .Some(IdGenerator.new(seed))
+}
+
+pub fn seed_is_weak(seed: u64) -> bool { seed < 4294967296 }
+
+// Installs caller-supplied entropy as the ChaCha key. Requires at
+// least 32 bytes (256 bits); bytes 32..40, when present, become the
+// nonce. Fail-closed: short input, an all-zero key, or a single
+// repeated byte (obviously not entropy) return None. The caller is
+// responsible for the bytes actually coming from a CSPRNG/OS entropy
+// — from_os_entropy does that through std.sys.Random.
+pub fn IdGenerator.from_entropy_bytes(bytes: Vec<u8>) -> Option<IdGenerator> {
+    if bytes.len() < 32 { return .None }
+    let all_same = true
+    let any_nonzero = false
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        if bytes[i] != bytes[0] { all_same = false }
+        if bytes[i] != 0 { any_nonzero = true }
+        i = i + 1
+    }
+    if all_same || !any_nonzero { return .None }
+    // Patterned input is not entropy however long it is: a repeated
+    // period (<= 8 bytes), a constant-difference sequence, or fewer
+    // than 8 distinct byte values in the key are refused rather than
+    // labelled 256-bit.
+    let period: u64 = 1
+    loop {
+        if period > 8 { break }
+        let repeats = true
+        let ri: u64 = period
+        loop {
+            if ri >= 32 { break }
+            if bytes[ri] != bytes[ri % period] { repeats = false; break }
+            ri = ri + 1
+        }
+        if repeats { return .None }
+        period = period + 1
+    }
+    let diff = (bytes[1].to_u64() + 256 - bytes[0].to_u64()) % 256
+    let arithmetic = true
+    let ai: u64 = 1
+    loop {
+        if ai >= 32 { break }
+        if (bytes[ai].to_u64() + 256 - bytes[ai - 1].to_u64()) % 256 != diff {
+            arithmetic = false
+            break
+        }
+        ai = ai + 1
+    }
+    if arithmetic { return .None }
+    let distinct: u64 = 0
+    let di: u64 = 0
+    loop {
+        if di >= 32 { break }
+        let seen_before = false
+        let dj: u64 = 0
+        loop {
+            if dj >= di { break }
+            if bytes[dj] == bytes[di] { seen_before = true; break }
+            dj = dj + 1
+        }
+        if !seen_before { distinct = distinct + 1 }
+        di = di + 1
+    }
+    if distinct < 8 { return .None }
+    let key = Vec.new<u32>()
+    let w: u64 = 0
+    loop {
+        if w >= 8 { break }
+        let base = w * 4
+        let word = bytes[base].to_u32()
+            | (bytes[base + 1].to_u32() << 8)
+            | (bytes[base + 2].to_u32() << 16)
+            | (bytes[base + 3].to_u32() << 24)
+        key.push(word)
+        w = w + 1
+    }
+    let nonce = Vec.new<u32>()
+    if bytes.len() >= 40 {
+        nonce.push(bytes[32].to_u32() | (bytes[33].to_u32() << 8)
+            | (bytes[34].to_u32() << 16) | (bytes[35].to_u32() << 24))
+        nonce.push(bytes[36].to_u32() | (bytes[37].to_u32() << 8)
+            | (bytes[38].to_u32() << 16) | (bytes[39].to_u32() << 24))
+    } else {
+        nonce.push(0); nonce.push(0)
+    }
+    .Some(generator_from_key(key, nonce, 256))
+}
+
+// Production constructor: draws 40 bytes (key + nonce) from the
+// caller-provided std.sys.Random service (the Live layer is OS
+// getentropy). Fail-closed: any entropy error or short read returns
+// None — never a predictable fallback generator. The caller's
+// package needs the .Random capability and must provide the layer
+// (provide { std.sys.Random.Live } at the root); this package itself
+// stays caps: [] because the need is caller-passed.
+pub fn IdGenerator.from_os_entropy() -> Option<IdGenerator> needs { std.sys.Random } {
+    let raw = (try std.sys.Random.bytes(40)).ok() ?? Vec.new<u8>()
+    if raw.len() != 40 { return .None }
+    IdGenerator.from_entropy_bytes(raw)
+}
+
+@overflow(wrap)
+fn rotl32(x: u32, n: u32) -> u32 { (x << n) | (x >> (32 - n)) }
+
+@overflow(wrap)
+fn quarter_round(mut st: Vec<u32>, a: u64, b: u64, c: u64, d: u64) {
+    st[a] = st[a] + st[b]; st[d] = rotl32(st[d] ^ st[a], 16)
+    st[c] = st[c] + st[d]; st[b] = rotl32(st[b] ^ st[c], 12)
+    st[a] = st[a] + st[b]; st[d] = rotl32(st[d] ^ st[a], 8)
+    st[c] = st[c] + st[d]; st[b] = rotl32(st[b] ^ st[c], 7)
+}
+
+// One 64-byte ChaCha20 block as 8 little-endian u64 words.
+@overflow(wrap)
+fn chacha20_block(key: Vec<u32>, nonce: Vec<u32>, counter: u64) -> Vec<u64> {
+    let st = Vec.new<u32>()
+    // "expand 32-byte k"
+    st.push(1634760805); st.push(857760878)
+    st.push(2036477234); st.push(1797285236)
+    // Hand-built generators with a short/oversized key or nonce are
+    // zero-padded/truncated instead of panicking on indexing.
+    let ki: u64 = 0
+    loop {
+        if ki >= 8 { break }
+        st.push(if ki < key.len() { key[ki] } else { 0 })
+        ki = ki + 1
+    }
+    st.push((counter & 4294967295).to_u32())
+    st.push((counter >> 32).to_u32())
+    st.push(if nonce.len() > 0 { nonce[0] } else { 0 })
+    st.push(if nonce.len() > 1 { nonce[1] } else { 0 })
+    let work = st.clone()
+    let round: u64 = 0
+    loop {
+        if round >= 10 { break }
+        quarter_round(mut work, 0, 4, 8, 12)
+        quarter_round(mut work, 1, 5, 9, 13)
+        quarter_round(mut work, 2, 6, 10, 14)
+        quarter_round(mut work, 3, 7, 11, 15)
+        quarter_round(mut work, 0, 5, 10, 15)
+        quarter_round(mut work, 1, 6, 11, 12)
+        quarter_round(mut work, 2, 7, 8, 13)
+        quarter_round(mut work, 3, 4, 9, 14)
+        round = round + 1
+    }
+    let out = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        let lo = (work[i * 2] + st[i * 2]).to_u64()
+        let hi = (work[i * 2 + 1] + st[i * 2 + 1]).to_u64()
+        out.push(lo | (hi << 32))
+        i = i + 1
+    }
+    out
+}
+
 priv fn IdGenerator.next_u64(mut g: IdGenerator) -> u64 {
-    let x = g.state
-    x = x ^ (x >> 12)
-    x = x ^ (x << 25)
-    x = x ^ (x >> 27)
-    g.state = x
-    x * 2685821657736338717
+    if g.buf_pos >= g.buf.len() {
+        g.buf = chacha20_block(g.key, g.nonce, g.counter)
+        g.counter = g.counter + 1
+        g.buf_pos = 0
+    }
+    let v = g.buf[g.buf_pos]
+    g.buf_pos = g.buf_pos + 1
+    v
 }
 
 fn hex64(v: u64) -> str {
@@ -231,7 +497,10 @@ pub fn SpanContext.is_valid(c: SpanContext) -> bool {
     valid_trace_id(c.trace_id) && valid_span_id(c.span_id)
 }
 
+// Empty string for an invalid context: a hand-built context with
+// forged IDs must never render a header value.
 pub fn SpanContext.traceparent(c: SpanContext) -> str {
+    if !c.is_valid() { return "" }
     let flags = if c.sampled { "01" } else { "00" }
     "00-${c.trace_id}-${c.span_id}-${flags}"
 }
@@ -239,9 +508,36 @@ pub fn SpanContext.traceparent(c: SpanContext) -> str {
 // Strict W3C traceparent parsing: lowercase hex, version != ff, version
 // 00 has exactly four fields, IDs non-zero, flags two hex digits.
 // Future versions may carry extra fields, which are ignored per spec.
+// Differential r4: no whitespace/control/non-ASCII anywhere in the
+// value (a CRLF smuggled into a future-version extra field is a
+// header-injection differential, even though injection here renders
+// canonically), and no empty fields (trailing/double dashes).
+// Reserved flag bits are ignored per spec: only the sampled LSB
+// is read, so "03"/"ff" are sampled.
 pub fn parse_traceparent(s: str) -> Option<SpanContext> {
-    let parts = s.trim().split("-")
+    // CR/LF/control anywhere in the raw value (even trailing, where
+    // trim would hide it) rejects; only space/tab OWS may pad.
+    let ri: u64 = 0
+    loop {
+        if ri >= s.len() { break }
+        let rb = s.byte(ri)
+        if rb < 32 && rb != 9 { return .None }
+        if rb == 127 { return .None }
+        ri = ri + 1
+    }
+    let value = s.trim()
+    let vi: u64 = 0
+    loop {
+        if vi >= value.len() { break }
+        let b = value.byte(vi)
+        if b <= 32 || b >= 127 { return .None }
+        vi = vi + 1
+    }
+    let parts = value.split("-")
     if parts.len() < 4 { return .None }
+    for part in parts {
+        if part.is_empty() { return .None }
+    }
     let version = parts[0]
     if version.len() != 2 || !is_lower_hex(version) || version == "ff" { return .None }
     if version == "00" && parts.len() != 4 { return .None }
@@ -280,11 +576,13 @@ pub struct SpanEvent {
     pub name: str
     pub time_ns: u64
     pub attrs: Vec<Attr>
+    pub dropped_attrs: u64
 }
 
 pub struct SpanLink {
     pub context: SpanContext
     pub attrs: Vec<Attr>
+    pub dropped_attrs: u64
 }
 
 pub struct Span {
@@ -304,20 +602,53 @@ pub struct Span {
     pub dropped_attrs: u64
     pub dropped_events: u64
     pub dropped_links: u64
+    // Caller allowlist entries copied from the Tracer at creation;
+    // empty for hand-built spans (built-in trace allowlist only).
+    pub allowed_keys: Vec<str>
 }
 
 pub fn max_span_attrs() -> u64 { 128 }
 pub fn max_span_events() -> u64 { 128 }
 pub fn max_span_links() -> u64 { 128 }
+// Cumulative attribute budget across all events and links of one
+// span: 128 events x 128 attrs x 1 KiB values would otherwise make
+// a single span export megabytes, times 4096 buffered spans.
+pub fn max_span_event_link_attrs() -> u64 { 2048 }
+
+fn span_event_link_attr_total(s: Span) -> u64 {
+    let total: u64 = 0
+    for e in s.events { total = total + e.attrs.len() }
+    for l in s.links { total = total + l.attrs.len() }
+    total
+}
+
+fn cap_attrs_to_budget(attrs: Vec<Attr>, budget: u64) -> Vec<Attr> {
+    if attrs.len() <= budget { return attrs.clone() }
+    let out = Vec.new<Attr>()
+    let i: u64 = 0
+    loop {
+        if i >= budget || i >= attrs.len() { break }
+        out.push(attrs[i].clone())
+        i = i + 1
+    }
+    out
+}
 
 pub fn Span.set_attr(mut s: Span, attr: Attr) {
     if !s.recording || s.ended { return }
-    let exists = find_attr(s.attrs, attr.key) is .Some(_)
+    if !valid_attr_key(attr.key)
+        || (attr.kind == 2 && (attr.f != attr.f
+            || attr.f > 1.7976931348623157e308
+            || attr.f < 0.0 - 1.7976931348623157e308)) {
+        s.dropped_attrs = s.dropped_attrs + 1
+        return
+    }
+    let exists = find_attr_ci(s.attrs, attr.key) is .Some(_)
     if !exists && s.attrs.len() >= max_span_attrs() {
         s.dropped_attrs = s.dropped_attrs + 1
         return
     }
-    s.attrs = upsert_attr(s.attrs, attr)
+    s.attrs = upsert_attr(s.attrs, sanitize_attr_for(signal_trace(), attr, s.allowed_keys))
 }
 pub fn Span.set_str(mut s: Span, key: str, value: str) { s.set_attr(attr_str(key, value)) }
 pub fn Span.set_int(mut s: Span, key: str, value: i64) { s.set_attr(attr_int(key, value)) }
@@ -330,7 +661,16 @@ pub fn Span.add_event(mut s: Span, name: str, time_ns: u64, attrs: Vec<Attr>) {
         s.dropped_events = s.dropped_events + 1
         return
     }
-    s.events.push(SpanEvent { name: name.clone(), time_ns: time_ns, attrs: attrs.clone() })
+    let clean = normalize_attrs_for(signal_trace(), attrs, max_attrs_per_set(), s.allowed_keys)
+    let used = span_event_link_attr_total(s)
+    let budget = if used >= max_span_event_link_attrs() { 0 }
+        else { max_span_event_link_attrs() - used }
+    let kept = cap_attrs_to_budget(clean.attrs, budget)
+    let budget_dropped = clean.attrs.len() - kept.len()
+    s.events.push(SpanEvent {
+        name: truncate_str(sanitize_text(name), 256), time_ns: time_ns,
+        attrs: kept, dropped_attrs: clean.dropped + budget_dropped,
+    })
 }
 
 pub fn Span.add_link(mut s: Span, context: SpanContext, attrs: Vec<Attr>) {
@@ -339,15 +679,26 @@ pub fn Span.add_link(mut s: Span, context: SpanContext, attrs: Vec<Attr>) {
         s.dropped_links = s.dropped_links + 1
         return
     }
-    s.links.push(SpanLink { context: context.clone(), attrs: attrs.clone() })
+    let clean = normalize_attrs_for(signal_trace(), attrs, max_attrs_per_set(), s.allowed_keys)
+    let used = span_event_link_attr_total(s)
+    let budget = if used >= max_span_event_link_attrs() { 0 }
+        else { max_span_event_link_attrs() - used }
+    let kept = cap_attrs_to_budget(clean.attrs, budget)
+    let budget_dropped = clean.attrs.len() - kept.len()
+    s.links.push(SpanLink {
+        context: context.clone(), attrs: kept,
+        dropped_attrs: clean.dropped + budget_dropped,
+    })
 }
 
 pub fn Span.set_status(mut s: Span, code: u64, message: str) {
-    if s.ended { return }
+    if s.ended || !s.recording || code > status_error() { return }
     // OK is final per the OTel API spec: later attempts cannot unset it.
     if s.status_code == status_ok() && code != status_ok() { return }
     s.status_code = code
-    s.status_message = if code == status_error() { message.clone() } else { "" }
+    s.status_message = if code == status_error() {
+        truncate_str(sanitize_text(message), max_attr_value_len())
+    } else { "" }
 }
 
 // Records an exception event and marks the span as error.
@@ -375,21 +726,61 @@ pub fn Span.duration_ns(s: Span) -> u64 {
 
 pub struct Resource {
     pub attrs: Vec<Attr>
+    pub dropped_attrs: u64
+    // Caller allowlist entries beyond the built-in resource list.
+    pub allowed_keys: Vec<str>
 }
 
 pub fn Resource.new(service_name: str, service_version: str) -> Resource {
     let attrs = Vec.new<Attr>()
-    attrs.push(attr_str("service.name", service_name))
-    if !service_version.is_empty() {
-        attrs.push(attr_str("service.version", service_version))
+    // Empty/blank service name becomes the OTel default rather than
+    // an empty identity that merges unrelated services downstream.
+    let name = sanitize_text(service_name).trim()
+    attrs.push(attr_str("service.name",
+        if name.is_empty() { "unknown_service" } else { name }))
+    if !service_version.trim().is_empty() {
+        attrs.push(attr_str("service.version", service_version.trim()))
     }
     attrs.push(attr_str("telemetry.sdk.name", "bloodstack-otel"))
     attrs.push(attr_str("telemetry.sdk.language", "blood"))
-    Resource { attrs: attrs }
+    Resource { attrs: attrs, dropped_attrs: 0, allowed_keys: Vec.new<str>() }
+}
+
+// Identity keys fixed at construction (differential r4): a later
+// with_attr — e.g. resource attributes parsed from environment /
+// config — must not overwrite service.name/version or claim a
+// different telemetry SDK. Case variants count too: previously
+// "SERVICE.NAME" upserted over the genuine key with a redacted
+// value. Set identity through Resource.new instead.
+fn reserved_resource_key(key: str) -> bool {
+    let k = ascii_lower(key)
+    k == "service.name" || k == "service.version"
+        || k == "telemetry.sdk.name" || k == "telemetry.sdk.language"
+        || k == "telemetry.sdk.version"
 }
 
 pub fn Resource.with_attr(mut r: Resource, attr: Attr) {
-    r.attrs = upsert_attr(r.attrs, attr)
+    if !valid_attr_key(attr.key) || reserved_resource_key(attr.key) {
+        r.dropped_attrs = r.dropped_attrs + 1
+        return
+    }
+    let exists = find_attr_ci(r.attrs, attr.key) is .Some(_)
+    if !exists && r.attrs.len() >= max_attrs_per_set() {
+        r.dropped_attrs = r.dropped_attrs + 1
+        return
+    }
+    r.attrs = upsert_attr(r.attrs, sanitize_attr_for(signal_resource(), attr, r.allowed_keys))
+}
+
+// Allowlist one extra resource attribute key (exact) or prefix.
+// Returns false for invalid/sensitive entries, which can never be
+// allowlisted. Allowlist BEFORE with_attr for the key to take effect
+// at ingest; export re-checks with the same entries.
+pub fn Resource.allow_attr_key(mut r: Resource, key: str) -> bool {
+    allowlist_add(mut r.allowed_keys, key)
+}
+pub fn Resource.allow_attr_prefix(mut r: Resource, prefix: str) -> bool {
+    allowlist_add_prefix(mut r.allowed_keys, prefix)
 }
 
 pub struct Scope {
@@ -402,73 +793,265 @@ pub struct Tracer {
     pub scope: Scope
     pub ids: IdGenerator
     pub sampler_permille: u64
+    // Ceiling applied to a REMOTE parent's sampled flag: an attacker
+    // sending traceparent "...-01" cannot force 100% recording past
+    // this ratio. Defaults to sampler_permille; raise to 1000 only
+    // for trusted upstreams.
+    pub remote_parent_permille: u64
+    // Recording-span rate limit per wall-clock second (by start_ns).
+    pub max_recording_per_second: u64
+    pub window_start_ns: u64
+    pub window_count: u64
     pub finished: Vec<Span>
+    // Caller allowlist entries for span/event/link attributes,
+    // copied into each span at creation.
+    pub allowed_keys: Vec<str>
     pub dropped: u64
+    pub overflow_dropped: u64
+    pub rate_limited: u64
 }
 
+pub fn max_finished_spans() -> u64 { 4096 }
+pub fn default_max_recording_per_second() -> u64 { 10000 }
+
+fn clamp_permille(n: u64) -> u64 { if n > 1000 { 1000 } else { n } }
+
 // sampler_permille: 0..=1000 root-span sampling ratio (1000 = always).
-// Children follow the parent's sampled flag (parent-based sampling).
+// Local children follow the parent's sampled flag; remote parents are
+// additionally capped by remote_parent_permille (default: the same
+// ratio), and recording is rate-limited per second. The seeded form
+// is deterministic for tests/replays; production uses
+// Tracer.from_os_entropy.
 pub fn Tracer.new(service_name: str, service_version: str, seed: u64, sampler_permille: u64) -> Tracer {
+    let ratio = clamp_permille(sampler_permille)
     Tracer {
         resource: Resource.new(service_name, service_version),
         scope: Scope { name: "bloodstack-otel", version: "0.1.0" },
         ids: IdGenerator.new(seed),
-        sampler_permille: if sampler_permille > 1000 { 1000 } else { sampler_permille },
+        sampler_permille: ratio,
+        remote_parent_permille: ratio,
+        max_recording_per_second: default_max_recording_per_second(),
+        window_start_ns: 18446744073709551615,
+        window_count: 0,
         finished: Vec.new<Span>(),
+        allowed_keys: Vec.new<str>(),
         dropped: 0,
+        overflow_dropped: 0,
+        rate_limited: 0,
     }
 }
 
-fn trace_permille(trace_id: str) -> u64 {
-    // First 32 bits of the trace ID scaled to 0..999, deterministic.
+// Checked seeded constructor: None for a zero/weak (predictable)
+// seed. Prefer from_os_entropy in production.
+pub fn Tracer.new_checked(service_name: str, service_version: str, seed: u64, sampler_permille: u64) -> Option<Tracer> {
+    if seed_is_weak(seed) { return .None }
+    .Some(Tracer.new(service_name, service_version, seed, sampler_permille))
+}
+
+// Production constructor with caller-supplied entropy (>= 32 bytes,
+// see IdGenerator.from_entropy_bytes). None on weak/short entropy.
+pub fn Tracer.from_entropy_bytes(service_name: str, service_version: str, entropy: Vec<u8>, sampler_permille: u64) -> Option<Tracer> {
+    let ids = IdGenerator.from_entropy_bytes(entropy) ?? IdGenerator.new(0)
+    if ids.entropy_bits != 256 { return .None }
+    let t = Tracer.new(service_name, service_version, 1, sampler_permille)
+    t.ids = ids
+    .Some(t)
+}
+
+// Production constructor: 256-bit ChaCha key from OS entropy via the
+// caller-provided std.sys.Random service, fail-closed (None when
+// entropy is unavailable — never a predictable fallback).
+pub fn Tracer.from_os_entropy(service_name: str, service_version: str, sampler_permille: u64) -> Option<Tracer> needs { std.sys.Random } {
+    let ids = IdGenerator.from_os_entropy() ?? IdGenerator.new(0)
+    if ids.entropy_bits != 256 { return .None }
+    let t = Tracer.new(service_name, service_version, 1, sampler_permille)
+    t.ids = ids
+    .Some(t)
+}
+
+// Allowlist one extra span/event/link attribute key (exact) or
+// prefix beyond the built-in trace list. False for invalid/sensitive
+// entries. Applies to spans started after the call.
+pub fn Tracer.allow_attr_key(mut t: Tracer, key: str) -> bool {
+    allowlist_add(mut t.allowed_keys, key)
+}
+pub fn Tracer.allow_attr_prefix(mut t: Tracer, prefix: str) -> bool {
+    allowlist_add_prefix(mut t.allowed_keys, prefix)
+}
+pub fn Tracer.allow_resource_attr_key(mut t: Tracer, key: str) -> bool {
+    t.resource.allow_attr_key(key)
+}
+pub fn Tracer.allow_resource_attr_prefix(mut t: Tracer, prefix: str) -> bool {
+    t.resource.allow_attr_prefix(prefix)
+}
+
+pub fn Tracer.with_remote_parent_permille(mut t: Tracer, permille: u64) {
+    t.remote_parent_permille = clamp_permille(permille)
+}
+
+pub fn Tracer.with_rate_limit(mut t: Tracer, max_per_second: u64) {
+    t.max_recording_per_second = max_per_second
+}
+
+// Keyed sampling bucket. An unkeyed hash of the trace ID lets an
+// attacker grind trace IDs offline into the sampled bucket and
+// defeat remote_parent_permille entirely (every forged traceparent
+// lands under the cap). Mixing in a salt derived from this tracer's
+// ID-generator key — secret for entropy constructors — makes the
+// bucket unpredictable to anyone who does not hold the key, while
+// staying deterministic for a given tracer so a sampled local root
+// and its children agree. Tradeoff: two tracer instances with
+// different keys may disagree on the cap for the same remote trace;
+// the rate limit remains the hard volume bound.
+@overflow(wrap)
+fn sampling_salt(t: Tracer) -> u64 {
+    let acc: u64 = 11400714819323198485
+    let i: u64 = 0
+    loop {
+        if i >= t.ids.key.len() { break }
+        acc = splitmix64(acc ^ t.ids.key[i].to_u64())
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= t.ids.nonce.len() { break }
+        acc = splitmix64(acc ^ (t.ids.nonce[j].to_u64() + 2654435769))
+        j = j + 1
+    }
+    acc
+}
+
+@overflow(wrap)
+fn trace_permille_keyed(trace_id: str, salt: u64) -> u64 {
+    // Full 64 bits of the trace ID, keyed-mixed, multiply-shift
+    // scaled to 0..999 (no modulo bias).
     let v: u64 = 0
     let i: u64 = 0
     loop {
-        if i >= 8 || i >= trace_id.len() { break }
+        if i >= 16 || i >= trace_id.len() { break }
         v = (v << 4) | hex_val(trace_id.byte(i))
         i = i + 1
     }
-    (v % 1000)
+    let mixed = splitmix64(v ^ salt)
+    ((mixed >> 11) * 1000) >> 53
+}
+
+// Admits a recording span under the per-second rate limit. Excess
+// spans become non-recording (and unsampled downstream).
+priv fn Tracer.admit(mut t: Tracer, start_ns: u64) -> bool {
+    if t.max_recording_per_second == 0 {
+        t.rate_limited = t.rate_limited + 1
+        return false
+    }
+    // First call (sentinel window) or a genuinely later second opens
+    // a new window. A backwards start_ns counts against the current
+    // window instead of resetting it, so alternating timestamps
+    // cannot bypass the limit.
+    if t.window_start_ns == 18446744073709551615
+        || (start_ns >= t.window_start_ns
+            && start_ns - t.window_start_ns >= 1000000000) {
+        t.window_start_ns = start_ns
+        t.window_count = 0
+    }
+    if t.window_count >= t.max_recording_per_second {
+        t.rate_limited = t.rate_limited + 1
+        return false
+    }
+    t.window_count = t.window_count + 1
+    true
 }
 
 pub fn Tracer.start_root(mut t: Tracer, name: str, kind: u64, start_ns: u64) -> Span {
     let trace_id = t.ids.next_trace_id()
-    let sampled = trace_permille(trace_id) < t.sampler_permille
+    let sampled = trace_permille_keyed(trace_id, sampling_salt(t)) < t.sampler_permille && t.admit(start_ns)
     let ctx = SpanContext {
         trace_id: trace_id, span_id: t.ids.next_span_id(),
         sampled: sampled, tracestate: "", remote: false,
     }
-    make_span(name, ctx, "", kind, start_ns, sampled)
+    make_span(name, ctx, "", kind, start_ns, sampled, t.allowed_keys)
 }
 
 pub fn Tracer.start_child(mut t: Tracer, parent: SpanContext, name: str, kind: u64, start_ns: u64) -> Span {
     if !parent.is_valid() { return t.start_root(name, kind, start_ns) }
+    // A sampled flag is never trusted outright, remote or not: a
+    // hand-built context with remote=false is indistinguishable from
+    // a genuine local parent, so both are capped by the keyed
+    // bucket. A genuine local root sampled by this tracer already
+    // sits under sampler_permille in the same bucket, so its
+    // children still inherit; trusting an upstream wholesale stays
+    // available via with_remote_parent_permille(1000).
+    let cap = if parent.remote { t.remote_parent_permille }
+        else if t.sampler_permille > t.remote_parent_permille {
+            t.sampler_permille
+        } else { t.remote_parent_permille }
+    let wanted = parent.sampled
+        && trace_permille_keyed(parent.trace_id, sampling_salt(t)) < cap
+    let sampled = wanted && t.admit(start_ns)
     let ctx = SpanContext {
         trace_id: parent.trace_id.clone(), span_id: t.ids.next_span_id(),
-        sampled: parent.sampled, tracestate: parent.tracestate.clone(), remote: false,
+        sampled: sampled, tracestate: clean_tracestate(parent.tracestate), remote: false,
     }
-    make_span(name, ctx, parent.span_id.clone(), kind, start_ns, parent.sampled)
+    make_span(name, ctx, parent.span_id.clone(), kind, start_ns, sampled, t.allowed_keys)
 }
 
-fn make_span(name: str, ctx: SpanContext, parent_span_id: str, kind: u64, start_ns: u64, recording: bool) -> Span {
+fn make_span(name: str, ctx: SpanContext, parent_span_id: str, kind: u64, start_ns: u64, recording: bool, allowed_keys: Vec<str>) -> Span {
     Span {
-        name: name.clone(), context: ctx.clone(), parent_span_id: parent_span_id.clone(),
+        name: truncate_str(sanitize_text(name), 256),
+        context: ctx.clone(), parent_span_id: parent_span_id.clone(),
         kind: if kind >= 1 && kind <= 5 { kind } else { kind_internal() },
         start_ns: start_ns, end_ns: 0, ended: false, recording: recording,
         status_code: status_unset(), status_message: "",
         attrs: Vec.new<Attr>(), events: Vec.new<SpanEvent>(), links: Vec.new<SpanLink>(),
         dropped_attrs: 0, dropped_events: 0, dropped_links: 0,
+        allowed_keys: allowed_keys.clone(),
     }
 }
 
-// Ends (if needed) and queues a recording span for export. Non-sampled
-// spans are counted as dropped and never exported. Returns true when
-// the span was queued.
+// Ends (if needed) and queues a recording span for export, bounded by
+// max_finished_spans: a stalled exporter drops (counted in
+// overflow_dropped) instead of growing memory without limit.
+// Non-sampled spans are counted in dropped and never exported.
+// A span's recording/sampled flags are never trusted outright at
+// finish/requeue (differential r3): a hand-built span with both set
+// must still sit under this tracer's keyed sampling bucket. The
+// cap is the larger of the root ratio and the remote-parent ratio,
+// so every genuine span passes — roots and local children under
+// sampler_permille, trusted-upstream children under
+// remote_parent_permille — while a forged span under a 0 cap is
+// refused. (At cap 1000 the caller explicitly records everything;
+// a hand-built span is then caller trust, still sanitised at
+// export and bounded by the finished buffer.)
+fn Tracer.span_admissible(t: Tracer, s: Span) -> bool {
+    if !s.recording || !s.context.sampled || !s.context.is_valid() {
+        return false
+    }
+    let cap = if t.sampler_permille > t.remote_parent_permille {
+        t.sampler_permille
+    } else { t.remote_parent_permille }
+    trace_permille_keyed(s.context.trace_id, sampling_salt(t)) < cap
+}
+
+// The same span (trace+span ID) may sit in the finished buffer at
+// most once: replaying one span cannot fill the buffer and evict
+// genuine spans via overflow.
+fn Tracer.span_buffered(t: Tracer, s: Span) -> bool {
+    for f in t.finished {
+        if f.context.span_id == s.context.span_id
+            && f.context.trace_id == s.context.trace_id { return true }
+    }
+    false
+}
+
 pub fn Tracer.finish(mut t: Tracer, span: Span, end_ns: u64) -> bool {
     let s = span.clone()
     if !s.ended { let _ = s.end(end_ns) }
-    if !s.recording || !s.context.sampled {
+    if s.end_ns < s.start_ns { s.end_ns = s.start_ns }
+    if !t.span_admissible(s) || t.span_buffered(s) {
         t.dropped = t.dropped + 1
+        return false
+    }
+    if t.finished.len() >= max_finished_spans() {
+        t.overflow_dropped = t.overflow_dropped + 1
         return false
     }
     t.finished.push(s)
@@ -482,4 +1065,39 @@ pub fn Tracer.drain(mut t: Tracer) -> Vec<Span> {
     let out = t.finished.clone()
     t.finished = Vec.new<Span>()
     out
+}
+
+// Two-phase export support: peek a batch without draining, POST it,
+// then ack exactly that many spans. A failed POST loses nothing.
+pub fn Tracer.peek(mut t: Tracer) -> Vec<Span> { t.finished.clone() }
+
+pub fn Tracer.ack(mut t: Tracer, count: u64) -> u64 {
+    let n = if count > t.finished.len() { t.finished.len() } else { count }
+    let rest = Vec.new<Span>()
+    let i: u64 = 0
+    loop {
+        if i >= t.finished.len() { break }
+        if i >= n { rest.push(t.finished[i].clone()) }
+        i = i + 1
+    }
+    t.finished = rest
+    n
+}
+
+// Put a drained batch back after a failed POST (cap still applies).
+pub fn Tracer.requeue(mut t: Tracer, spans: Vec<Span>) -> u64 {
+    let accepted: u64 = 0
+    for s in spans {
+        // Same admissibility as finish: a non-sampled or forged
+        // span cannot re-enter through the retry path.
+        if !t.span_admissible(s) || t.span_buffered(s) {
+            t.dropped = t.dropped + 1
+        } else if t.finished.len() >= max_finished_spans() {
+            t.overflow_dropped = t.overflow_dropped + 1
+        } else {
+            t.finished.push(s.clone())
+            accepted = accepted + 1
+        }
+    }
+    accepted
 }

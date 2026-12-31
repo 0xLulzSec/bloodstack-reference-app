@@ -432,6 +432,26 @@ priv fn json_bool_field(json: str, keys: Vec<str>, key: str) -> Result<Option<bo
     .Ok(v)
 }
 
+// Raw JSON text of one field value, for nested objects (logout
+// events, tokenBinding). The caller re-validates it with
+// json_object_error, so duplicate nested keys are refused too.
+priv fn json_field_raw(json: str, keys: Vec<str>, key: str) -> Result<Option<str>, str> {
+    if !keys.contains(key) { return .Ok(.None) }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let field = (try cur.opt_field(key)).ok() ?? .None
+    if field is .None { return .Err("json field is unreadable: ${key}") }
+    let node = match field { .Some(v) => v, .None => cur }
+    let raw = (try node.raw()).ok()
+    if raw is .None { return .Err("json field is unreadable: ${key}") }
+    let raw_bytes = Vec.new<u8>()
+    for b in raw ?? [] { raw_bytes.push(b) }
+    let text_r = str_of_bytes(raw_bytes)
+    match text_r {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(m) => .Err(m),
+    }
+}
+
 priv fn json_str_array_field(json: str, keys: Vec<str>, key: str) -> Result<Option<Vec<str>>, str> {
     if !keys.contains(key) { return .Ok(.None) }
     let cur = std.json.Cursor.new(bytes_of(json))
@@ -471,7 +491,19 @@ priv fn opt_str(json: str, keys: Vec<str>, key: str) -> Result<str, str> {
 
 // ---------- OAuth 2.0 authorization code + PKCE ----------
 
+// Explicit client type (RFC 6749 section 2.1). The kind is never
+// inferred from whether a secret happens to be present: a
+// confidential client with an empty or short secret is refused
+// instead of silently downgrading to public, and a public client
+// carrying a secret is refused instead of leaking it into a
+// Basic header or body it was never meant for.
+pub enum ClientKind {
+    Public
+    Confidential
+}
+
 pub struct Client {
+    pub kind: ClientKind
     // The expected issuer this client is bound to. Required:
     // begin_auth copies it into PendingAuth so a callback or code
     // exchange for one provider can never be replayed at another
@@ -492,8 +524,12 @@ pub struct Client {
     pub login_hint: str
 }
 
+// A public client: no secret, PKCE is the proof. This is the
+// only kind Client.new builds; confidential clients go through
+// Client.new_confidential so the kind is always a stated choice.
 pub fn Client.new(authorization_endpoint: str, token_endpoint: str, client_id: str, redirect_uri: str) -> Client {
     Client {
+        kind: .Public,
         issuer: "",
         iss_required: false,
         authorization_endpoint: authorization_endpoint.clone(),
@@ -504,6 +540,22 @@ pub fn Client.new(authorization_endpoint: str, token_endpoint: str, client_id: s
         scopes: Vec.new<str>(),
         prompt: "",
         login_hint: "",
+    }
+}
+
+pub fn Client.new_confidential(authorization_endpoint: str, token_endpoint: str, client_id: str, redirect_uri: str, client_secret: str) -> Client {
+    let c = Client.new(authorization_endpoint, token_endpoint, client_id, redirect_uri)
+    c.kind = .Confidential
+    c.client_secret = client_secret.clone()
+    c
+}
+
+// The token-endpoint auth method this client will use, for
+// checking against discovery metadata before any flow starts.
+pub fn client_auth_method(c: Client) -> str {
+    match c.kind {
+        .Public => "none",
+        .Confidential => "client_secret_basic",
     }
 }
 
@@ -551,6 +603,18 @@ priv fn client_error(c: Client) -> str {
     }
     if c.client_secret.len() > 512 || has_control(c.client_secret) {
         return "client_secret is malformed"
+    }
+    match c.kind {
+        .Public => {
+            if !c.client_secret.is_empty() {
+                return "public client must not carry a client_secret"
+            }
+        },
+        .Confidential => {
+            if c.client_secret.len() < 16 {
+                return "confidential client_secret must be at least 16 characters"
+            }
+        },
     }
     e = scope_error(c.scopes)
     if !e.is_empty() { return e }
@@ -603,6 +667,7 @@ pub fn pkce_verify_s256(verifier: str, challenge: str) -> bool {
 }
 
 pub struct PendingAuth {
+    pub kind: ClientKind
     // Issuer, client, and redirect URI the request was begun for.
     // parse_callback checks a presented RFC 9207 iss parameter
     // against issuer, and token_request_pending refuses to exchange
@@ -702,6 +767,7 @@ pub fn begin_auth(c: Client, state_entropy: Vec<u8>, nonce_entropy: Vec<u8>, ver
         url.push(percent_encode(c.login_hint))
     }
     .Ok(PendingAuth {
+        kind: c.kind.clone(),
         issuer: c.issuer.clone(),
         iss_required: c.iss_required,
         client_id: c.client_id.clone(),
@@ -853,7 +919,7 @@ priv fn client_auth(c: Client, body: str) -> (str, str) {
     // Returns (body, authorization header value). A confidential
     // client authenticates with HTTP Basic and keeps its secret out
     // of the body; a public client identifies itself in the body.
-    if c.client_secret.is_empty() {
+    if c.kind is .Public {
         let b = body.clone()
         b.push("&client_id=")
         b.push(form_encode(c.client_id))
@@ -908,7 +974,9 @@ pub fn token_request_pending(c: Client, pending: PendingAuth, code: str) -> Resu
     if pending.issuer.is_empty()
         || !constant_time_eq_str(c.issuer, pending.issuer)
         || c.client_id != pending.client_id
-        || c.redirect_uri != pending.redirect_uri {
+        || c.redirect_uri != pending.redirect_uri
+        || !(c.kind is .Public && pending.kind is .Public)
+            && !(c.kind is .Confidential && pending.kind is .Confidential) {
         return .Err("client does not match the pending request issuer binding")
     }
     token_request(c, code, pending.code_verifier)
@@ -1081,6 +1149,233 @@ pub fn tokens_expired(t: Tokens, now: i64, skew_seconds: i64) -> bool {
     now + skew_seconds >= t.expires_at
 }
 
+// ---------- HTTP response context ----------
+//
+// This package does no I/O, so the fetch contract lives in a
+// type: the caller hands over status, Content-Type, and
+// Cache-Control alongside the body, and the *_http parsers
+// refuse a "successful" body that arrived on an error status, a
+// non-JSON content type, or (for the token endpoint) a cacheable
+// response. A proxy or error page can no longer smuggle tokens
+// past a caller who forgot to check the status line.
+
+pub struct HttpResponseContext {
+    pub status: i64
+    // Normalized media type only, lowercased, parameters stripped
+    // after validation (charset must be utf-8 when present).
+    pub content_type: str
+    pub cache_control: str
+    pub body: str
+}
+
+priv fn trim_spaces(s: str) -> str {
+    let start: u64 = 0
+    loop {
+        if start >= s.len() || s.byte(start) != 32 { break }
+        start = start + 1
+    }
+    let end = s.len()
+    loop {
+        if end <= start || s.byte(end - 1) != 32 { break }
+        end = end - 1
+    }
+    s[start..end].clone()
+}
+
+// Validates and normalizes a Content-Type header value. Empty
+// stays empty (a bodyless response may carry none); a present
+// value must be a well-formed media type whose charset, when
+// stated, is utf-8: JSON in another charset is refused rather
+// than decoded under the wrong assumption.
+priv fn content_type_normalized(value: str) -> Result<str, str> {
+    if value.is_empty() { return .Ok("") }
+    if !valid_header_value(value) {
+        return .Err("content-type header is malformed")
+    }
+    let parts = value.split(";")
+    if parts.len() > 4 { return .Err("content-type header is malformed") }
+    let media = std.text.ascii_lower_str(trim_spaces(parts[0]))
+    let slash = (try media.find("/")).ok()
+    if slash is .None { return .Err("content-type header is malformed") }
+    let si = slash ?? 0
+    if si == 0 || si + 1 >= media.len() {
+        return .Err("content-type header is malformed")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= media.len() { break }
+        let b = media.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 47 || b == 45 || b == 46 || b == 43 || b == 95
+        if !ok { return .Err("content-type header is malformed") }
+        i = i + 1
+    }
+    let pi: u64 = 1
+    loop {
+        if pi >= parts.len() { break }
+        let param = trim_spaces(parts[pi])
+        if param.is_empty() {
+            return .Err("content-type header is malformed")
+        }
+        let lower = std.text.ascii_lower_str(param)
+        if lower.starts_with("charset=") {
+            let charset = trim_spaces(lower[8..lower.len()].clone())
+            if charset != "utf-8" && charset != "\"utf-8\"" {
+                return .Err("content-type charset must be utf-8")
+            }
+        }
+        pi = pi + 1
+    }
+    .Ok(media)
+}
+
+pub fn http_response_context(status: i64, content_type: str, cache_control: str, body: str) -> Result<HttpResponseContext, str> {
+    if status < 100 || status > 599 {
+        return .Err("http status is out of range")
+    }
+    if !cache_control.is_empty() && !valid_header_value(cache_control) {
+        return .Err("cache-control header is malformed")
+    }
+    if body.len() > 262144 { return .Err("http body is too large") }
+    let media_r = content_type_normalized(content_type)
+    let media = match media_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    .Ok(HttpResponseContext {
+        status: status,
+        content_type: media,
+        cache_control: cache_control.clone(),
+        body: body.clone(),
+    })
+}
+
+// Parses Cache-Control directives strictly. Returns the max-age
+// in seconds: 0 for no-store/no-cache, .None when no freshness
+// lifetime is stated. Duplicate or malformed max-age, negative
+// or absurd values, and control bytes are refused; unknown
+// directives are ignored, as HTTP requires.
+pub fn http_cache_max_age(cache_control: str) -> Result<Option<i64>, str> {
+    if cache_control.is_empty() { return .Ok(.None) }
+    if !valid_header_value(cache_control) {
+        return .Err("cache-control header is malformed")
+    }
+    let max_age: Option<i64> = .None
+    let no_store = false
+    for raw_directive in cache_control.split(",") {
+        let directive = std.text.ascii_lower_str(trim_spaces(raw_directive))
+        if directive.is_empty() {
+            return .Err("cache-control header is malformed")
+        }
+        if directive == "no-store" || directive == "no-cache" {
+            no_store = true
+        } else if directive.starts_with("max-age=") {
+            if !(max_age is .None) {
+                return .Err("cache-control has a duplicate max-age")
+            }
+            let value = directive[8..directive.len()].clone()
+            if value.is_empty() || value.len() > 10 {
+                return .Err("cache-control max-age is malformed")
+            }
+            let seconds = std.num.parse_u64(value) ?? 31536001
+            if "${seconds}" != value || seconds > 31536000 {
+                return .Err("cache-control max-age is malformed")
+            }
+            max_age = .Some(seconds.to_i64())
+        } else if directive == "max-age" {
+            return .Err("cache-control max-age is malformed")
+        }
+    }
+    if no_store { return .Ok(.Some(0)) }
+    .Ok(max_age)
+}
+
+priv fn cache_control_has_no_store(cache_control: str) -> bool {
+    for raw_directive in cache_control.split(",") {
+        let directive = std.text.ascii_lower_str(trim_spaces(raw_directive))
+        if directive == "no-store" { return true }
+    }
+    false
+}
+
+priv fn http_json_body_error(ctx: HttpResponseContext) -> str {
+    if ctx.content_type != "application/json" {
+        return "http response content-type must be application/json"
+    }
+    ""
+}
+
+// Sanitized OAuth error code from an error body, or "" when the
+// body is not a JSON error object. The body itself is never
+// reflected into an error message.
+priv fn oauth_error_code(body: str) -> str {
+    if body.is_empty() || body.len() > 16384 { return "" }
+    let e = json_object_error(body, 16384)
+    if !e.is_empty() { return "" }
+    let keys = json_keys(body)
+    let code_r = opt_str(body, keys, "error")
+    let code = match code_r {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    if token_charset_ok(code, 1, 64) { code } else { "" }
+}
+
+// Token response with its HTTP context: status must be 200,
+// content type JSON, and Cache-Control must carry no-store
+// (RFC 6749 section 5.1). An OAuth error body on a 400 is
+// reported by its sanitized code; any other non-200 is a
+// generic failure that reflects nothing from the body.
+pub fn parse_token_response_http(ctx: HttpResponseContext, now: i64, expect_id_token: bool, requested_scopes: Vec<str>) -> Result<Tokens, str> {
+    if ctx.status != 200 {
+        let code = oauth_error_code(ctx.body)
+        if ctx.status == 400 && !code.is_empty()
+            && ctx.content_type == "application/json" {
+            return .Err("token error: ${code}")
+        }
+        return .Err("token endpoint returned http ${ctx.status}")
+    }
+    let e = http_json_body_error(ctx)
+    if !e.is_empty() { return .Err(e) }
+    let age_r = http_cache_max_age(ctx.cache_control)
+    let age = match age_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if age is .None || (age ?? 1) != 0
+        || !cache_control_has_no_store(ctx.cache_control) {
+        return .Err("token response must carry Cache-Control: no-store")
+    }
+    parse_token_response_checked(ctx.body, now, expect_id_token, requested_scopes)
+}
+
+pub fn parse_discovery_http(ctx: HttpResponseContext, expected_issuer: str) -> Result<Discovery, str> {
+    if ctx.status != 200 {
+        return .Err("discovery endpoint returned http ${ctx.status}")
+    }
+    let e = http_json_body_error(ctx)
+    if !e.is_empty() { return .Err(e) }
+    parse_discovery(ctx.body, expected_issuer)
+}
+
+pub fn parse_jwks_http(ctx: HttpResponseContext) -> Result<Vec<Jwk>, str> {
+    if ctx.status != 200 {
+        return .Err("jwks endpoint returned http ${ctx.status}")
+    }
+    let e = http_json_body_error(ctx)
+    if !e.is_empty() { return .Err(e) }
+    parse_jwks(ctx.body)
+}
+
+pub fn parse_userinfo_http(ctx: HttpResponseContext, expected_sub: str) -> Result<UserInfo, str> {
+    if ctx.status != 200 {
+        return .Err("userinfo endpoint returned http ${ctx.status}")
+    }
+    let e = http_json_body_error(ctx)
+    if !e.is_empty() { return .Err(e) }
+    parse_userinfo(ctx.body, expected_sub)
+}
+
 // ---------- OpenID Connect discovery ----------
 
 
@@ -1138,72 +1433,168 @@ priv fn hex_value(s: str) -> u64 {
 // private answers (rebinding) at fetch time. Redirect URIs and
 // WebAuthn origins keep the loopback development exception: the
 // browser, not this server, connects to those.
+priv fn ipv4_octets_public(a: u64, b: u64, c: u64, d: u64) -> bool {
+    if a == 0 || a == 10 || a == 127 || a >= 224 { return false }
+    if a == 169 && b == 254 { return false }
+    if a == 172 && b >= 16 && b <= 31 { return false }
+    if a == 192 && b == 168 { return false }
+    if a == 192 && b == 0 { return false }
+    if a == 192 && b == 88 && c == 99 { return false }
+    if a == 198 && (b == 18 || b == 19 || b == 51) { return false }
+    if a == 203 && b == 0 { return false }
+    if a == 100 && b >= 64 && b <= 127 { return false }
+    true
+}
+
+// Parses an IPv6 literal (no brackets, no embedded IPv4) into
+// its eight 16-bit groups, expanding "::". An empty result
+// means malformed: wrong group count, a stray single colon,
+// or a group that is not 1-4 hex digits.
+priv fn parse_ipv6_groups(host: str) -> Vec<u64> {
+    let empty = Vec.new<u64>()
+    if host.is_empty() || host.contains(".") { return empty }
+    let halves = host.split("::")
+    if halves.len() > 2 { return empty }
+    let left = Vec.new<u64>()
+    let right = Vec.new<u64>()
+    let side: u64 = 0
+    loop {
+        if side >= halves.len() { break }
+        let part = halves[side]
+        if !part.is_empty() {
+            for group in part.split(":") {
+                let v = hex_value(group)
+                if v >= 65536 { return empty }
+                if side == 0 { left.push(v) } else { right.push(v) }
+            }
+        }
+        side = side + 1
+    }
+    let explicit = left.len() + right.len()
+    if halves.len() == 1 {
+        if explicit != 8 { return empty }
+        return left
+    }
+    // "::" must stand for at least one all-zero group.
+    if explicit >= 8 { return empty }
+    let out = Vec.new<u64>()
+    for g in left { out.push(g) }
+    let zeros = 8 - explicit
+    let i: u64 = 0
+    loop {
+        if i >= zeros { break }
+        out.push(0)
+        i = i + 1
+    }
+    for g in right { out.push(g) }
+    out
+}
+
+// True for one label in a numeric IPv4 form some resolver
+// accepts: plain decimal, or 0x-prefixed hex. A host whose
+// every label has this shape is an address, not a name, and
+// must be canonical dotted decimal to be judged at all.
+priv fn numeric_label_form(label: str) -> bool {
+    if label.is_empty() { return false }
+    let start: u64 = 0
+    if label.starts_with("0x") {
+        if label.len() == 2 { return false }
+        start = 2
+    }
+    let i = start
+    loop {
+        if i >= label.len() { break }
+        let b = label.byte(i)
+        let ok = if start == 2 {
+            (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        } else {
+            b >= 48 && b <= 57
+        }
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
 priv fn public_discovery_host_error(url: str) -> str {
     let host = discovery_host(url)
     if host.is_empty() { return "url has no host" }
+    // A trailing root dot does not change what the host is:
+    // "localhost." and "127.0.0.1." classify as their bare form.
+    if host.ends_with(".") {
+        host = host[0..host.len() - 1].clone()
+        if host.is_empty() || host.ends_with(".") {
+            return "url host is malformed"
+        }
+    }
     if host == "localhost" || host.ends_with(".localhost")
         || host.ends_with(".local") || host.ends_with(".internal")
-        || host.ends_with(".home.arpa") {
+        || host.ends_with(".home.arpa") || host.ends_with(".lan") {
         return "discovery host must be a public host"
     }
     if host.contains(":") {
-        // IPv6 literal. Embedded IPv4 (mapped/compatible forms)
-        // and every non-global range are refused.
-        if host.contains(".") { return "discovery host must be a public host" }
-        let i: u64 = 0
-        loop {
-            if i >= host.len() { break }
-            let b = host.byte(i)
-            let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || b == 58
-            if !ok { return "url host is malformed" }
-            i = i + 1
-        }
-        if host.starts_with(":") { return "discovery host must be a public host" }
-        let parts = host.split(":")
-        let first = hex_value(parts[0])
-        if first >= 65536 { return "url host is malformed" }
-        if first >= 65152 && first <= 65215 { return "discovery host must be a public host" }
-        if first >= 64512 && first <= 65023 { return "discovery host must be a public host" }
-        if first >= 65280 { return "discovery host must be a public host" }
-        if first == 8193 && parts.len() > 1 && hex_value(parts[1]) == 3512 {
+        // IPv6 literal, judged on its expanded groups so
+        // compressed spellings of loopback, link-local,
+        // unique-local, NAT64, mapped, and other non-global
+        // forms cannot slip past a prefix check. Embedded
+        // IPv4 spellings are refused outright. Only global
+        // unicast 2000::/3 can be public, and the special
+        // ranges inside it are refused too.
+        let g = parse_ipv6_groups(host)
+        if g.len() != 8 { return "url host is malformed" }
+        if g[0] < 8192 || g[0] > 16383 {
             return "discovery host must be a public host"
+        }
+        if g[0] == 8193 && g[1] == 3512 {
+            return "discovery host must be a public host"
+        }
+        if g[0] == 8193 && g[1] == 0 {
+            return "discovery host must be a public host"
+        }
+        if g[0] == 8193 && g[1] == 2 {
+            return "discovery host must be a public host"
+        }
+        if g[0] == 8193 && g[1] >= 16 && g[1] <= 47 {
+            return "discovery host must be a public host"
+        }
+        if g[0] == 16383 && g[1] < 4096 {
+            return "discovery host must be a public host"
+        }
+        if g[0] == 8194 {
+            // 6to4 embeds the IPv4 it relays to.
+            if !ipv4_octets_public(g[1] / 256, g[1] % 256,
+                    g[2] / 256, g[2] % 256) {
+                return "discovery host must be a public host"
+            }
         }
         return ""
     }
-    // Non-canonical numeric forms some resolvers accept as IPv4
-    // (single integer, hex, short dotted) are refused outright.
-    if host.starts_with("0x") { return "discovery host must be a public host" }
-    let numeric = true
-    let i: u64 = 0
-    loop {
-        if i >= host.len() { break }
-        let b = host.byte(i)
-        if !((b >= 48 && b <= 57) || b == 46) { numeric = false }
-        i = i + 1
-    }
-    if !numeric { return "" }
+    // Numeric forms some resolvers accept as IPv4 (single
+    // integer, hex or octal labels, short dotted, mixed-radix
+    // labels such as 127.0.0.0x1 or 169.254.0xa9.0xfe) are
+    // refused unless they are canonical dotted decimal.
     let parts = host.split(".")
+    let all_numeric = true
+    for part in parts {
+        if !numeric_label_form(part) { all_numeric = false }
+    }
+    if !all_numeric { return "" }
     if parts.len() != 4 { return "discovery host must be a public host" }
     let octets = Vec.new<u64>()
     for part in parts {
-        if part.is_empty() || part.len() > 3 { return "discovery host must be a public host" }
+        if part.len() > 3 { return "discovery host must be a public host" }
         if part.len() > 1 && part.starts_with("0") {
             return "discovery host must be a public host"
         }
         let v = std.num.parse_u64(part) ?? 256
-        if v > 255 || "${v}" != part { return "discovery host must be a public host" }
+        if v > 255 || "${v}" != part {
+            return "discovery host must be a public host"
+        }
         octets.push(v)
     }
-    let a = octets[0]
-    let b = octets[1]
-    if a == 0 || a == 10 || a == 127 || a >= 224 { return "discovery host must be a public host" }
-    if a == 169 && b == 254 { return "discovery host must be a public host" }
-    if a == 172 && b >= 16 && b <= 31 { return "discovery host must be a public host" }
-    if a == 192 && b == 168 { return "discovery host must be a public host" }
-    if a == 192 && b == 0 { return "discovery host must be a public host" }
-    if a == 198 && (b == 18 || b == 19 || b == 51) { return "discovery host must be a public host" }
-    if a == 203 && b == 0 { return "discovery host must be a public host" }
-    if a == 100 && b >= 64 && b <= 127 { return "discovery host must be a public host" }
+    if !ipv4_octets_public(octets[0], octets[1], octets[2], octets[3]) {
+        return "discovery host must be a public host"
+    }
     ""
 }
 
@@ -1234,6 +1625,17 @@ pub struct Discovery {
     pub token_endpoint_auth_methods: Vec<str>
     pub subject_types_supported: Vec<str>
     pub iss_parameter_supported: bool
+    // Revocation auth methods (RFC 7009 / OIDC Discovery). Absent
+    // in the document means the spec default client_secret_basic,
+    // exposed as that value rather than an empty list.
+    pub revocation_endpoint_auth_methods: Vec<str>
+    // Logout support as advertised: front-channel and
+    // back-channel (with or without a session id in the logout
+    // token). Absent means not supported, never assumed.
+    pub frontchannel_logout_supported: bool
+    pub frontchannel_logout_session_supported: bool
+    pub backchannel_logout_supported: bool
+    pub backchannel_logout_session_supported: bool
 }
 
 priv fn discovery_endpoint(json: str, keys: Vec<str>, key: str, required: bool) -> Result<str, str> {
@@ -1385,6 +1787,45 @@ pub fn parse_discovery(json: str, expected_issuer: str) -> Result<Discovery, str
     if !keys.contains("token_endpoint_auth_methods_supported") {
         token_endpoint_auth_methods = ["client_secret_basic"]
     }
+    let revoke_methods_r = discovery_list(json, keys,
+        "revocation_endpoint_auth_methods_supported")
+    let revocation_endpoint_auth_methods = match revoke_methods_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !keys.contains("revocation_endpoint_auth_methods_supported") {
+        revocation_endpoint_auth_methods = ["client_secret_basic"]
+    }
+    let front_r = json_bool_field(json, keys,
+        "frontchannel_logout_supported")
+    let frontchannel_logout_supported = match front_r {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err(m),
+    }
+    let front_session_r = json_bool_field(json, keys,
+        "frontchannel_logout_session_supported")
+    let frontchannel_logout_session_supported = match front_session_r {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err(m),
+    }
+    if frontchannel_logout_session_supported && !frontchannel_logout_supported {
+        return .Err("discovery advertises frontchannel logout sessions without frontchannel logout")
+    }
+    let back_r = json_bool_field(json, keys,
+        "backchannel_logout_supported")
+    let backchannel_logout_supported = match back_r {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err(m),
+    }
+    let back_session_r = json_bool_field(json, keys,
+        "backchannel_logout_session_supported")
+    let backchannel_logout_session_supported = match back_session_r {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err(m),
+    }
+    if backchannel_logout_session_supported && !backchannel_logout_supported {
+        return .Err("discovery advertises backchannel logout sessions without backchannel logout")
+    }
     .Ok(Discovery {
         issuer: issuer,
         authorization_endpoint: authorization_endpoint,
@@ -1399,16 +1840,37 @@ pub fn parse_discovery(json: str, expected_issuer: str) -> Result<Discovery, str
         token_endpoint_auth_methods: token_endpoint_auth_methods,
         subject_types_supported: subject_types_supported,
         iss_parameter_supported: iss_parameter_supported,
+        revocation_endpoint_auth_methods: revocation_endpoint_auth_methods,
+        frontchannel_logout_supported: frontchannel_logout_supported,
+        frontchannel_logout_session_supported: frontchannel_logout_session_supported,
+        backchannel_logout_supported: backchannel_logout_supported,
+        backchannel_logout_session_supported: backchannel_logout_session_supported,
     })
 }
 
-pub fn client_from_discovery(d: Discovery, client_id: str, redirect_uri: str, client_secret: str, scopes: Vec<str>) -> Client {
+// Builds a client from a pinned discovery document. The kind is
+// stated by the caller and checked against the auth methods the
+// provider advertises: a public client needs "none", a
+// confidential client needs "client_secret_basic". A mismatch is
+// refused here, at construction, not discovered mid-flow as a
+// downgrade. The resulting client is fully validated.
+pub fn client_from_discovery(d: Discovery, kind: ClientKind, client_id: str, redirect_uri: str, client_secret: str, scopes: Vec<str>) -> Result<Client, str> {
+    let method = match kind {
+        .Public => "none",
+        .Confidential => "client_secret_basic",
+    }
+    if !d.token_endpoint_auth_methods.contains(method) {
+        return .Err("provider does not advertise the ${method} token endpoint auth method")
+    }
     let c = Client.new(d.authorization_endpoint, d.token_endpoint, client_id, redirect_uri)
+    c.kind = kind.clone()
     c.issuer = d.issuer.clone()
     c.iss_required = d.iss_parameter_supported
     c.client_secret = client_secret.clone()
     c.scopes = scopes.clone()
-    c
+    let e = client_error(c)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(c)
 }
 
 // ---------- JWT verification (HS256, EdDSA, RS256-family, ES256-family) ----------
@@ -1436,6 +1898,17 @@ pub struct Claims {
     // or recovery; a non-boolean value is refused outright.
     pub email_verified: bool
     pub name: str
+    // Left-half hash of the access token / authorization code
+    // (OIDC Core 3.1.3.6 / 3.3.2.11). Empty when absent; when
+    // present they must be checked against the token/code they
+    // arrived with (validate_at_hash / validate_c_hash, or the
+    // *_bound verifiers) or a swapped token goes undetected.
+    pub at_hash: str
+    pub c_hash: str
+    // Session id and token id, for logout correlation and
+    // replay caches. Empty when absent.
+    pub sid: str
+    pub jti: str
     pub raw: str
 }
 
@@ -1444,6 +1917,71 @@ pub struct Claims {
 // alone. Both halves are base64url so the separator is unambiguous.
 pub fn subject_key(claims: Claims) -> str {
     "${b64url_encode(bytes_of(claims.iss))}.${b64url_encode(bytes_of(claims.sub))}"
+}
+
+// The at_hash/c_hash value for a token or code under a JWS alg:
+// base64url of the left half of the hash the alg uses (SHA-256
+// for the 256 family, SHA-384 for 384, SHA-512 for 512 and
+// EdDSA, per OIDC Core 3.1.3.6). Unknown algs are refused.
+pub fn token_hash_claim(alg: str, value: str) -> Result<str, str> {
+    if value.is_empty() || value.len() > 4096 || has_space_or_control(value) {
+        return .Err("token hash input is malformed")
+    }
+    let hash_alg = if alg == "HS256" || alg == "RS256" || alg == "ES256" {
+        "SHA-256"
+    } else if alg == "HS384" || alg == "RS384" || alg == "ES384" {
+        "SHA-384"
+    } else if alg == "HS512" || alg == "RS512" || alg == "ES512"
+        || alg == "EdDSA" {
+        "SHA-512"
+    } else {
+        return .Err("unsupported alg for token hash claim")
+    }
+    let digest = hash_digest(hash_alg, bytes_of(value))
+    .Ok(b64url_encode(bytes_slice(digest, 0, digest.len() / 2)))
+}
+
+priv fn hash_claim_error(claim: str, alg: str, value: str, name: str) -> str {
+    if claim.is_empty() {
+        return "token ${name} is absent"
+    }
+    let expected_r = token_hash_claim(alg, value)
+    let expected = match expected_r {
+        .Ok(v) => v,
+        .Err(m) => return m,
+    }
+    if !constant_time_eq_str(claim, expected) {
+        return "token ${name} does not match"
+    }
+    ""
+}
+
+// Strict: the claim must be present and match this access token.
+pub fn validate_at_hash(claims: Claims, alg: str, access_token: str) -> Result<(), str> {
+    let e = hash_claim_error(claims.at_hash, alg, access_token, "at_hash")
+    if e.is_empty() { .Ok(()) } else { .Err(e) }
+}
+
+// Strict: the claim must be present and match this code.
+pub fn validate_c_hash(claims: Claims, alg: str, code: str) -> Result<(), str> {
+    let e = hash_claim_error(claims.c_hash, alg, code, "c_hash")
+    if e.is_empty() { .Ok(()) } else { .Err(e) }
+}
+
+// Flow check: every hash claim the token carries must match the
+// value it arrived with. A present claim with no corresponding
+// value supplied is refused, so the check cannot be skipped by
+// passing empty strings; an absent claim is fine.
+pub fn check_token_hashes(claims: Claims, alg: str, access_token: str, code: str) -> Result<(), str> {
+    if !claims.at_hash.is_empty() {
+        let e = hash_claim_error(claims.at_hash, alg, access_token, "at_hash")
+        if !e.is_empty() { return .Err(e) }
+    }
+    if !claims.c_hash.is_empty() {
+        let e = hash_claim_error(claims.c_hash, alg, code, "c_hash")
+        if !e.is_empty() { return .Err(e) }
+    }
+    .Ok(())
 }
 
 pub struct UserInfo {
@@ -1517,6 +2055,14 @@ priv struct JwtParts {
 }
 
 priv fn split_jwt(token: str) -> Result<JwtParts, str> {
+    split_jwt_typed(token, false)
+}
+
+// allow_logout_typ is set only by the back-channel logout
+// verifier: a logout token must carry typ logout+jwt, and every
+// other verifier keeps refusing it, so the two token kinds can
+// never be substituted for each other.
+priv fn split_jwt_typed(token: str, allow_logout_typ: bool) -> Result<JwtParts, str> {
     if token.is_empty() || token.len() > 16384 || has_space_or_control(token) {
         return .Err("token is malformed")
     }
@@ -1564,7 +2110,11 @@ priv fn split_jwt(token: str) -> Result<JwtParts, str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    if !typ.is_empty() && std.text.ascii_lower_str(typ) != "jwt" {
+    if allow_logout_typ {
+        if std.text.ascii_lower_str(typ) != "logout+jwt" {
+            return .Err("logout token typ must be logout+jwt")
+        }
+    } else if !typ.is_empty() && std.text.ascii_lower_str(typ) != "jwt" {
         return .Err("token typ must be JWT")
     }
     let kid_r = opt_str(header_json, keys, "kid")
@@ -1772,6 +2322,49 @@ priv fn claims_from_payload(payload_json: str, issuer: str, audience: str, nonce
     if name.len() > 255 || has_control(name) || has_bidi_or_invisible(name) {
         return .Err("token name is malformed")
     }
+    let at_hash_r = opt_str(payload_json, keys, "at_hash")
+    let at_hash = match at_hash_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let c_hash_r = opt_str(payload_json, keys, "c_hash")
+    let c_hash = match c_hash_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    for hash_claim in [at_hash.clone(), c_hash.clone()] {
+        if !hash_claim.is_empty() {
+            let decoded_r = b64url_decode(hash_claim)
+            let decoded = match decoded_r {
+                .Ok(v) => v,
+                .Err(_) => return .Err("token hash claim is malformed"),
+            }
+            if decoded.len() != 16 && decoded.len() != 24
+                && decoded.len() != 32 {
+                return .Err("token hash claim is malformed")
+            }
+        }
+    }
+    if (keys.contains("at_hash") && at_hash.is_empty())
+        || (keys.contains("c_hash") && c_hash.is_empty()) {
+        return .Err("token hash claim is malformed")
+    }
+    let sid_r = opt_str(payload_json, keys, "sid")
+    let sid = match sid_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let jti_r = opt_str(payload_json, keys, "jti")
+    let jti = match jti_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if sid.len() > 255 || has_space_or_control(sid)
+        || (keys.contains("sid") && sid.is_empty())
+        || jti.len() > 255 || has_space_or_control(jti)
+        || (keys.contains("jti") && jti.is_empty()) {
+        return .Err("token sid/jti is malformed")
+    }
     .Ok(Claims {
         iss: iss,
         sub: sub,
@@ -1785,6 +2378,10 @@ priv fn claims_from_payload(payload_json: str, issuer: str, audience: str, nonce
         email: email,
         email_verified: email_verified,
         name: name,
+        at_hash: at_hash,
+        c_hash: c_hash,
+        sid: sid,
+        jti: jti,
         raw: payload_json.clone(),
     })
 }
@@ -1850,6 +2447,23 @@ pub fn verify_id_token_hs256(token: str, secret: Vec<u8>, issuer: str, audience:
     claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
 }
 
+// HS256 ID token plus its at_hash/c_hash binding to the access
+// token and code it arrived with, in one call so the hash check
+// cannot be forgotten as a separate step.
+pub fn verify_id_token_hs256_bound(token: str, secret: Vec<u8>, issuer: str, audience: str, nonce: str, access_token: str, code: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let claims_r = verify_id_token_hs256(token, secret, issuer,
+        audience, nonce, now, leeway_seconds)
+    let claims = match claims_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let e_r = check_token_hashes(claims, "HS256", access_token, code)
+    match e_r {
+        .Ok(_) => .Ok(claims),
+        .Err(m) => .Err(m),
+    }
+}
+
 // Verifies an ID token issued on refresh: no nonce is expected
 // (providers do not repeat it), but the subject must be exactly
 // the subject of the original sign-in, so a refresh can never
@@ -1883,6 +2497,21 @@ pub fn verify_refresh_id_token_hs256(token: str, secret: Vec<u8>, issuer: str, a
         return .Err("refresh id_token subject does not match the original sign-in")
     }
     .Ok(claims)
+}
+
+// Refresh ID token plus at_hash binding to the new access token.
+pub fn verify_refresh_id_token_hs256_bound(token: str, secret: Vec<u8>, issuer: str, audience: str, expected_sub: str, access_token: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let claims_r = verify_refresh_id_token_hs256(token, secret, issuer,
+        audience, expected_sub, now, leeway_seconds)
+    let claims = match claims_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let e_r = check_token_hashes(claims, "HS256", access_token, "")
+    match e_r {
+        .Ok(_) => .Ok(claims),
+        .Err(m) => .Err(m),
+    }
 }
 
 pub fn verify_id_token_eddsa(token: str, public_key: Vec<u8>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
@@ -2227,6 +2856,85 @@ pub fn parse_jwks(json: str) -> Result<Vec<Jwk>, str> {
 // from the token beyond selecting among these verifiers, so an
 // RS256 token can never be checked as HMAC against the RSA modulus
 // or any other key-confusion variant.
+priv fn jwks_signature_error(parts: JwtParts, keys: Vec<Jwk>) -> str {
+    let alg = parts.header.alg
+    let info = jws_alg_info(alg)
+    if alg == "HS256" {
+        return "HS256 is refused for JWKS verification: a public JWKS must not carry symmetric keys"
+}
+    if alg != "EdDSA" && info[0].is_empty() {
+        return "unsupported id_token alg ${alg}"
+}
+    if parts.header.kid.is_empty() {
+        return "token kid is required for JWKS verification"
+}
+    let found = Vec.new<u64>()
+    let ki: u64 = 0
+    loop {
+        if ki >= keys.len() { break }
+        if keys[ki].kid == parts.header.kid { found.push(ki) }
+        ki = ki + 1
+}
+    if found.is_empty() { return "no JWKS key matches the token kid" }
+    if found.len() > 1 { return "JWKS has a duplicate kid" }
+    let key = keys[found[0]]
+    if !key.key_use.is_empty() && key.key_use != "sig" {
+        return "JWKS key is not a signing key"
+}
+    if !key.alg.is_empty() && key.alg != alg {
+        return "JWKS key alg does not match the token alg"
+}
+    let signing_input = bytes_of(parts.signing_input)
+    if alg == "EdDSA" {
+        if key.kty != "OKP" || key.crv != "Ed25519" {
+            return "JWKS key type does not match EdDSA"
+        }
+        let public_r = b64url_decode(key.x)
+        let public_key = match public_r {
+            .Ok(v) => v,
+            .Err(m) => return m,
+        }
+        if !eddsa_signature_ok(parts, public_key) {
+            return "token signature does not verify"
+        }
+} else if info[0] == "RSA" {
+        if key.kty != "RSA" {
+            return "JWKS key type does not match ${alg}"
+        }
+        let modulus_r = b64url_decode(key.n)
+        let modulus = match modulus_r {
+            .Ok(v) => v,
+            .Err(m) => return m,
+        }
+        let exponent_r = b64url_decode(key.e)
+        let exponent = match exponent_r {
+            .Ok(v) => v,
+            .Err(m) => return m,
+        }
+        if !rsa_pkcs1_v15_verify(strip_leading_zeros(modulus), strip_leading_zeros(exponent), info[1], signing_input, parts.signature) {
+            return "token signature does not verify"
+        }
+} else {
+        if key.kty != "EC" || key.crv != info[2] {
+            return "JWKS key type does not match ${alg}"
+        }
+        let x_r = b64url_decode(key.x)
+        let x = match x_r {
+            .Ok(v) => v,
+            .Err(m) => return m,
+        }
+        let y_r = b64url_decode(key.y)
+        let y = match y_r {
+            .Ok(v) => v,
+            .Err(m) => return m,
+        }
+        if !ecdsa_verify(info[2], x, y, info[1], signing_input, parts.signature) {
+            return "token signature does not verify"
+        }
+}
+        ""
+}
+
 pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
     let e = verify_context_error(issuer, audience, nonce, true, now, leeway_seconds)
     if !e.is_empty() { return .Err(e) }
@@ -2235,82 +2943,564 @@ pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: s
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let alg = parts.header.alg
-    let info = jws_alg_info(alg)
-    if alg == "HS256" {
-        return .Err("HS256 is refused for JWKS verification: a public JWKS must not carry symmetric keys")
-    }
-    if alg != "EdDSA" && info[0].is_empty() {
-        return .Err("unsupported id_token alg ${alg}")
-    }
-    if parts.header.kid.is_empty() {
-        return .Err("token kid is required for JWKS verification")
-    }
-    let found = Vec.new<u64>()
-    let ki: u64 = 0
-    loop {
-        if ki >= keys.len() { break }
-        if keys[ki].kid == parts.header.kid { found.push(ki) }
-        ki = ki + 1
-    }
-    if found.is_empty() { return .Err("no JWKS key matches the token kid") }
-    if found.len() > 1 { return .Err("JWKS has a duplicate kid") }
-    let key = keys[found[0]]
-    if !key.key_use.is_empty() && key.key_use != "sig" {
-        return .Err("JWKS key is not a signing key")
-    }
-    if !key.alg.is_empty() && key.alg != alg {
-        return .Err("JWKS key alg does not match the token alg")
-    }
-    let signing_input = bytes_of(parts.signing_input)
-    if alg == "EdDSA" {
-        if key.kty != "OKP" || key.crv != "Ed25519" {
-            return .Err("JWKS key type does not match EdDSA")
-        }
-        let public_r = b64url_decode(key.x)
-        let public_key = match public_r {
-            .Ok(v) => v,
-            .Err(m) => return .Err(m),
-        }
-        if !eddsa_signature_ok(parts, public_key) {
-            return .Err("token signature does not verify")
-        }
-    } else if info[0] == "RSA" {
-        if key.kty != "RSA" {
-            return .Err("JWKS key type does not match ${alg}")
-        }
-        let modulus_r = b64url_decode(key.n)
-        let modulus = match modulus_r {
-            .Ok(v) => v,
-            .Err(m) => return .Err(m),
-        }
-        let exponent_r = b64url_decode(key.e)
-        let exponent = match exponent_r {
-            .Ok(v) => v,
-            .Err(m) => return .Err(m),
-        }
-        if !rsa_pkcs1_v15_verify(strip_leading_zeros(modulus), strip_leading_zeros(exponent), info[1], signing_input, parts.signature) {
-            return .Err("token signature does not verify")
-        }
-    } else {
-        if key.kty != "EC" || key.crv != info[2] {
-            return .Err("JWKS key type does not match ${alg}")
-        }
-        let x_r = b64url_decode(key.x)
-        let x = match x_r {
-            .Ok(v) => v,
-            .Err(m) => return .Err(m),
-        }
-        let y_r = b64url_decode(key.y)
-        let y = match y_r {
-            .Ok(v) => v,
-            .Err(m) => return .Err(m),
-        }
-        if !ecdsa_verify(info[2], x, y, info[1], signing_input, parts.signature) {
-            return .Err("token signature does not verify")
-        }
-    }
+    e = jwks_signature_error(parts, keys)
+    if !e.is_empty() { return .Err(e) }
     claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
+}
+
+// JWKS ID token plus at_hash/c_hash binding, in one call.
+pub fn verify_id_token_jwks_bound(token: str, keys: Vec<Jwk>, issuer: str, audience: str, nonce: str, access_token: str, code: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let header_r = jwt_header(token)
+    let header = match header_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let claims_r = verify_id_token_jwks(token, keys, issuer,
+        audience, nonce, now, leeway_seconds)
+    let claims = match claims_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let e_r = check_token_hashes(claims, header.alg, access_token, code)
+    match e_r {
+        .Ok(_) => .Ok(claims),
+        .Err(m) => .Err(m),
+    }
+}
+
+// ---------- JWKS cache state machine ----------
+//
+// A per-issuer cache the caller persists between verifications.
+// It exists so key rotation works without turning every token
+// with a random kid into a fetch against the provider: a fresh
+// cache is used as-is, an unknown kid triggers at most one
+// refresh per cooldown window (the negative cache), refreshes
+// are single-flight by the same cooldown marker, and stale keys
+// may be used only inside a bounded stale window while a
+// refresh is failing. TTL comes from the response Cache-Control
+// max-age, capped; no-store means the keys are already stale.
+
+pub struct JwksCache {
+    pub issuer: str
+    pub jwks_uri: str
+    pub keys: Vec<Jwk>
+    pub fetched_at: i64
+    pub expires_at: i64
+    // No refresh may start before this time. Set when a refresh
+    // begins (single-flight) and when one fails (backoff), and
+    // it is the unknown-kid negative cache.
+    pub refresh_cooldown_until: i64
+    // Stale-if-error deadline. Zero (or a no-store response)
+    // means stale use is never permitted.
+    pub stale_until: i64
+}
+
+pub enum JwksCacheAction {
+    UseCache
+    Refresh
+    // A refresh is already in flight or recently failed, or this
+    // kid was already unknown inside the cooldown: do not fetch.
+    // For an unknown kid the token fails; for a known kid the
+    // caller may use stale keys inside the stale window.
+    Cooldown
+}
+
+const JWKS_CACHE_DEFAULT_TTL: i64 = 3600
+const JWKS_CACHE_MAX_TTL: i64 = 86400
+const JWKS_REFRESH_COOLDOWN: i64 = 60
+const JWKS_STALE_WINDOW: i64 = 3600
+
+pub fn jwks_cache_new(issuer: str, jwks_uri: str) -> Result<JwksCache, str> {
+    let e = secure_url_error(issuer, false)
+    if !e.is_empty() { return .Err("issuer: ${e}") }
+    e = secure_url_error(jwks_uri, false)
+    if !e.is_empty() { return .Err("jwks_uri: ${e}") }
+    e = public_discovery_host_error(jwks_uri)
+    if !e.is_empty() { return .Err("jwks_uri: ${e}") }
+    .Ok(JwksCache {
+        issuer: issuer.clone(),
+        jwks_uri: jwks_uri.clone(),
+        keys: Vec.new<Jwk>(),
+        fetched_at: 0,
+        expires_at: 0,
+        refresh_cooldown_until: 0,
+        stale_until: 0,
+    })
+}
+
+priv fn jwks_cache_binding_error(cache: JwksCache) -> str {
+    let e = secure_url_error(cache.issuer, false)
+    if !e.is_empty() { return "jwks cache issuer is malformed" }
+    e = secure_url_error(cache.jwks_uri, false)
+    if !e.is_empty() { return "jwks cache uri is malformed" }
+    e = public_discovery_host_error(cache.jwks_uri)
+    if !e.is_empty() { return "jwks cache uri is malformed" }
+    if cache.keys.len() > 32 { return "jwks cache has too many keys" }
+    let i: u64 = 0
+    loop {
+        if i >= cache.keys.len() { break }
+        let key = cache.keys[i]
+        if key.kty == "oct" || !key.k.is_empty() {
+            return "jwks cache must not hold symmetric keys"
+        }
+        if key.kid.len() > 128 || has_space_or_control(key.kid) {
+            return "jwks cache kid is malformed"
+        }
+        if !key.kid.is_empty() {
+            let j = i + 1
+            loop {
+                if j >= cache.keys.len() { break }
+                if cache.keys[j].kid == key.kid {
+                    return "jwks cache has a duplicate kid"
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn jwks_cache_has_kid(cache: JwksCache, kid: str) -> bool {
+    for key in cache.keys {
+        if !kid.is_empty() && key.kid == kid { return true }
+    }
+    false
+}
+
+// Stores freshly fetched keys. cache_control is the response
+// header: max-age becomes the TTL (capped at a day), no-store
+// makes the entry immediately stale with no stale window,
+// and an absent lifetime
+// falls back to one hour. Keys must already have passed
+// parse_jwks; hand-built sets are re-checked for the invariants
+// a cache must never hold (oct material, duplicate kids, caps).
+pub fn jwks_cache_store(cache: JwksCache, keys: Vec<Jwk>, cache_control: str, now: i64) -> Result<JwksCache, str> {
+    let e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    if keys.is_empty() || keys.len() > 32 {
+        return .Err("jwks cache keys are malformed")
+    }
+    let age_r = http_cache_max_age(cache_control)
+    let age = match age_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let ttl = age ?? JWKS_CACHE_DEFAULT_TTL
+    if ttl > JWKS_CACHE_MAX_TTL { ttl = JWKS_CACHE_MAX_TTL }
+    let out = cache.clone()
+    out.keys = keys.clone()
+    out.fetched_at = now
+    out.expires_at = now + ttl
+    // Storing keys must not clear an active refresh cooldown:
+    // that cooldown is the unknown-kid negative cache, and
+    // resetting it here would let each random kid force a
+    // fresh fetch against the provider.
+    if out.refresh_cooldown_until < now {
+        out.refresh_cooldown_until = 0
+    }
+    // no-store keys get no stale window at all; other keys may
+    // be used stale only inside the bounded window past expiry.
+    out.stale_until = if cache_control_has_no_store(cache_control) {
+        now
+    } else {
+        out.expires_at + JWKS_STALE_WINDOW
+    }
+    e = jwks_cache_binding_error(out)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(out)
+}
+
+// What to do for a token naming kid, at time now.
+pub fn jwks_cache_decision(cache: JwksCache, kid: str, now: i64) -> Result<JwksCacheAction, str> {
+    let e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    if kid.is_empty() || kid.len() > 128 || has_space_or_control(kid) {
+        return .Err("token kid is malformed")
+    }
+    e = jwks_cache_binding_error(cache)
+    if !e.is_empty() { return .Err(e) }
+    let known = jwks_cache_has_kid(cache, kid)
+    if known && now < cache.expires_at {
+        return .Ok(.UseCache)
+    }
+    if now < cache.refresh_cooldown_until {
+        return .Ok(.Cooldown)
+    }
+    .Ok(.Refresh)
+}
+
+// Marks a refresh as started: persist the returned cache before
+// fetching so concurrent verifications see Cooldown instead of
+// stampeding the provider (single-flight), and a token with a
+// random kid cannot force more than one fetch per window.
+pub fn jwks_cache_begin_refresh(cache: JwksCache, now: i64) -> Result<JwksCache, str> {
+    let e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    e = jwks_cache_binding_error(cache)
+    if !e.is_empty() { return .Err(e) }
+    if now < cache.refresh_cooldown_until {
+        return .Err("jwks refresh is in cooldown")
+    }
+    let out = cache.clone()
+    out.refresh_cooldown_until = now + JWKS_REFRESH_COOLDOWN
+    .Ok(out)
+}
+
+// Records a failed refresh: keys and expiry are kept (stale use
+// stays bounded by jwks_cache_may_use_stale) and the cooldown
+// backs off the next attempt.
+pub fn jwks_cache_refresh_failed(cache: JwksCache, now: i64) -> Result<JwksCache, str> {
+    let e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    let out = cache.clone()
+    if out.refresh_cooldown_until < now + JWKS_REFRESH_COOLDOWN {
+        out.refresh_cooldown_until = now + JWKS_REFRESH_COOLDOWN
+    }
+    .Ok(out)
+}
+
+// Stale-if-error, bounded: a known kid may verify against stale
+// keys for at most one hour past expiry while refreshes fail.
+// An unknown kid never verifies from cache, stale or not.
+pub fn jwks_cache_may_use_stale(cache: JwksCache, kid: str, now: i64) -> bool {
+    if now_error(now) != "" { return false }
+    if !jwks_cache_has_kid(cache, kid) { return false }
+    cache.stale_until > cache.expires_at && now < cache.stale_until
+}
+
+// Safe cache/file key for a kid: kids are provider-controlled
+// strings and must never become a path segment or URL part.
+pub fn kid_cache_key(kid: str) -> str {
+    b64url_encode(sha256_digest(bytes_of(kid)))
+}
+
+// ---------- logout and revocation ----------
+//
+// RP-initiated logout (end_session_endpoint), back-channel
+// logout tokens, and the revocation response. Deleting only the
+// local cookie leaves the provider session alive and the next
+// sign-in silently succeeds, which on a shared device is a real
+// exposure; these builders/parsers close that half of the flow.
+
+// Builds the end-session redirect URL. id_token_hint and
+// post_logout_redirect_uri may each be empty, but a redirect
+// URI without a state is refused: the return trip must be
+// correlatable to the logout that started it, exactly like the
+// sign-in callback. The caller must have registered the
+// post-logout redirect URI with the provider; this package
+// cannot check that registration.
+pub fn end_session_url(end_session_endpoint: str, c: Client, id_token_hint: str, post_logout_redirect_uri: str, state: str) -> Result<str, str> {
+    let e = secure_url_error(end_session_endpoint, false)
+    if !e.is_empty() { return .Err("end_session_endpoint: ${e}") }
+    e = client_error(c)
+    if !e.is_empty() { return .Err(e) }
+    if !id_token_hint.is_empty() {
+        if id_token_hint.len() > 16384
+            || has_space_or_control(id_token_hint)
+            || id_token_hint.split(".").len() != 3 {
+            return .Err("id_token_hint is malformed")
+        }
+    }
+    if !post_logout_redirect_uri.is_empty() {
+        e = secure_url_error(post_logout_redirect_uri, true)
+        if !e.is_empty() {
+            return .Err("post_logout_redirect_uri: ${e}")
+        }
+        if !token_charset_ok(state, 16, 256) {
+            return .Err("logout state is required with a post-logout redirect uri")
+        }
+    } else if !state.is_empty() && !token_charset_ok(state, 16, 256) {
+        return .Err("logout state is malformed")
+    }
+    let url = end_session_endpoint.clone()
+    url.push("?client_id=")
+    url.push(percent_encode(c.client_id))
+    if !id_token_hint.is_empty() {
+        url.push("&id_token_hint=")
+        url.push(percent_encode(id_token_hint))
+    }
+    if !post_logout_redirect_uri.is_empty() {
+        url.push("&post_logout_redirect_uri=")
+        url.push(percent_encode(post_logout_redirect_uri))
+    }
+    if !state.is_empty() {
+        url.push("&state=")
+        url.push(percent_encode(state))
+    }
+    .Ok(url)
+}
+
+// Validates the post-logout redirect back: the state must match
+// the one sent, in constant time, and a provider error is
+// reported by sanitized code only. Returns the state.
+pub fn parse_post_logout_callback(query_or_url: str, expected_state: str) -> Result<str, str> {
+    if !token_charset_ok(expected_state, 16, 256) {
+        return .Err("expected logout state is malformed")
+    }
+    if query_or_url.contains(";") {
+        return .Err("logout callback query must not contain semicolons")
+    }
+    let query = query_or_url.clone()
+    let qmark = (try query.find("?")).ok()
+    if qmark is .Some(idx) {
+        query = query[idx + 1..query.len()].clone()
+    }
+    let hash = (try query.find("#")).ok()
+    if hash is .Some(idx) {
+        query = query[0..idx].clone()
+    }
+    let params_r = parse_params(query)
+    let params = match params_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let state = params.lookup("state") ?? ""
+    if state.is_empty() || !constant_time_eq_str(state, expected_state) {
+        return .Err("logout state does not match")
+    }
+    let err_code = params.lookup("error") ?? ""
+    if !err_code.is_empty() {
+        if token_charset_ok(err_code, 1, 64) {
+            return .Err("logout error: ${err_code}")
+        }
+        return .Err("logout error")
+    }
+    .Ok(state)
+}
+
+// Parses a token revocation response (RFC 7009 section 2.2):
+// success is exactly HTTP 200, with an empty body or a JSON
+// object carrying no error. A 400/401 OAuth error is reported
+// by sanitized code; anything else -- including a 200 whose
+// body carries an error, or a success-looking body on an error
+// status -- is a failure, never read as "revoked".
+pub fn parse_revocation_response(ctx: HttpResponseContext) -> Result<(), str> {
+    if ctx.status == 200 {
+        if ctx.body.is_empty() { return .Ok(()) }
+        if ctx.content_type != "application/json" {
+            return .Err("revocation response content-type must be application/json")
+        }
+        let e = json_object_error(ctx.body, 16384)
+        if !e.is_empty() { return .Err("revocation response: ${e}") }
+        let code = oauth_error_code(ctx.body)
+        if !code.is_empty() {
+            return .Err("revocation error: ${code}")
+        }
+        let keys = json_keys(ctx.body)
+        if keys.contains("error") {
+            return .Err("revocation error")
+        }
+        return .Ok(())
+    }
+    if ctx.status == 400 || ctx.status == 401 {
+        let code = oauth_error_code(ctx.body)
+        if !code.is_empty() && ctx.content_type == "application/json" {
+            return .Err("revocation error: ${code}")
+        }
+        return .Err("revocation failed with http ${ctx.status}")
+    }
+    .Err("revocation failed with http ${ctx.status}")
+}
+
+// Parses the provider's back-channel logout POST: form-encoded,
+// exactly one logout_token parameter, nothing else. Returns the
+// token for verify_backchannel_logout_token_*; the caller must
+// answer 200 only after verification and session deletion.
+pub fn parse_backchannel_logout_request(content_type: str, body: str) -> Result<str, str> {
+    let media_r = content_type_normalized(content_type)
+    let media = match media_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if media != "application/x-www-form-urlencoded" {
+        return .Err("backchannel logout content-type must be application/x-www-form-urlencoded")
+    }
+    if body.len() > 32768 { return .Err("backchannel logout body is too large") }
+    if body.contains("&") || body.contains(";") {
+        return .Err("backchannel logout body must carry only logout_token")
+    }
+    let params_r = parse_params(body)
+    let params = match params_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let token = params.lookup("logout_token") ?? ""
+    if token.is_empty() || token.len() > 16384
+        || has_space_or_control(token) {
+        return .Err("logout_token is malformed")
+    }
+    .Ok(token)
+}
+
+pub struct LogoutToken {
+    pub iss: str
+    // At least one of sub/sid is present; both may be. Delete
+    // every session matching the pair the provider named, and
+    // record jti until exp so a replayed token is refused by
+    // the caller's replay cache.
+    pub sub: str
+    pub sid: str
+    pub aud: Vec<str>
+    pub exp: i64
+    pub iat: i64
+    pub jti: str
+    pub raw: str
+}
+
+priv fn logout_claims_from_payload(payload_json: str, issuer: str, audience: str, now: i64, leeway: i64) -> Result<LogoutToken, str> {
+    let e = json_object_error(payload_json, 16384)
+    if !e.is_empty() { return .Err("logout token payload: ${e}") }
+    let keys = json_keys(payload_json)
+    // A logout token must never carry a nonce: that is what
+    // separates it from an ID token replayed at this endpoint.
+    if keys.contains("nonce") {
+        return .Err("logout token must not carry a nonce")
+    }
+    let iss_r = req_str(payload_json, keys, "iss")
+    let iss = match iss_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if iss != issuer { return .Err("logout token issuer does not match") }
+    if !keys.contains("aud") { return .Err("json field is absent: aud") }
+    let aud = Vec.new<str>()
+    let aud_str_r = json_str_field(payload_json, keys, "aud", false)
+    let aud_str: Option<str> = match aud_str_r {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if aud_str is .Some(single) {
+        aud.push(single)
+    } else {
+        let aud_arr_r = json_str_array_field(payload_json, keys, "aud")
+        let aud_arr = match aud_arr_r {
+            .Ok(v) => v ?? Vec.new<str>(),
+            .Err(m) => return .Err(m),
+        }
+        for entry in aud_arr { aud.push(entry.clone()) }
+    }
+    if aud.is_empty() || aud.len() > 16 || !aud.contains(audience) {
+        return .Err("logout token audience does not match")
+    }
+    let exp_r = json_i64_field(payload_json, keys, "exp", true)
+    let exp = match exp_r {
+        .Ok(v) => v ?? 0,
+        .Err(m) => return .Err(m),
+    }
+    let iat_r = json_i64_field(payload_json, keys, "iat", true)
+    let iat = match iat_r {
+        .Ok(v) => v ?? 0,
+        .Err(m) => return .Err(m),
+    }
+    if exp <= 0 || iat <= 0 || exp <= iat || exp - iat > 3600 {
+        return .Err("logout token times are malformed")
+    }
+    if now > exp + leeway { return .Err("logout token has expired") }
+    if iat > now + leeway {
+        return .Err("logout token was issued in the future")
+    }
+    let jti_r = req_str(payload_json, keys, "jti")
+    let jti = match jti_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if jti.is_empty() || jti.len() > 255 || has_space_or_control(jti) {
+        return .Err("logout token jti is malformed")
+    }
+    let sub_r = opt_str(payload_json, keys, "sub")
+    let sub = match sub_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let sid_r = opt_str(payload_json, keys, "sid")
+    let sid = match sid_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if sub.is_empty() && sid.is_empty() {
+        return .Err("logout token must carry sub or sid")
+    }
+    if sub.len() > 255 || has_control(sub) || has_bidi_or_invisible(sub)
+        || (keys.contains("sub") && sub.is_empty())
+        || sid.len() > 255 || has_space_or_control(sid)
+        || (keys.contains("sid") && sid.is_empty()) {
+        return .Err("logout token sub/sid is malformed")
+    }
+    // events must be an object naming the back-channel logout
+    // event, whose value is itself an object (usually empty).
+    let events_r = json_field_raw(payload_json, keys, "events")
+    let events_raw = match events_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if events_raw is .None {
+        return .Err("logout token events claim is absent")
+    }
+    let events_json = events_raw ?? ""
+    e = json_object_error(events_json, 4096)
+    if !e.is_empty() { return .Err("logout token events: ${e}") }
+    let event_keys = json_keys(events_json)
+    let event_name = "http://schemas.openid.net/event/backchannel-logout"
+    if !event_keys.contains(event_name) {
+        return .Err("logout token events claim does not name backchannel logout")
+    }
+    let member_r = json_field_raw(events_json, event_keys, event_name)
+    let member_raw = match member_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let member_json = member_raw ?? ""
+    e = json_object_error(member_json, 1024)
+    if !e.is_empty() {
+        return .Err("logout token backchannel event value must be an object")
+    }
+    .Ok(LogoutToken {
+        iss: iss,
+        sub: sub,
+        sid: sid,
+        aud: aud,
+        exp: exp,
+        iat: iat,
+        jti: jti,
+        raw: payload_json.clone(),
+    })
+}
+
+// Verifies a back-channel logout token against a JWKS. The typ
+// must be logout+jwt, the events claim must name the
+// back-channel logout event, nonce must be absent, and sub
+// and/or sid identify the session(s) to delete.
+pub fn verify_backchannel_logout_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: str, now: i64, leeway_seconds: i64) -> Result<LogoutToken, str> {
+    let e = verify_context_error(issuer, audience, "", false, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt_typed(token, true)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    e = jwks_signature_error(parts, keys)
+    if !e.is_empty() { return .Err(e) }
+    logout_claims_from_payload(parts.payload_json, issuer, audience, now, leeway_seconds)
+}
+
+pub fn verify_backchannel_logout_token_hs256(token: str, secret: Vec<u8>, issuer: str, audience: str, now: i64, leeway_seconds: i64) -> Result<LogoutToken, str> {
+    let e = verify_context_error(issuer, audience, "", false, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    e = key_error(secret)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt_typed(token, true)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if parts.header.alg != "HS256" {
+        return .Err("unsupported logout token alg: this verifier accepts HS256 only")
+    }
+    if !hs256_signature_ok(parts, secret) {
+        return .Err("logout token signature does not verify")
+    }
+    logout_claims_from_payload(parts.payload_json, issuer, audience, now, leeway_seconds)
 }
 
 // ---------- canonical session + CSRF primitives (v1) ----------
@@ -2370,14 +3560,20 @@ pub fn create_session(key: Vec<u8>, cookie_name: str, subject: str, data: str, e
     if subject.is_empty() || subject.len() > 255 || has_control(subject) {
         return .Err("session subject is malformed")
     }
-    if data.len() > 2048 || has_control(data) {
+    if data.len() > 1900 || has_control(data) {
         return .Err("session data is malformed")
     }
     let session_id = b64url_encode(entropy)
     let payload = "1\n${now}\n${now + ttl_seconds}\n${session_id}\n${b64url_encode(bytes_of(subject))}\n${b64url_encode(bytes_of(data))}"
     let payload_b64 = b64url_encode(bytes_of(payload))
     let mac = session_mac(key, cookie_name, payload_b64)
-    .Ok("v1.${payload_b64}.${b64url_encode(mac)}")
+    let value = "v1.${payload_b64}.${b64url_encode(mac)}"
+    // The subject/data/entropy caps above are sized so the
+    // double-base64url wire value always fits the 4096-byte
+    // cookie budget verify_session enforces; this guard keeps
+    // that invariant explicit if a cap ever changes.
+    if value.len() > 4096 { return .Err("session value is too long") }
+    .Ok(value)
 }
 
 pub fn create_session_random(key: Vec<u8>, cookie_name: str, subject: str, data: str, now: i64, ttl_seconds: i64) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
@@ -2459,7 +3655,7 @@ priv fn verify_session_with_key(key: Vec<u8>, cookie_name: str, value: str, now:
     if subject.is_empty() || subject.len() > 255 || has_control(subject) {
         return .Err("session subject is malformed")
     }
-    if data.len() > 2048 || has_control(data) {
+    if data.len() > 1900 || has_control(data) {
         return .Err("session data is malformed")
     }
     if issued_at <= 0 || expires_at <= issued_at || expires_at - issued_at > 2592000 {

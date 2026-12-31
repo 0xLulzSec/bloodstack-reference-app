@@ -13,7 +13,13 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sy
     let anon_cookie = home.set_cookie.split(";")[0].clone()
     let login_parts = home.body.split("name=\"csrf\" value=\"")
     let login_csrf = if login_parts.len() > 1 { login_parts[1].split("\"")[0].clone() } else { "" }
+    // As a browser adapter delivers it: Origin/Host/Sec-Fetch-Site
+    // copied verbatim (state-changing requests without any of
+    // them fail closed).
     let login_req = request("POST", "/login", "en-US", anon_cookie)
+    login_req.origin = "https://notes.example.com"
+    login_req.host = "notes.example.com"
+    login_req.sec_fetch_site = "same-origin"
     login_req.form.insert("csrf", login_csrf)
     login_req.form.insert("email", "ana@example.com")
     login_req.form.insert("password", "correct horse battery staple")
@@ -27,6 +33,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sy
     let csrf = if parts.len() > 1 { parts[1].split("\"")[0].clone() } else { "" }
 
     let note_req = request("POST", "/notes", "en-US", cookie)
+    note_req.origin = "https://notes.example.com"
+    note_req.host = "notes.example.com"
+    note_req.sec_fetch_site = "same-origin"
     note_req.form.insert("csrf", csrf)
     note_req.form.insert("title", "Ship the reference app")
     let note = handle(mut app, note_req)?

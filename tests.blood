@@ -9,9 +9,22 @@ fn restart_app() -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malfor
     test_app()?
 }
 
+// A state-changing request as a real browser adapter delivers
+// it: Origin, Host, and Sec-Fetch-Site copied verbatim. Plain
+// browser_request("POST", ...) carries no transport metadata at all and
+// must fail closed (r6); tests that probe metadata override the
+// fields after construction.
+fn browser_request(method: str, path: str, locale: str, cookie_header: str) -> Request {
+    let req = request(method, path, locale, cookie_header)
+    req.origin = "https://notes.example.com"
+    req.host = "notes.example.com"
+    req.sec_fetch_site = "same-origin"
+    req
+}
+
 fn login_attempt(mut app: App, email: str, password: str) -> Response needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let home = handle(mut app, request("GET", "/", "en-US", ""))?
-    let req = request("POST", "/login", "en-US", home.set_cookie.split(";")[0].clone())
+    let req = browser_request("POST", "/login", "en-US", home.set_cookie.split(";")[0].clone())
     req.form.insert("csrf", csrf_from(home.body))
     req.form.insert("email", email.clone())
     req.form.insert("password", password.clone())
@@ -30,7 +43,7 @@ fn sign_in(mut app: App) -> str needs { std.sys.Fs, std.sys.Random } fails { std
 
 fn add_note(mut app: App, cookie: str, title: str) -> i64 needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let home = handle(mut app, request("GET", "/", "en-US", cookie))?
-    let req = request("POST", "/notes", "en-US", cookie)
+    let req = browser_request("POST", "/notes", "en-US", cookie)
     req.form.insert("csrf", csrf_from(home.body))
     req.form.insert("title", title.clone())
     let r = handle(mut app, req)?
@@ -53,7 +66,7 @@ fn csrf_from(body: str) -> str {
     if parts.len() > 1 { parts[1].split("\"")[0].clone() } else { "" }
 }
 
-// Nth CSRF token rendered on a page (0 = primary form, 1 = logout).
+// Nth CSRF token: 0 primary, 1 logout, 2 logout-all.
 fn csrf_nth_from(body: str, n: u64) -> str {
     let parts = body.split("name=\"csrf\" value=\"")
     if parts.len() > n + 1 { parts[n + 1].split("\"")[0].clone() } else { "" }
@@ -128,7 +141,7 @@ test "tampered session cookie is treated as signed out" {
 test "note creation requires a session" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let app = test_app()?
-        let req = request("POST", "/notes", "en-US", "")
+        let req = browser_request("POST", "/notes", "en-US", "")
         req.form.insert("title", "Nope")
         let r = handle(mut app, req)?
         assert r.status == 401
@@ -140,7 +153,7 @@ test "csrf token is required for note creation" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let app = test_app()?
         let cookie = sign_in(mut app)?
-        let req = request("POST", "/notes", "en-US", cookie)
+        let req = browser_request("POST", "/notes", "en-US", cookie)
         req.form.insert("csrf", "v1.1893459600.forged.forged")
         req.form.insert("title", "Forged")
         let r = handle(mut app, req)?
@@ -154,7 +167,7 @@ test "signed-in note flow renders escaped title and builds sql" {
         let app = test_app()?
         let cookie = sign_in(mut app)?
         let home = handle(mut app, request("GET", "/", "en-US", cookie))?
-        let req = request("POST", "/notes", "en-US", cookie)
+        let req = browser_request("POST", "/notes", "en-US", cookie)
         req.form.insert("csrf", csrf_from(home.body))
         req.form.insert("title", "Plan <script>alert(1)</script>")
         let r = handle(mut app, req)?
@@ -270,17 +283,17 @@ test "cross-owner delete is refused and keeps the note, owner delete works" {
         // Bima has no delete token bound to Ana's note (the
         // detail page that mints one is a uniform 404 for him),
         // so his create token is refused at the CSRF check.
-        let attack = request("POST", "/notes/${id}/delete", "en-US", bima)
+        let attack = browser_request("POST", "/notes/${id}/delete", "en-US", bima)
         attack.form.insert("csrf", csrf_from(bima_home.body))
         let r = handle(mut app, attack)?
         assert r.status == 403
         assert app.notes.len() == 1
-        let guest = request("POST", "/notes/${id}/delete", "en-US", "")
+        let guest = browser_request("POST", "/notes/${id}/delete", "en-US", "")
         let gr = handle(mut app, guest)?
         assert gr.status == 401
         assert app.notes.len() == 1
         let ana_detail = handle(mut app, request("GET", "/notes/${id}", "en-US", ana))?
-        let own = request("POST", "/notes/${id}/delete", "en-US", ana)
+        let own = browser_request("POST", "/notes/${id}/delete", "en-US", ana)
         own.form.insert("csrf", csrf_from(ana_detail.body))
         let ok = handle(mut app, own)?
         assert ok.status == 303
@@ -293,7 +306,7 @@ test "client-supplied owner and id form fields are ignored on create" {
         let app = test_app()?
         let ana = sign_in(mut app)?
         let home = handle(mut app, request("GET", "/", "en-US", ana))?
-        let req = request("POST", "/notes", "en-US", ana)
+        let req = browser_request("POST", "/notes", "en-US", ana)
         req.form.insert("csrf", csrf_from(home.body))
         req.form.insert("title", "Spoof attempt")
         req.form.insert("owner", "bima@example.com")
@@ -310,7 +323,7 @@ test "login requires pre-login csrf bound to the anonymous session" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let app = test_app()?
         // No anonymous session / token at all.
-        let bare = request("POST", "/login", "en-US", "")
+        let bare = browser_request("POST", "/login", "en-US", "")
         bare.form.insert("email", "ana@example.com")
         bare.form.insert("password", "correct horse battery staple")
         let r = handle(mut app, bare)?
@@ -319,14 +332,14 @@ test "login requires pre-login csrf bound to the anonymous session" {
         let home_a = handle(mut app, request("GET", "/", "en-US", ""))?
         let home_b = handle(mut app, request("GET", "/", "en-US", ""))?
         assert home_a.set_cookie.starts_with("__Host-session=v1.")
-        let cross = request("POST", "/login", "en-US", home_b.set_cookie.split(";")[0].clone())
+        let cross = browser_request("POST", "/login", "en-US", home_b.set_cookie.split(";")[0].clone())
         cross.form.insert("csrf", csrf_from(home_a.body))
         cross.form.insert("email", "ana@example.com")
         cross.form.insert("password", "correct horse battery staple")
         let cr = handle(mut app, cross)?
         assert cr.status == 403
         // Anonymous session alone never authenticates note creation.
-        let note = request("POST", "/notes", "en-US", home_a.set_cookie.split(";")[0].clone())
+        let note = browser_request("POST", "/notes", "en-US", home_a.set_cookie.split(";")[0].clone())
         note.form.insert("csrf", csrf_from(home_a.body))
         note.form.insert("title", "Anon note")
         let nr = handle(mut app, note)?
@@ -358,7 +371,8 @@ test "login is rate limited per account after five attempts" {
             i = i + 1
         }
         let blocked = login_attempt(mut app, "ana@example.com", "correct horse battery staple")?
-        assert blocked.status == 429
+        assert blocked.status == 401
+        assert blocked.body == "invalid credentials"
         // Another account is unaffected.
         let other = login_attempt(mut app, "bima@example.com", "correct horse battery staple")?
         assert other.status == 303
@@ -373,7 +387,7 @@ test "logout clears the cookie and healthz answers" {
         assert health.body == "ok"
         let cookie = sign_in(mut app)?
         let home = handle(mut app, request("GET", "/", "en-US", cookie))?
-        let req = request("POST", "/logout", "en-US", cookie)
+        let req = browser_request("POST", "/logout", "en-US", cookie)
         req.form.insert("csrf", csrf_nth_from(home.body, 1))
         let r = handle(mut app, req)?
         assert r.status == 303
@@ -440,14 +454,14 @@ test "logout revokes the exact session, replay and restart included" {
         let cookie = sign_in(mut app)?
         let other = sign_in(mut app)?
         let home = handle(mut app, request("GET", "/", "en-US", cookie))?
-        let req = request("POST", "/logout", "en-US", cookie)
+        let req = browser_request("POST", "/logout", "en-US", cookie)
         req.form.insert("csrf", csrf_nth_from(home.body, 1))
         let r = handle(mut app, req)?
         assert r.status == 303
         // Replay of the revoked cookie: signed out, cannot write.
         let replay = handle(mut app, request("GET", "/", "en-US", cookie))?
         assert replay.body.contains("Hello, guest!")
-        let note = request("POST", "/notes", "en-US", cookie)
+        let note = browser_request("POST", "/notes", "en-US", cookie)
         note.form.insert("title", "Replay note")
         let nr = handle(mut app, note)?
         assert nr.status == 401
@@ -468,13 +482,13 @@ test "pre-login anonymous session cannot be replayed after login" {
         let app = test_app()?
         let home = handle(mut app, request("GET", "/", "en-US", ""))?
         let anon = home.set_cookie.split(";")[0].clone()
-        let req = request("POST", "/login", "en-US", anon)
+        let req = browser_request("POST", "/login", "en-US", anon)
         req.form.insert("csrf", csrf_from(home.body))
         req.form.insert("email", "ana@example.com")
         req.form.insert("password", "correct horse battery staple")
         let r = handle(mut app, req)?
         assert r.status == 303
-        let replay = request("POST", "/login", "en-US", anon)
+        let replay = browser_request("POST", "/login", "en-US", anon)
         replay.form.insert("csrf", csrf_from(home.body))
         replay.form.insert("email", "ana@example.com")
         replay.form.insert("password", "correct horse battery staple")
@@ -483,27 +497,78 @@ test "pre-login anonymous session cannot be replayed after login" {
     }
 }
 
-test "revocation cap fails closed instead of evicting" {
+test "revocation cap is partitioned, not a global logout DoS" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let app = test_app()?
         let cookie = sign_in(mut app)?
-        // Sign-in already revoked the anonymous session, so fill
-        // whatever room remains up to the cap.
+        // Fill the legacy unknown-subject pool to its cap.
         let i: u64 = 0
         loop {
-            if app.revoked.len() >= MAX_REVOKED_SESSIONS { break }
+            if i >= MAX_REVOKED_SESSIONS { break }
             assert revoke_session(mut app, "filler-session-${i}", app.now + 3600)?
             i = i + 1
         }
         assert !revoke_session(mut app, "one-too-many", app.now + 3600)?
+        // Ana's own partition is untouched: logout still works
+        // (the old single global pool returned 503 for everyone).
         let home = handle(mut app, request("GET", "/", "en-US", cookie))?
-        let req = request("POST", "/logout", "en-US", cookie)
+        let req = browser_request("POST", "/logout", "en-US", cookie)
         req.form.insert("csrf", csrf_nth_from(home.body, 1))
         let r = handle(mut app, req)?
-        assert r.status == 503
-        // Not pretended dead: the session is still valid.
+        assert r.status == 303
         let after = handle(mut app, request("GET", "/", "en-US", cookie))?
-        assert after.body.contains("Hello, ana@example.com!")
+        assert after.body.contains("Hello, guest!")
+        // A subject partition still fails closed at its own cap
+        // without evicting, and does not block another subject.
+        let j: u64 = 0
+        loop {
+            let ana_rows: u64 = 0
+            for entry in app.revoked {
+                if entry.subject_hash == revoked_subject_hash("ana@example.com") {
+                    ana_rows = ana_rows + 1
+                }
+            }
+            if ana_rows >= MAX_REVOKED_PER_SUBJECT { break }
+            assert revoke_session_for_subject(mut app, "ana-filler-${j}", app.now + 3600, "ana@example.com")?
+            j = j + 1
+        }
+        assert !revoke_session_for_subject(mut app, "ana-one-too-many", app.now + 3600, "ana@example.com")?
+        assert revoke_session_for_subject(mut app, "bima-session", app.now + 3600, "bima@example.com")?
+        // Partitioned rows replay after restart.
+        let restarted = restart_app()?
+        assert restarted.revoked.len() == app.revoked.len()
+    }
+}
+
+test "login audit writes are coalesced, not per-attempt disk amplification" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // Ten failed attempts for one account: the rate limiter
+        // allows five, then rate-limits; durable audit records
+        // are at most one login_failed + one login_rate_limited
+        // in the window, not ten.
+        let i: u64 = 0
+        loop {
+            if i >= 10 { break }
+            let r = login_attempt(mut app, "ana@example.com", "wrong password")?
+            assert r.status == 401
+            i = i + 1
+        }
+        assert app.audit_seq <= 2
+        // Unknown accounts: subject is hashed, never raw input,
+        // and repeats coalesce the same way.
+        let seq_before = app.audit_seq
+        let k: u64 = 0
+        loop {
+            if k >= 6 { break }
+            let r = login_attempt(mut app, "nobody@example.com", "wrong password")?
+            assert r.status == 401
+            k = k + 1
+        }
+        assert app.audit_seq - seq_before <= 2
+        let text = std.sys.Fs.read_text(app.audit_path)?
+        assert !text.contains("nobody@example.com")
+        assert text.contains("unknown:")
     }
 }
 
@@ -642,10 +707,10 @@ test "csrf token is bound to its action and resource" {
         assert !logout_token.is_empty()
         assert create_token != logout_token
         // Create token cannot log out; logout token cannot create.
-        let bad_logout = request("POST", "/logout", "en-US", cookie)
+        let bad_logout = browser_request("POST", "/logout", "en-US", cookie)
         bad_logout.form.insert("csrf", create_token.clone())
         assert handle(mut app, bad_logout)?.status == 403
-        let bad_create = request("POST", "/notes", "en-US", cookie)
+        let bad_create = browser_request("POST", "/notes", "en-US", cookie)
         bad_create.form.insert("csrf", logout_token.clone())
         bad_create.form.insert("title", "Cross-action")
         assert handle(mut app, bad_create)?.status == 403
@@ -656,26 +721,26 @@ test "csrf token is bound to its action and resource" {
         assert detail.status == 200
         let delete_token = csrf_from(detail.body)
         assert !delete_token.is_empty()
-        let bad_delete = request("POST", "/notes/${id1}/delete", "en-US", cookie)
+        let bad_delete = browser_request("POST", "/notes/${id1}/delete", "en-US", cookie)
         bad_delete.form.insert("csrf", create_token.clone())
         assert handle(mut app, bad_delete)?.status == 403
-        let wrong_resource = request("POST", "/notes/${id2}/delete", "en-US", cookie)
+        let wrong_resource = browser_request("POST", "/notes/${id2}/delete", "en-US", cookie)
         wrong_resource.form.insert("csrf", delete_token.clone())
         assert handle(mut app, wrong_resource)?.status == 403
-        let delete_as_create = request("POST", "/notes", "en-US", cookie)
+        let delete_as_create = browser_request("POST", "/notes", "en-US", cookie)
         delete_as_create.form.insert("csrf", delete_token.clone())
         delete_as_create.form.insert("title", "Cross-action 2")
         assert handle(mut app, delete_as_create)?.status == 403
         assert app.notes.len() == 2
-        // The correctly bound token still works, exactly once in
-        // effect: replay after deletion is a plain 404.
-        let ok_delete = request("POST", "/notes/${id1}/delete", "en-US", cookie)
+        // The correctly bound token still works, exactly once:
+        // use rotates the epoch, so replay is a CSRF 403.
+        let ok_delete = browser_request("POST", "/notes/${id1}/delete", "en-US", cookie)
         ok_delete.form.insert("csrf", delete_token.clone())
         assert handle(mut app, ok_delete)?.status == 303
         assert app.notes.len() == 1
-        let replay = request("POST", "/notes/${id1}/delete", "en-US", cookie)
+        let replay = browser_request("POST", "/notes/${id1}/delete", "en-US", cookie)
         replay.form.insert("csrf", delete_token)
-        assert handle(mut app, replay)?.status == 404
+        assert handle(mut app, replay)?.status == 403
         // Session survived the failed cross-action logout.
         let after = handle(mut app, request("GET", "/", "en-US", cookie))?
         assert after.body.contains("Hello, ana@example.com!")
@@ -691,14 +756,14 @@ test "cross-owner csrf token cannot act as the victim" {
         let bima_id = add_note(mut app, bima, "Bima only")?
         let bima_home = handle(mut app, request("GET", "/", "en-US", bima))?
         // Bima's create token presented with Ana's cookie.
-        let forged_create = request("POST", "/notes", "en-US", ana)
+        let forged_create = browser_request("POST", "/notes", "en-US", ana)
         forged_create.form.insert("csrf", csrf_nth_from(bima_home.body, 0))
         forged_create.form.insert("title", "Forged as Ana")
         assert handle(mut app, forged_create)?.status == 403
         // Bima's delete token (for Bima's note) with Ana's cookie
         // against Ana's note: wrong session and wrong resource.
         let bima_detail = handle(mut app, request("GET", "/notes/${bima_id}", "en-US", bima))?
-        let forged_delete = request("POST", "/notes/${ana_id}/delete", "en-US", ana)
+        let forged_delete = browser_request("POST", "/notes/${ana_id}/delete", "en-US", ana)
         forged_delete.form.insert("csrf", csrf_from(bima_detail.body))
         assert handle(mut app, forged_delete)?.status == 403
         assert app.notes.len() == 2
@@ -737,7 +802,7 @@ test "planted sessions die at login and at logout" {
         let planted_home = handle(mut app, request("GET", "/", "en-US", ""))?
         let planted_anon = planted_home.set_cookie.split(";")[0].clone()
         let planted_csrf = csrf_from(planted_home.body)
-        let login_req = request("POST", "/login", "en-US", planted_anon)
+        let login_req = browser_request("POST", "/login", "en-US", planted_anon)
         login_req.form.insert("csrf", planted_csrf.clone())
         login_req.form.insert("email", "ana@example.com")
         login_req.form.insert("password", "correct horse battery staple")
@@ -747,14 +812,14 @@ test "planted sessions die at login and at logout" {
         assert victim != planted_anon
         let attacker_home = handle(mut app, request("GET", "/", "en-US", planted_anon))?
         assert attacker_home.body.contains("Hello, guest!")
-        let attacker_note = request("POST", "/notes", "en-US", planted_anon)
+        let attacker_note = browser_request("POST", "/notes", "en-US", planted_anon)
         attacker_note.form.insert("csrf", planted_csrf)
         attacker_note.form.insert("title", "Fixated")
         assert handle(mut app, attacker_note)?.status == 401
         // Attacker plants an authenticated session; victim logs
         // out through it, revoking the attacker's copy too.
         let victim_home = handle(mut app, request("GET", "/", "en-US", victim))?
-        let logout_req = request("POST", "/logout", "en-US", victim)
+        let logout_req = browser_request("POST", "/logout", "en-US", victim)
         logout_req.form.insert("csrf", csrf_nth_from(victim_home.body, 1))
         assert handle(mut app, logout_req)?.status == 303
         let replay = handle(mut app, request("GET", "/", "en-US", victim))?
@@ -778,12 +843,12 @@ test "note id parsing is canonical and method strict" {
         // Non-canonical delete id never deletes, even carrying
         // the correctly bound delete token for the real id.
         let detail = handle(mut app, request("GET", "/notes/${id}", "en-US", cookie))?
-        let bad = request("POST", "/notes/01/delete", "en-US", cookie)
+        let bad = browser_request("POST", "/notes/01/delete", "en-US", cookie)
         bad.form.insert("csrf", csrf_from(detail.body))
         assert handle(mut app, bad)?.status == 404
         assert app.notes.len() == 1
         // POST on the detail route is not a delete.
-        let post_detail = request("POST", "/notes/${id}", "en-US", cookie)
+        let post_detail = browser_request("POST", "/notes/${id}", "en-US", cookie)
         post_detail.form.insert("csrf", csrf_from(detail.body))
         assert handle(mut app, post_detail)?.status == 404
         assert app.notes.len() == 1
@@ -884,7 +949,8 @@ test "login limiter cannot be reset by flooding distinct accounts" {
         let trigger = login_attempt(mut app, "trigger@example.com", "wrong password")?
         assert trigger.status == 401
         let blocked = login_attempt(mut app, "ana@example.com", "correct horse battery staple")?
-        assert blocked.status == 429
+        assert blocked.status == 401
+        assert blocked.body == "invalid credentials"
         assert blocked.set_cookie.is_empty()
     }
 }
@@ -926,5 +992,1590 @@ test "outbox foreign job and pre-poisoned processed key are refused" {
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert outcome == 599
+    }
+}
+
+test "responses carry content type and full https headers" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let home = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert (home.headers.lookup("Content-Type") ?? "").starts_with("text/html")
+        assert (home.headers.lookup("X-Permitted-Cross-Domain-Policies") ?? "") == "none"
+        assert (home.headers.lookup("Origin-Agent-Cluster") ?? "") == "?1"
+        let health = handle(mut app, request("GET", "/healthz", "en-US", ""))?
+        assert (health.headers.lookup("Content-Type") ?? "").starts_with("text/plain")
+        assert health.set_cookie.is_empty()
+        let missing = handle(mut app, request("GET", "/nope", "en-US", ""))?
+        assert (missing.headers.lookup("Content-Type") ?? "").starts_with("text/plain")
+        assert missing.set_cookie.is_empty()
+        assert (missing.headers.lookup("Cache-Control") ?? "") == "no-store"
+    }
+}
+
+test "sql debug and traces do not leak values or raw paths" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let _ = add_note(mut app, cookie, "TOPSECRET-TITLE-XYZ")?
+        assert !app.last_sql.contains("TOPSECRET-TITLE-XYZ")
+        assert !app.last_sql.contains("ana@example.com")
+        assert !notes_select_sql("ana@example.com").contains("ana@example.com")
+        let _ = handle(mut app, request("GET", "/probe-secret-path-xyz", "en-US", ""))?
+        assert !traces_json(mut app).contains("probe-secret-path-xyz")
+    }
+}
+
+test "oversized or blank title and note quota are rejected" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let big = browser_request("POST", "/notes", "en-US", cookie)
+        big.form.insert("csrf", csrf_nth_from(home.body, 0))
+        big.form.insert("title", long_str(501))
+        assert handle(mut app, big)?.status == 422
+        let blank = browser_request("POST", "/notes", "en-US", cookie)
+        blank.form.insert("csrf", csrf_nth_from(home.body, 0))
+        blank.form.insert("title", "   ")
+        assert handle(mut app, blank)?.status == 422
+        assert app.notes.len() == 0
+        let i: i64 = 0
+        loop {
+            if i >= 1000 { break }
+            app.notes.push(Note { id: 10000 + i, owner: "ana@example.com", title: "filler" })
+            i = i + 1
+        }
+        let over = browser_request("POST", "/notes", "en-US", cookie)
+        over.form.insert("csrf", csrf_nth_from(home.body, 0))
+        over.form.insert("title", "one too many")
+        assert handle(mut app, over)?.status == 422
+        assert app.notes.len() == 1000
+    }
+}
+
+test "email normalization cannot bypass the limiter" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let ok = login_attempt(mut app, " Ana@Example.COM ", "correct horse battery staple")?
+        assert ok.status == 303
+        let i: i64 = 0
+        loop {
+            if i >= 4 { break }
+            let r = login_attempt(mut app, "ANA@example.com", "wrong password")?
+            assert r.status == 401
+            i = i + 1
+        }
+        let blocked = login_attempt(mut app, "ana@example.com", "correct horse battery staple")?
+        assert blocked.status == 401
+        assert blocked.body == "invalid credentials"
+    }
+}
+
+test "spoofed ip form fields do not reset the limiter" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let i: i64 = 0
+        loop {
+            if i >= 5 { break }
+            let home = handle(mut app, request("GET", "/", "en-US", ""))?
+            let req = browser_request("POST", "/login", "en-US", home.set_cookie.split(";")[0].clone())
+            req.form.insert("csrf", csrf_from(home.body))
+            req.form.insert("email", "ana@example.com")
+            req.form.insert("password", "wrong password")
+            req.form.insert("x_forwarded_for", "10.0.0.${i}")
+            req.form.insert("remote_addr", "192.0.2.${i}")
+            assert handle(mut app, req)?.status == 401
+            i = i + 1
+        }
+        let blocked = login_attempt(mut app, "ana@example.com", "correct horse battery staple")?
+        assert blocked.status == 401
+        assert blocked.body == "invalid credentials"
+    }
+}
+
+test "mass assignment fields are ignored everywhere" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let home = handle(mut app, request("GET", "/", "en-US", ""))?
+        let login_req = browser_request("POST", "/login", "en-US", home.set_cookie.split(";")[0].clone())
+        login_req.form.insert("csrf", csrf_from(home.body))
+        login_req.form.insert("email", "ana@example.com")
+        login_req.form.insert("password", "correct horse battery staple")
+        login_req.form.insert("role", "admin")
+        login_req.form.insert("subject", "bima@example.com")
+        login_req.form.insert("is_admin", "true")
+        let login_r = handle(mut app, login_req)?
+        assert login_r.status == 303
+        let cookie = login_r.set_cookie.split(";")[0].clone()
+        let signed = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert signed.body.contains("Hello, ana@example.com!")
+        let req = browser_request("POST", "/notes", "en-US", cookie)
+        req.form.insert("csrf", csrf_nth_from(signed.body, 0))
+        req.form.insert("title", "Mass assign")
+        req.form.insert("owner", "bima@example.com")
+        req.form.insert("id", "9999")
+        req.form.insert("role", "admin")
+        req.form.insert("password_hash", "x")
+        req.form.insert("file", "<svg onload=alert(1)>")
+        req.form.insert("content_type", "text/html")
+        assert handle(mut app, req)?.status == 303
+        assert app.notes[0].owner == "ana@example.com"
+        assert app.notes[0].id == 1
+        let upload = browser_request("POST", "/upload", "en-US", cookie)
+        upload.form.insert("csrf", csrf_nth_from(signed.body, 0))
+        assert handle(mut app, upload)?.status == 404
+    }
+}
+
+test "signed pagination cursor cannot be tampered or borrowed" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let ana = sign_in(mut app)?
+        let bima = sign_in_as(mut app, "bima@example.com")?
+        let i: i64 = 1
+        loop {
+            if i > 55 { break }
+            app.notes.push(Note { id: i, owner: "ana@example.com", title: "Paged note ${i}" })
+            i = i + 1
+        }
+        app.next_note_id = 56
+        let page1 = handle(mut app, request("GET", "/", "en-US", ana))?
+        assert page1.body.contains("Paged note 1<")
+        assert !page1.body.contains("Paged note 55<")
+        assert page1.body.contains("55 notes")
+        let parts = page1.body.split("/?cursor=")
+        assert parts.len() > 1
+        let cursor = parts[1].split("\"")[0].clone()
+        assert !cursor.is_empty()
+        let page2 = handle(mut app, request("GET", "/?cursor=${cursor}", "en-US", ana))?
+        assert page2.status == 200
+        assert page2.body.contains("Paged note 55<")
+        assert !page2.body.contains("Paged note 1<")
+        let tampered = handle(mut app, request("GET", "/?cursor=${cursor}x", "en-US", ana))?
+        assert tampered.status == 400
+        assert !tampered.body.contains("Paged note 55")
+        let borrowed = handle(mut app, request("GET", "/?cursor=${cursor}", "en-US", bima))?
+        assert borrowed.status == 400
+        let guest = handle(mut app, request("GET", "/?cursor=${cursor}", "en-US", ""))?
+        assert guest.status == 400
+    }
+}
+
+test "note ids are never reused and double delete is safe" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let id1 = add_note(mut app, cookie, "First incarnation")?
+        let detail = handle(mut app, request("GET", "/notes/${id1}", "en-US", cookie))?
+        let delete_token = csrf_from(detail.body)
+        let del = browser_request("POST", "/notes/${id1}/delete", "en-US", cookie)
+        del.form.insert("csrf", delete_token.clone())
+        assert handle(mut app, del)?.status == 303
+        let again = browser_request("POST", "/notes/${id1}/delete", "en-US", cookie)
+        again.form.insert("csrf", delete_token.clone())
+        // Rotated on first use: the replayed token itself is dead.
+        assert handle(mut app, again)?.status == 403
+        let id2 = add_note(mut app, cookie, "Second incarnation")?
+        assert id2 != id1
+        let stale = browser_request("POST", "/notes/${id2}/delete", "en-US", cookie)
+        stale.form.insert("csrf", delete_token)
+        assert handle(mut app, stale)?.status == 403
+        assert app.notes.len() == 1
+    }
+}
+
+test "login while authenticated is refused, session kept" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let swap = browser_request("POST", "/login", "en-US", cookie)
+        swap.form.insert("csrf", csrf_nth_from(home.body, 0))
+        swap.form.insert("email", "bima@example.com")
+        swap.form.insert("password", "correct horse battery staple")
+        assert handle(mut app, swap)?.status == 403
+        let after = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert after.body.contains("Hello, ana@example.com!")
+    }
+}
+
+test "method strictness on every route" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let id = add_note(mut app, cookie, "Keep me")?
+        assert handle(mut app, request("GET", "/login", "en-US", cookie))?.status == 404
+        assert handle(mut app, request("GET", "/logout", "en-US", cookie))?.status == 404
+        assert handle(mut app, browser_request("POST", "/", "en-US", cookie))?.status == 404
+        assert handle(mut app, request("HEAD", "/", "en-US", cookie))?.status == 404
+        assert handle(mut app, request("GET", "/notes", "en-US", cookie))?.status == 404
+        // DELETE / lowercase get carry Origin+Host but no
+        // Sec-Fetch-Site here: the vendor fetch-metadata
+        // decision denies those methods outright (403), which
+        // is fail-closed but would mask the routing 404 this
+        // test is about.
+        let del = browser_request("DELETE", "/notes/${id}/delete", "en-US", cookie)
+        del.sec_fetch_site = ""
+        assert handle(mut app, del)?.status == 404
+        let lower = browser_request("get", "/", "en-US", cookie)
+        lower.sec_fetch_site = ""
+        assert handle(mut app, lower)?.status == 404
+        assert app.notes.len() == 1
+    }
+}
+
+test "revoked file over the cap refuses boot" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let text = "".clone()
+        let i: u64 = 0
+        loop {
+            if i >= 1025 { break }
+            text.push("${blood_security.sha256_hex("filler-${i}")} 1893459600\n")
+            i = i + 1
+        }
+        std.sys.Fs.write("app.wal.revoked", blood_security.bytes_of(text))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+}
+
+// ---------- r3 differential: origin, limiter fairness, csrf
+// rotation, external audit anchor ----------
+
+test "negative cross-origin and fetch-metadata posts are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let token = csrf_nth_from(home.body, 0)
+        // Every malformed or foreign Origin, with a genuine
+        // cookie + CSRF token, is refused before anything acts
+        // or the token is consumed.
+        for origin in ["https://evil.example.com",
+                "https://notes.example.com.evil.com",
+                "https://sub.notes.example.com",
+                "http://notes.example.com",
+                "null",
+                "https://notes.example.com/",
+                "https://notes.example.com/path",
+                "https://notes.example.com@evil.com",
+                "https://NOTES.example.com",
+                "https://notes.example.com:8443",
+                "https://notes_example.com"] {
+            let req = browser_request("POST", "/notes", "en-US", cookie)
+            req.origin = origin.clone()
+            req.host = "notes.example.com"
+            req.form.insert("csrf", token.clone())
+            req.form.insert("title", "Cross-origin")
+            assert handle(mut app, req)?.status == 403
+        }
+        // Origin without Host (and the reverse) is partial
+        // metadata: fail closed, never guess.
+        let partial = browser_request("POST", "/notes", "en-US", cookie)
+        partial.origin = "https://notes.example.com"
+        partial.host = ""
+        partial.sec_fetch_site = ""
+        partial.form.insert("csrf", token.clone())
+        partial.form.insert("title", "Partial")
+        assert handle(mut app, partial)?.status == 403
+        // Fetch Metadata: cross-site and same-site (sibling
+        // subdomain) state changes deny even with no Origin.
+        for site in ["cross-site", "same-site", "none", "bogus"] {
+            let req = browser_request("POST", "/notes", "en-US", cookie)
+            req.sec_fetch_site = site.clone()
+            req.form.insert("csrf", token.clone())
+            req.form.insert("title", "Fetch metadata")
+            assert handle(mut app, req)?.status == 403
+        }
+        assert app.notes.len() == 0
+        // The token survived every refusal: a same-origin post
+        // with matching Origin/Host/Sec-Fetch-Site succeeds.
+        let ok = browser_request("POST", "/notes", "en-US", cookie)
+        ok.origin = "https://notes.example.com"
+        ok.host = "notes.example.com:443"
+        ok.sec_fetch_site = "same-origin"
+        ok.form.insert("csrf", token.clone())
+        ok.form.insert("title", "Same origin")
+        assert handle(mut app, ok)?.status == 303
+        assert app.notes.len() == 1
+        // Cross-origin login is refused even with valid
+        // credentials and a genuine pre-login token, and the
+        // refusal does not burn the token or the limiter.
+        let guest = handle(mut app, request("GET", "/", "en-US", ""))?
+        let login_req = browser_request("POST", "/login", "en-US", guest.set_cookie.split(";")[0].clone())
+        login_req.origin = "https://evil.example.com"
+        login_req.host = "notes.example.com"
+        login_req.form.insert("csrf", csrf_from(guest.body))
+        login_req.form.insert("email", "ana@example.com")
+        login_req.form.insert("password", "correct horse battery staple")
+        assert handle(mut app, login_req)?.status == 403
+        login_req.origin = "https://notes.example.com"
+        assert handle(mut app, login_req)?.status == 303
+    }
+}
+
+test "negative colliding unknown account cannot lock out the victim" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // attacker33@example.com collides with ana@example.com
+        // under the old public SHA-256 bucket (both bucket 579,
+        // found in 33 offline tries). Five failures there used
+        // to exhaust Ana's allowance without naming her.
+        let i: i64 = 0
+        loop {
+            if i >= 5 { break }
+            let r = login_attempt(mut app, "attacker33@example.com", "wrong password")?
+            assert r.status == 401
+            i = i + 1
+        }
+        // The colliding unknown account is itself limited...
+        let limited = login_attempt(mut app, "attacker33@example.com", "wrong password")?
+        assert limited.status == 401
+        assert limited.body == "invalid credentials"
+        // ...but the victim's exact limiter is untouched.
+        let victim = login_attempt(mut app, "ana@example.com", "correct horse battery staple")?
+        assert victim.status == 303
+        // And the other known account was never in the blast radius.
+        let other = login_attempt(mut app, "bima@example.com", "correct horse battery staple")?
+        assert other.status == 303
+    }
+}
+
+test "negative csrf token rotates per form and cannot replay" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        // Two tabs render the same form: two distinct tokens.
+        let tab_a = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let tab_b = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let token_a = csrf_nth_from(tab_a.body, 0)
+        let token_b = csrf_nth_from(tab_b.body, 0)
+        assert token_a != token_b
+        let first = browser_request("POST", "/notes", "en-US", cookie)
+        first.form.insert("csrf", token_a.clone())
+        first.form.insert("title", "First tab")
+        assert handle(mut app, first)?.status == 303
+        // Replay of the used token and the stale second tab both
+        // fail: the epoch rotated on first use.
+        let replay = browser_request("POST", "/notes", "en-US", cookie)
+        replay.form.insert("csrf", token_a.clone())
+        replay.form.insert("title", "Replay")
+        assert handle(mut app, replay)?.status == 403
+        let stale = browser_request("POST", "/notes", "en-US", cookie)
+        stale.form.insert("csrf", token_b.clone())
+        stale.form.insert("title", "Stale tab")
+        assert handle(mut app, stale)?.status == 403
+        assert app.notes.len() == 1
+        // A 422 does not burn the token: fix the title, retry
+        // with the same freshly rendered form.
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let token = csrf_nth_from(home.body, 0)
+        let bad = browser_request("POST", "/notes", "en-US", cookie)
+        bad.form.insert("csrf", token.clone())
+        bad.form.insert("title", "   ")
+        assert handle(mut app, bad)?.status == 422
+        let retry = browser_request("POST", "/notes", "en-US", cookie)
+        retry.form.insert("csrf", token.clone())
+        retry.form.insert("title", "Retry works")
+        assert handle(mut app, retry)?.status == 303
+        // The logout token from that same page is a different
+        // action/epoch and was not rotated by note creation.
+        let logout_req = browser_request("POST", "/logout", "en-US", cookie)
+        logout_req.form.insert("csrf", csrf_nth_from(home.body, 1))
+        assert handle(mut app, logout_req)?.status == 303
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // A failed login consumes its form token too: the same
+        // pre-login form cannot be resubmitted with the right
+        // password, a fresh render can.
+        let app = test_app()?
+        let home = handle(mut app, request("GET", "/", "en-US", ""))?
+        let anon = home.set_cookie.split(";")[0].clone()
+        let token = csrf_from(home.body)
+        let wrong = browser_request("POST", "/login", "en-US", anon)
+        wrong.form.insert("csrf", token.clone())
+        wrong.form.insert("email", "ana@example.com")
+        wrong.form.insert("password", "wrong password")
+        assert handle(mut app, wrong)?.status == 401
+        let resubmit = browser_request("POST", "/login", "en-US", anon)
+        resubmit.form.insert("csrf", token.clone())
+        resubmit.form.insert("email", "ana@example.com")
+        resubmit.form.insert("password", "correct horse battery staple")
+        assert handle(mut app, resubmit)?.status == 403
+        let fresh = handle(mut app, request("GET", "/", "en-US", anon))?
+        let ok = browser_request("POST", "/login", "en-US", anon)
+        ok.form.insert("csrf", csrf_from(fresh.body))
+        ok.form.insert("email", "ana@example.com")
+        ok.form.insert("password", "correct horse battery staple")
+        assert handle(mut app, ok)?.status == 303
+    }
+}
+
+test "negative coordinated audit rollback is caught by external anchor" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
+        assert app.audit_seq == 1
+        // Snapshot both local files at seq=1, then advance.
+        let audit_snapshot = std.sys.Fs.read_text(app.audit_path)?
+        let head_snapshot = std.sys.Fs.read_text("${app.queue_path}.audit-head")?
+        let _ = sign_in(mut app)?
+        assert app.audit_seq == 2
+        let anchor = audit_anchor(app)
+        assert anchor.starts_with("seq=2 ")
+        assert audit_anchor_valid(app.secret, anchor)
+        assert !audit_anchor_valid(app.secret, "${anchor}x")
+        let anchor_hash = anchor.split(" ")[1][5..anchor.split(" ")[1].len()].clone()
+        // Roll BOTH local files back to the consistent seq=1
+        // state. Locally this is indistinguishable from never
+        // having advanced: plain boot accepts it (the limit).
+        std.sys.Fs.write(app.audit_path, blood_security.bytes_of(audit_snapshot))?
+        std.sys.Fs.write("${app.queue_path}.audit-head", blood_security.bytes_of(head_snapshot))?
+        let plain = restart_app()?
+        assert plain.audit_seq == 1
+        // With the externally pinned seq=2 head, boot refuses.
+        let outcome: i64 = try {
+            let _ = App.new_with_external_anchor(
+                blood_security.bytes_of("reference-app-test-secret-0123456789"),
+                "app.wal", 1893456000, 2, anchor_hash)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+        // A pin at the rolled-back head itself still boots, and
+        // a wrong hash at a reached seq refuses.
+        let head_hash = head_snapshot.split(" ")[1][5..head_snapshot.split(" ")[1].len()].clone()
+        let pinned = App.new_with_external_anchor(
+            blood_security.bytes_of("reference-app-test-secret-0123456789"),
+            "app.wal", 1893456000, 1, head_hash)?
+        assert pinned.audit_seq == 1
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        let wrong: i64 = try {
+            let _ = App.new_with_external_anchor(
+                blood_security.bytes_of("reference-app-test-secret-0123456789"),
+                "app.wal", 1893456000, 1, zeros)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert wrong == 599
+        // A non-genesis hash pinned at seq=0 is malformed input.
+        let bad_pin: i64 = try {
+            let _ = App.new_with_external_anchor(
+                blood_security.bytes_of("reference-app-test-secret-0123456789"),
+                "app.wal", 1893456000, 0, head_hash)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert bad_pin == 599
+    }
+}
+
+// ---------- r4 differential: idor sweep, fixation variants,
+// reset surface, host/fetch-metadata canonical form, csrf cap
+// partition, state anchor over revoked/outbox ----------
+
+test "negative idor enumeration sweep is uniform for detail and delete" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let ana = sign_in(mut app)?
+        let bima = sign_in_as(mut app, "bima@example.com")?
+        let ana_id = add_note(mut app, ana, "Ana enumerated")?
+        let bima_id = add_note(mut app, bima, "Bima own")?
+        assert ana_id != bima_id
+        // Sweep: Ana's id, the next ids, and a far id are one
+        // indistinguishable 404 for Bima; only his own id is 200.
+        let missing = handle(mut app, request("GET", "/notes/9999", "en-US", bima))?
+        assert missing.status == 404
+        for path in ["/notes/${ana_id}", "/notes/3", "/notes/4", "/notes/9999"] {
+            let r = handle(mut app, request("GET", path, "en-US", bima))?
+            assert r.status == 404
+            assert r.body == missing.body
+            assert !r.body.contains("Ana enumerated")
+        }
+        let own = handle(mut app, request("GET", "/notes/${bima_id}", "en-US", bima))?
+        assert own.status == 200
+        // Delete sweep with Bima's genuine create token: Ana's id
+        // and missing ids are the same CSRF 403, nothing deleted,
+        // and the failed attempts do not rotate his token.
+        let bima_home = handle(mut app, request("GET", "/", "en-US", bima))?
+        let token = csrf_nth_from(bima_home.body, 0)
+        for path in ["/notes/${ana_id}/delete", "/notes/3/delete", "/notes/9999/delete"] {
+            let req = browser_request("POST", path, "en-US", bima)
+            req.form.insert("csrf", token.clone())
+            let r = handle(mut app, req)?
+            assert r.status == 403
+            assert r.body == "csrf check failed"
+        }
+        assert app.notes.len() == 2
+        // Guests get one uniform 401 across the same sweep.
+        for path in ["/notes/${ana_id}", "/notes/${bima_id}", "/notes/9999"] {
+            let r = handle(mut app, request("GET", path, "en-US", ""))?
+            assert r.status == 401
+            assert !r.body.contains("enumerated")
+        }
+    }
+}
+
+test "negative session fixation cookie variants never authenticate" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let value = cookie.split("=")[1].clone()
+        // Quoted value, case-variant name, duplicate name with a
+        // forged second value, and a percent-mangled value: all
+        // signed-out, none first/last-wins.
+        for header in ["__Host-session=\"${value}\"",
+                "__host-session=${value}",
+                "${cookie}; __Host-session=v1.forged.forged",
+                "__Host-session=v1.forged.forged; ${cookie}",
+                "__Host-session=${value}%00"] {
+            let r = handle(mut app, request("GET", "/", "en-US", header))?
+            assert r.body.contains("Hello, guest!")
+            assert !r.body.contains("ana@example.com!")
+        }
+        // The genuine cookie still works, and a session value
+        // smuggled as a form field (no cookie) does not.
+        let ok = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert ok.body.contains("Hello, ana@example.com!")
+        let smuggled = browser_request("POST", "/notes", "en-US", "")
+        smuggled.form.insert("session", value.clone())
+        smuggled.form.insert("cookie", cookie.clone())
+        smuggled.form.insert("title", "Fixated note")
+        assert handle(mut app, smuggled)?.status == 401
+        assert app.notes.len() == 0
+    }
+}
+
+test "negative no password reset surface exists or leaks" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // There is no reset/recovery flow in this app, so every
+        // spelling of one is the same 404 for a known and an
+        // unknown account, queues no mail, and writes no outbox
+        // row -- no enumeration, no host-header reset poisoning.
+        for path in ["/password-reset", "/reset-password",
+                "/forgot-password", "/reset", "/recover"] {
+            assert handle(mut app, request("GET", path, "en-US", ""))?.status == 404
+            let known = browser_request("POST", path, "en-US", "")
+            known.origin = "https://evil.example.com"
+            known.host = "evil.example.com"
+            known.form.insert("email", "ana@example.com")
+            let known_r = handle(mut app, known)?
+            let unknown = browser_request("POST", path, "en-US", "")
+            unknown.origin = "https://evil.example.com"
+            unknown.host = "evil.example.com"
+            unknown.form.insert("email", "nobody@example.com")
+            let unknown_r = handle(mut app, unknown)?
+            assert known_r.status == 404
+            assert unknown_r.status == 404
+            assert known_r.body == unknown_r.body
+            assert !known_r.body.contains("evil.example.com")
+            assert known_r.set_cookie.is_empty()
+        }
+        assert app.mail_log.len() == 0
+        assert app.outbox.len() == 0
+        assert app.audit_seq == 0
+    }
+}
+
+test "negative host header and sec-fetch malformed values are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let token = csrf_nth_from(home.body, 0)
+        // Non-canonical Sec-Fetch-Site spellings a browser never
+        // sends must not be normalized into an Allow, even with
+        // a genuine cookie + token and no Origin at all.
+        for site in ["SAME-ORIGIN", " same-origin", "same-origin ",
+                "same-origin,cross-site", "same-origin same-site",
+                "same_origin", "same-origin;"] {
+            let req = browser_request("POST", "/notes", "en-US", cookie)
+            req.sec_fetch_site = site.clone()
+            req.form.insert("csrf", token.clone())
+            req.form.insert("title", "Malformed fetch metadata")
+            assert handle(mut app, req)?.status == 403
+        }
+        // Host/Origin pairs that match each other but are not
+        // canonical hosts: trailing dot, broken IPv6 literals,
+        // hyphen-edge label, leading-zero port, embedded space.
+        for pair in ["https://notes.example.com.|notes.example.com.",
+                "https://[:]|[:]",
+                "https://[:::]|[:::]",
+                "https://[:1:2]|[:1:2]",
+                "https://a.-b.example.com|a.-b.example.com",
+                "https://notes.example.com:0443|notes.example.com:0443",
+                "https://notes.example.com|notes.example.com X-Evil"] {
+            let parts = pair.split("|")
+            let req = browser_request("POST", "/notes", "en-US", cookie)
+            req.origin = parts[0].clone()
+            req.host = parts[1].clone()
+            req.form.insert("csrf", token.clone())
+            req.form.insert("title", "Host injection")
+            assert handle(mut app, req)?.status == 403
+        }
+        assert app.notes.len() == 0
+        // Host is never reflected: a guest page under a foreign
+        // Host contains no absolute URL built from it.
+        let guest_req = request("GET", "/", "en-US", "")
+        guest_req.host = "evil.example.com"
+        let guest = handle(mut app, guest_req)?
+        assert guest.status == 200
+        assert !guest.body.contains("evil.example.com")
+        // The token survived every refusal; exact canonical
+        // metadata succeeds, and a bracketed IPv6 host works.
+        let ok = browser_request("POST", "/notes", "en-US", cookie)
+        ok.origin = "https://notes.example.com"
+        ok.host = "notes.example.com"
+        ok.sec_fetch_site = "same-origin"
+        ok.form.insert("csrf", token.clone())
+        ok.form.insert("title", "Canonical")
+        assert handle(mut app, ok)?.status == 303
+        let home2 = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let v6 = browser_request("POST", "/notes", "en-US", cookie)
+        v6.origin = "https://[::1]"
+        v6.host = "[::1]"
+        v6.sec_fetch_site = "same-origin"
+        v6.form.insert("csrf", csrf_nth_from(home2.body, 0))
+        v6.form.insert("title", "IPv6 host")
+        assert handle(mut app, v6)?.status == 303
+        assert app.notes.len() == 2
+    }
+}
+
+test "negative csrf epoch cap exhaustion is partitioned by pool" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        // An existing anonymous entry, minted before the flood.
+        let guest_before = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert guest_before.status == 200
+        let guest_cookie = guest_before.set_cookie.split(";")[0].clone()
+        // Flood the pre-login pool to its cap (what omitting the
+        // cookie on every GET does): new anonymous login forms
+        // fail closed, but the existing entry still renders and
+        // authenticated forms are untouched.
+        let i: u64 = 0
+        loop {
+            if app.csrf_login_epochs.len() >= MAX_LOGIN_CSRF_EPOCHS { break }
+            app.csrf_login_epochs.insert("flood-login-${i}", CsrfEpoch {
+                epoch: 0,
+                expires_at: app.now + 900,
+            })
+            i = i + 1
+        }
+        let guest_new = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert guest_new.status == 500
+        let guest_existing = handle(mut app, request("GET", "/", "en-US", guest_cookie))?
+        assert guest_existing.status == 200
+        let authed = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert authed.status == 200
+        assert authed.body.contains("Hello, ana@example.com!")
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        // Flood the authenticated pool instead: signed-in forms
+        // fail closed, the login form still renders.
+        let i: u64 = 0
+        loop {
+            if app.csrf_epochs.len() >= MAX_CSRF_EPOCHS { break }
+            app.csrf_epochs.insert("flood-authed-${i}", CsrfEpoch {
+                epoch: 0,
+                expires_at: app.now + 3600,
+            })
+            i = i + 1
+        }
+        let authed = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert authed.status == 500
+        let guest = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert guest.status == 200
+        assert guest.body.contains("Sign in")
+    }
+}
+
+test "negative state anchor covers revoked and outbox rollback" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let secret = blood_security.bytes_of("reference-app-test-secret-0123456789")
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        assert drain_jobs(mut app, 0)? == 1
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let logout_req = browser_request("POST", "/logout", "en-US", cookie)
+        logout_req.form.insert("csrf", csrf_nth_from(home.body, 1))
+        assert handle(mut app, logout_req)?.status == 303
+        // Pin: audit seq=2, revoked = anon + logout rows,
+        // outbox = P + D + X rows.
+        let anchor = state_anchor(app)?
+        assert anchor.starts_with("v3 seq=2 ")
+        assert state_anchor_valid(secret, anchor)
+        assert !state_anchor_valid(secret, "${anchor}x")
+        assert !state_anchor_valid(
+            blood_security.bytes_of("another-secret-0123456789-0123456789"), anchor)
+        let parts = anchor.split(" ")
+        let anchor_hash = parts[2][5..parts[2].len()].clone()
+        let revoked_pin = parts[3][8..parts[3].len()].clone().split(":")
+        let outbox_pin = parts[4][7..parts[4].len()].clone().split(":")
+        let wal_pin = parts[5][4..parts[5].len()].clone().split(":")
+        let revoked_count = std.num.parse_u64(revoked_pin[0]) ?? 0
+        let outbox_count = std.num.parse_u64(outbox_pin[0]) ?? 0
+        let wal_count = std.num.parse_u64(wal_pin[0]) ?? 0
+        assert revoked_count == 2
+        assert outbox_count == 3
+        assert wal_count > 0
+        let revoked_snapshot = std.sys.Fs.read_text(app.revoked_path)?
+        let outbox_snapshot = std.sys.Fs.read_text(app.outbox_path)?
+        // Exact pin boots; state ahead of the pin (one more
+        // audited failure) boots too.
+        let pinned = App.new_with_external_state_anchor_v3(
+            secret, "app.wal", 1893456000, 2, anchor_hash,
+            revoked_count, revoked_pin[1].clone(),
+            outbox_count, outbox_pin[1].clone(),
+            wal_count, wal_pin[1].clone())?
+        assert pinned.audit_seq == 2
+        let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
+        let ahead = App.new_with_external_state_anchor_v3(
+            secret, "app.wal", 1893456000, 2, anchor_hash,
+            revoked_count, revoked_pin[1].clone(),
+            outbox_count, outbox_pin[1].clone(),
+            wal_count, wal_pin[1].clone())?
+        assert ahead.audit_seq == 3
+        // Roll .revoked back to its first row (the logged-out
+        // session would resurrect): boot refuses, although the
+        // audit pin alone is satisfied.
+        let first_revoked = revoked_snapshot.split("\n")[0].clone()
+        std.sys.Fs.write(app.revoked_path,
+            blood_security.bytes_of("${first_revoked}\n"))?
+        let revoked_rollback: i64 = try {
+            let _ = App.new_with_external_state_anchor_v3(
+                secret, "app.wal", 1893456000, 2, anchor_hash,
+                revoked_count, revoked_pin[1].clone(),
+                outbox_count, outbox_pin[1].clone(),
+                wal_count, wal_pin[1].clone())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert revoked_rollback == 599
+        // Substitute a valid-format revoked row at the same
+        // count: still refused (prefix hash differs).
+        let second_revoked = revoked_snapshot.split("\n")[1].clone()
+        let expiry = second_revoked.split(" ")[1].clone()
+        let forged = blood_security.sha256_hex("forged-revoked-row")
+        std.sys.Fs.write(app.revoked_path, blood_security.bytes_of(
+            "${first_revoked}\n${forged} ${expiry}\n"))?
+        let substituted: i64 = try {
+            let _ = App.new_with_external_state_anchor_v3(
+                secret, "app.wal", 1893456000, 2, anchor_hash,
+                revoked_count, revoked_pin[1].clone(),
+                outbox_count, outbox_pin[1].clone(),
+                wal_count, wal_pin[1].clone())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert substituted == 599
+        std.sys.Fs.write(app.revoked_path, blood_security.bytes_of(revoked_snapshot))?
+        // Roll .outbox back to empty (processed key forgotten,
+        // welcome mail would re-send): boot refuses.
+        std.sys.Fs.write(app.outbox_path, blood_security.bytes_of(""))?
+        let outbox_rollback: i64 = try {
+            let _ = App.new_with_external_state_anchor_v3(
+                secret, "app.wal", 1893456000, 2, anchor_hash,
+                revoked_count, revoked_pin[1].clone(),
+                outbox_count, outbox_pin[1].clone(),
+                wal_count, wal_pin[1].clone())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outbox_rollback == 599
+        // Restored files boot under the pin again, and the
+        // logged-out session is still revoked there.
+        std.sys.Fs.write(app.outbox_path, blood_security.bytes_of(outbox_snapshot))?
+        let restored = App.new_with_external_state_anchor_v3(
+            secret, "app.wal", 1893456000, 2, anchor_hash,
+            revoked_count, revoked_pin[1].clone(),
+            outbox_count, outbox_pin[1].clone(),
+            wal_count, wal_pin[1].clone())?
+        let replay = handle(mut restored, request("GET", "/", "en-US", cookie))?
+        assert replay.body.contains("Hello, guest!")
+        // A non-genesis hash pinned at count 0 is malformed.
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        let bad_pin: i64 = try {
+            let _ = App.new_with_external_state_anchor_v3(
+                secret, "app.wal", 1893456000, 0, zeros,
+                0, zeros, 0, zeros, 0, anchor_hash)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert bad_pin == 599
+    }
+}
+
+test "delete route overlap and traversal paths are plain 404s" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let id = add_note(mut app, cookie, "Keep me")?
+        let seq_before = app.audit_seq
+        // "/notes/delete" starts with "/notes/" and ends with
+        // "/delete" in the same segment; it used to trap on an
+        // inverted slice range for any signed-in caller.
+        let overlap = browser_request("POST", "/notes/delete", "en-US", cookie)
+        assert handle(mut app, overlap)?.status == 404
+        for path in ["/healthz", "/nope", "/notes/%31", "/notes/..%2f1", "/notes/${id}?x=1", "/notes/", "/notes//delete", "/%2e%2e/", "//", "/notes/${id}/delete/"] {
+            let r = handle(mut app, request("GET", path, "en-US", cookie))?
+            if path == "/healthz" { assert r.status == 200 } else { assert r.status == 404 }
+            assert r.set_cookie.is_empty()
+        }
+        let post_q = browser_request("POST", "/login?x=1", "en-US", cookie)
+        assert handle(mut app, post_q)?.status == 404
+        assert app.audit_seq == seq_before
+        assert app.notes.len() == 1
+    }
+}
+
+test "title rejects bidi c1 and invisible-only unicode" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        for bad in ["safe‮evil", "safe⁦evil", "safeevil", "safe evil", "safe﻿evil", "  ", "　", "​"] {
+            let req = browser_request("POST", "/notes", "en-US", cookie)
+            req.form.insert("csrf", csrf_from(home.body))
+            req.form.insert("title", bad.clone())
+            assert handle(mut app, req)?.status == 422
+        }
+        assert app.notes.len() == 0
+        // Multibyte boundary is in bytes: 250 x 2-byte = 500 ok.
+        let title = "".clone()
+        let i: u64 = 0
+        loop {
+            if i >= 250 { break }
+            title.push("é")
+            i = i + 1
+        }
+        assert title.len() == 500
+        let _ = add_note(mut app, cookie, title)?
+        let home2 = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let over = browser_request("POST", "/notes", "en-US", cookie)
+        over.form.insert("csrf", csrf_from(home2.body))
+        over.form.insert("title", "${title}é")
+        assert handle(mut app, over)?.status == 422
+        assert app.notes.len() == 1
+    }
+}
+
+test "outbox row for unknown recipient refuses boot" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let key = welcome_idempotency_key("mallory@example.com")
+        std.sys.Fs.write("app.wal.outbox", blood_security.bytes_of("P ${key} welcome-mail mallory@example.com\n"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+}
+
+test "clock rewind cannot revive expired session or csrf" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let create_csrf = csrf_from(home.body)
+        app.now = app.now + 7200
+        let expired = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert expired.body.contains("Hello, guest!")
+        // Rewind past issuance: still expired, and the old CSRF
+        // token does not come back either.
+        app.now = app.now - 7200
+        let revived = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert revived.body.contains("Hello, guest!")
+        let req = browser_request("POST", "/notes", "en-US", cookie)
+        req.form.insert("csrf", create_csrf)
+        req.form.insert("title", "time travel")
+        assert handle(mut app, req)?.status == 401
+        assert app.notes.len() == 0
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // A transient implausible future reading fails that
+        // request closed but does not brick the process.
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let sane = app.now
+        app.now = 9999999999
+        let garbage = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert garbage.status == 500
+        assert garbage.set_cookie.is_empty()
+        app.now = sane
+        let recovered = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert recovered.body.contains("Hello, ana@example.com!")
+    }
+}
+
+test "note id space exhaustion fails closed before audit" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        for bad_id in [9223372036854775807i64, 0i64, -5i64] {
+            app.next_note_id = bad_id
+            let seq_before = app.audit_seq
+            let req = browser_request("POST", "/notes", "en-US", cookie)
+            req.form.insert("csrf", csrf_from(home.body))
+            req.form.insert("title", "overflow")
+            assert handle(mut app, req)?.status == 503
+            assert app.audit_seq == seq_before
+        }
+        assert app.notes.len() == 0
+        // A next id that collides with an existing note too.
+        app.notes.push(Note { id: 7, owner: "ana@example.com", title: "taken" })
+        app.next_note_id = 7
+        let req = browser_request("POST", "/notes", "en-US", cookie)
+        req.form.insert("csrf", csrf_from(home.body))
+        req.form.insert("title", "duplicate id")
+        assert handle(mut app, req)?.status == 503
+        assert app.notes.len() == 1
+    }
+}
+
+test "cursor survives deletion and query variants are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let ana = sign_in(mut app)?
+        let i: i64 = 1
+        loop {
+            if i > 51 { break }
+            app.notes.push(Note { id: i, owner: "ana@example.com", title: "Paged note ${i}" })
+            i = i + 1
+        }
+        app.next_note_id = 52
+        let page1 = handle(mut app, request("GET", "/", "en-US", ana))?
+        let cursor = page1.body.split("/?cursor=")[1].split("\"")[0].clone()
+        let kept = Vec.new<Note>()
+        for n in app.notes { if n.id != 50 { kept.push(n.clone()) } }
+        app.notes = kept
+        let page2 = handle(mut app, request("GET", "/?cursor=${cursor}", "en-US", ana))?
+        assert page2.status == 200
+        assert page2.body.contains("Paged note 51<")
+        assert !page2.body.contains("/?cursor=")
+        for bad in ["/?cursor=", "/?cursor=${cursor}&cursor=${cursor}", "/?cursor=${cursor}%26x=1", "/?cursor=${cursor}#frag", "/?", "/?x=1", "/?cursor=v1.99999999999999999999999.abc", "/?cursor=v1.0.abc", "/?cursor=v1.-1.abc", "/?cursor=v1.01.abc", "/?CURSOR=${cursor}"] {
+            let r = handle(mut app, request("GET", bad, "en-US", ana))?
+            assert r.status == 400
+            assert r.set_cookie.is_empty()
+        }
+    }
+}
+
+test "session expiry boundary is exact" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        app.now = app.now + 3599
+        let alive = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert alive.body.contains("Hello, ana@example.com!")
+        app.now = app.now + 1
+        let dead = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert dead.body.contains("Hello, guest!")
+    }
+}
+
+test "audit reorder and duplicate lines refuse boot, head one behind re-anchors" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
+        let _ = sign_in(mut app)?
+        let text = std.sys.Fs.read_text(app.audit_path)?
+        let l1 = text.split("\n")[0].clone()
+        let l2 = text.split("\n")[1].clone()
+        std.sys.Fs.write(app.audit_path, blood_security.bytes_of("${l2}\n${l1}\n"))?
+        let outcome: i64 = try { let _ = restart_app()?; 200 } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
+        let text = std.sys.Fs.read_text(app.audit_path)?
+        let l1 = text.split("\n")[0].clone()
+        std.sys.Fs.write(app.audit_path, blood_security.bytes_of("${l1}\n${l1}\n"))?
+        let outcome: i64 = try { let _ = restart_app()?; 200 } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // Head one behind the audit file is the crash window
+        // between the two appends: boots and re-anchors.
+        let app = test_app()?
+        let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
+        let _ = sign_in(mut app)?
+        let head = std.sys.Fs.read_text("${app.queue_path}.audit-head")?
+        let h1 = head.split("\n")[0].clone()
+        std.sys.Fs.write("${app.queue_path}.audit-head", blood_security.bytes_of("${h1}\n"))?
+        let restarted = restart_app()?
+        assert restarted.audit_seq == 2
+        let head2 = std.sys.Fs.read_text("${app.queue_path}.audit-head")?
+        assert head2.contains("seq=2 ")
+    }
+}
+
+test "quota boundary at 1000 and delete frees a slot" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let i: i64 = 0
+        loop {
+            if i >= 999 { break }
+            app.notes.push(Note { id: 10000 + i, owner: "ana@example.com", title: "filler" })
+            i = i + 1
+        }
+        app.next_note_id = 20000
+        let id1000 = add_note(mut app, cookie, "thousandth")?
+        assert app.notes.len() == 1000
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let over = browser_request("POST", "/notes", "en-US", cookie)
+        over.form.insert("csrf", csrf_from(home.body))
+        over.form.insert("title", "one too many")
+        assert handle(mut app, over)?.status == 422
+        let detail = handle(mut app, request("GET", "/notes/${id1000}", "en-US", cookie))?
+        let del = browser_request("POST", "/notes/${id1000}/delete", "en-US", cookie)
+        del.form.insert("csrf", csrf_from(detail.body))
+        assert handle(mut app, del)?.status == 303
+        let _ = add_note(mut app, cookie, "back under quota")?
+        assert app.notes.len() == 1000
+    }
+}
+
+test "credential caps and email aliasing are uniform" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // Plus-addressing, trailing-dot domain, and fullwidth
+        // lookalikes do not alias the seeded account.
+        assert login_attempt(mut app, "ana+tag@example.com", "correct horse battery staple")?.status == 401
+        assert login_attempt(mut app, "ana@example.com.", "correct horse battery staple")?.status == 401
+        assert login_attempt(mut app, "ａna@example.com", "correct horse battery staple")?.status == 401
+        assert login_attempt(mut app, "ana@example.com", long_str(1024))?.status == 401
+        assert login_attempt(mut app, "ana@example.com", long_str(1025))?.status == 401
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // A newline in the email cannot forge an audit line:
+        // the subject is sanitized and the chain still boots.
+        let app = test_app()?
+        let r = login_attempt(mut app, "ana@example.com\nseq=99 forged", "wrong")?
+        assert r.status == 401
+        let restarted = restart_app()?
+        assert restarted.audit_seq == 1
+    }
+}
+
+test "duplicate and huge welcome jobs converge to one mail" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = sign_in(mut app)?
+        let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
+        let payload = "v1|${welcome_idempotency_key("ana@example.com")}|ana@example.com"
+        let _ = q.enqueue("welcome-mail", payload, 3, 0)?
+        let _ = q.enqueue("welcome-mail", payload, 3, 0)?
+        let _ = q.enqueue("welcome-mail", long_str(100000), 1, 0)?
+        let done = drain_jobs(mut app, 0)?
+        assert app.mail_log.len() == 1
+        assert done == 3
+        let check = bloodstack_queue.Queue.open_durable(app.queue_path)?
+        assert check.dead_letters().len() == 1
+    }
+}
+
+// ---------- subject-wide revocation + WAL pin ----------
+
+test "negative sign out everywhere kills every subject session only" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let first = sign_in(mut app)?
+        let second = sign_in(mut app)?
+        let bima = sign_in_as(mut app, "bima@example.com")?
+        let home = handle(mut app, request("GET", "/", "en-US", first))?
+        // Cross-action: the plain logout token cannot drive
+        // logout-all, and the failed attempt kills nothing.
+        let cross = browser_request("POST", "/logout-all", "en-US", first)
+        cross.form.insert("csrf", csrf_nth_from(home.body, 1))
+        assert handle(mut app, cross)?.status == 403
+        let still = handle(mut app, request("GET", "/", "en-US", second))?
+        assert still.body.contains("Hello, ana@example.com!")
+        // Guest and wrong method get nothing.
+        assert handle(mut app, browser_request("POST", "/logout-all", "en-US", ""))?.status == 401
+        assert handle(mut app, request("GET", "/logout-all", "en-US", first))?.status == 404
+        // The real bump: current, other-device, and replayed
+        // sessions of the subject all die; bima is untouched.
+        let req = browser_request("POST", "/logout-all", "en-US", first)
+        req.form.insert("csrf", csrf_nth_from(home.body, 2))
+        let r = handle(mut app, req)?
+        assert r.status == 303
+        assert subject_epoch(app, "ana@example.com") == 1
+        for cookie in [first.clone(), second.clone()] {
+            let replay = handle(mut app, request("GET", "/", "en-US", cookie))?
+            assert replay.body.contains("Hello, guest!")
+            let note = browser_request("POST", "/notes", "en-US", cookie)
+            note.form.insert("title", "Replay note")
+            assert handle(mut app, note)?.status == 401
+        }
+        let bima_home = handle(mut app, request("GET", "/", "en-US", bima))?
+        assert bima_home.body.contains("Hello, bima@example.com!")
+        // Durable across restart, and a fresh sign-in mints at
+        // the new epoch and works.
+        let restarted = restart_app()?
+        assert subject_epoch(restarted, "ana@example.com") == 1
+        let after = handle(mut restarted, request("GET", "/", "en-US", second))?
+        assert after.body.contains("Hello, guest!")
+        let fresh = sign_in(mut restarted)?
+        let fresh_home = handle(mut restarted, request("GET", "/", "en-US", fresh))?
+        assert fresh_home.body.contains("Hello, ana@example.com!")
+        // Operator wiring refuses unknown subjects, writes
+        // nothing for them.
+        assert !revoke_subject_sessions(mut restarted, "nobody@example.com")?
+        assert !revoke_subject_sessions(mut restarted, "anon")?
+        assert subject_epoch(restarted, "ana@example.com") == 1
+    }
+}
+
+test "negative planted subject epoch rows and pre-epoch sessions refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let secret = blood_security.bytes_of("reference-app-test-secret-0123456789")
+        let app = test_app()?
+        let _ = sign_in(mut app)?
+        // A pre-epoch session (old data shape, valid MAC) is
+        // signed-out, not grandfathered.
+        let legacy = match bloodstack_auth.create_session(
+            secret, SESSION_COOKIE_NAME, "ana@example.com", "name=Ana",
+            blood_security.bytes_of("legacy-entropy-0123456789-abcdef"),
+            1893456000, 3600) {
+            .Ok(v) => v,
+            .Err(_) => "",
+        }
+        assert !legacy.is_empty()
+        let legacy_home = handle(mut app,
+            request("GET", "/", "en-US", "${SESSION_COOKIE_NAME}=${legacy}"))?
+        assert legacy_home.body.contains("Hello, guest!")
+        // Planted epoch rows refuse boot: gap epoch, unknown
+        // subject hash, and a repeat after a real bump.
+        let snapshot = std.sys.Fs.read_text(app.revoked_path)?
+        let ana_hash = blood_security.sha256_hex(
+            "bloodstack-reference-app/subject-epoch/v1\nana@example.com")
+        for row in ["S ${ana_hash} 2",
+                    "S ${blood_security.sha256_hex("stranger")} 1",
+                    "S ${ana_hash} 01",
+                    "S ${ana_hash} 0"] {
+            std.sys.Fs.write(app.revoked_path,
+                blood_security.bytes_of("${snapshot}${row}\n"))?
+            let outcome: i64 = try {
+                let _ = test_app()?
+                200
+            } catch { std.Malformed { .. } => 599, _ => ? }
+            assert outcome == 599
+        }
+        std.sys.Fs.write(app.revoked_path, blood_security.bytes_of(snapshot))?
+        assert revoke_subject_sessions(mut app, "ana@example.com")?
+        let bumped = std.sys.Fs.read_text(app.revoked_path)?
+        std.sys.Fs.write(app.revoked_path,
+            blood_security.bytes_of("${bumped}S ${ana_hash} 1\n"))?
+        let repeat: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert repeat == 599
+        std.sys.Fs.write(app.revoked_path, blood_security.bytes_of(bumped))?
+        let ok = test_app()?
+        assert subject_epoch(ok, "ana@example.com") == 1
+    }
+}
+
+test "negative wal rollback substitution and deletion refuse pinned boot" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let secret = blood_security.bytes_of("reference-app-test-secret-0123456789")
+        let app = test_app()?
+        let _ = sign_in(mut app)?
+        assert drain_jobs(mut app, 0)? == 1
+        let anchor = state_anchor(app)?
+        assert state_anchor_valid(secret, anchor)
+        // A v2-shaped line (no WAL prefix) no longer verifies.
+        assert !state_anchor_valid(secret,
+            "v2 seq=1 hash=${anchor.split(" ")[2][5..69]} revoked=1:${anchor.split(" ")[3][10..74]} outbox=3:${anchor.split(" ")[4][9..73]} mac=${anchor.split(" ")[6][4..68]}")
+        let parts = anchor.split(" ")
+        let seq = std.num.parse_u64(parts[1][4..parts[1].len()]) ?? 0
+        let anchor_hash = parts[2][5..parts[2].len()].clone()
+        let revoked_pin = parts[3][8..parts[3].len()].clone().split(":")
+        let outbox_pin = parts[4][7..parts[4].len()].clone().split(":")
+        let wal_pin = parts[5][4..parts[5].len()].clone().split(":")
+        let revoked_count = std.num.parse_u64(revoked_pin[0]) ?? 0
+        let outbox_count = std.num.parse_u64(outbox_pin[0]) ?? 0
+        let wal_count = std.num.parse_u64(wal_pin[0]) ?? 0
+        assert wal_count >= 2
+        let wal_snapshot = std.sys.Fs.read_text(app.queue_path)?
+        // Exact pin boots; records appended since (ahead) boot.
+        let pinned = App.new_with_external_state_anchor_v3(
+            secret, "app.wal", 1893456000, seq, anchor_hash,
+            revoked_count, revoked_pin[1].clone(),
+            outbox_count, outbox_pin[1].clone(),
+            wal_count, wal_pin[1].clone())?
+        assert pinned.audit_seq == seq
+        let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
+        let payload = "v1|${welcome_idempotency_key("ana@example.com")}|ana@example.com"
+        let _ = q.enqueue("welcome-mail", payload, 3, 0)?
+        let ahead = App.new_with_external_state_anchor_v3(
+            secret, "app.wal", 1893456000, seq, anchor_hash,
+            revoked_count, revoked_pin[1].clone(),
+            outbox_count, outbox_pin[1].clone(),
+            wal_count, wal_pin[1].clone())?
+        assert ahead.audit_seq == seq
+        // Roll the WAL back to its first record (the dispatched
+        // job would vanish while outbox says D): boot refuses.
+        let first_wal = wal_snapshot.split("\n")[0].clone()
+        std.sys.Fs.write(app.queue_path,
+            blood_security.bytes_of("${first_wal}\n"))?
+        let rollback: i64 = try {
+            let _ = App.new_with_external_state_anchor_v3(
+                secret, "app.wal", 1893456000, seq, anchor_hash,
+                revoked_count, revoked_pin[1].clone(),
+                outbox_count, outbox_pin[1].clone(),
+                wal_count, wal_pin[1].clone())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert rollback == 599
+        // Substitute a record at the same count: still refused.
+        let lines = wal_snapshot.split("\n")
+        let forged_wal = "${lines[0]}\nforged-record\n"
+        let rest: u64 = 2
+        let rebuilt = forged_wal.clone()
+        loop {
+            if rest >= wal_count { break }
+            rebuilt.push("${lines[rest]}\n")
+            rest = rest + 1
+        }
+        std.sys.Fs.write(app.queue_path, blood_security.bytes_of(rebuilt))?
+        let substituted: i64 = try {
+            let _ = App.new_with_external_state_anchor_v3(
+                secret, "app.wal", 1893456000, seq, anchor_hash,
+                revoked_count, revoked_pin[1].clone(),
+                outbox_count, outbox_pin[1].clone(),
+                wal_count, wal_pin[1].clone())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert substituted == 599
+        // Delete the WAL entirely: refused. Restore: boots.
+        std.sys.Fs.remove(app.queue_path)?
+        let deleted: i64 = try {
+            let _ = App.new_with_external_state_anchor_v3(
+                secret, "app.wal", 1893456000, seq, anchor_hash,
+                revoked_count, revoked_pin[1].clone(),
+                outbox_count, outbox_pin[1].clone(),
+                wal_count, wal_pin[1].clone())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert deleted == 599
+        // Torn tail after the pinned prefix (crash window):
+        // pinned boot still succeeds, but exporting a fresh
+        // anchor over the torn WAL refuses until the queue
+        // truncates it.
+        std.sys.Fs.write(app.queue_path,
+            blood_security.bytes_of("${wal_snapshot}torn-partial-record"))?
+        let torn_boot = App.new_with_external_state_anchor_v3(
+            secret, "app.wal", 1893456000, seq, anchor_hash,
+            revoked_count, revoked_pin[1].clone(),
+            outbox_count, outbox_pin[1].clone(),
+            wal_count, wal_pin[1].clone())?
+        assert torn_boot.audit_seq == seq
+        let torn_export: i64 = try {
+            let _ = state_anchor(app)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert torn_export == 599
+        std.sys.Fs.write(app.queue_path, blood_security.bytes_of(wal_snapshot))?
+        let restored = App.new_with_external_state_anchor_v3(
+            secret, "app.wal", 1893456000, seq, anchor_hash,
+            revoked_count, revoked_pin[1].clone(),
+            outbox_count, outbox_pin[1].clone(),
+            wal_count, wal_pin[1].clone())?
+        assert restored.audit_seq == seq
+    }
+}
+
+// ---------- r6 differential: limiter enumeration, adapter
+// without Origin metadata ----------
+
+test "negative r6 bucket flood cannot enumerate accounts via limiter" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // Simulate the state after flooding distinct unknown
+        // accounts until every one of the 1024 shared unknown
+        // buckets is spent (seeding the exhausted limiters
+        // directly, the same shortcut the flood test above
+        // uses; doing it over HTTP would be 5120 Argon2
+        // verifies). A candidate unknown account now lands in
+        // a spent bucket on its very first attempt, while a
+        // known account's exact limiter is untouched -- if the
+        // limited response differed from a wrong-password
+        // response, that first attempt would enumerate the
+        // candidate.
+        let b: u64 = 0
+        loop {
+            if b >= 1024 { break }
+            match blood_security.RateLimiter.new(5.0, 0.1, app.now.to_u64() * 1000) {
+                .Ok(spent) => {
+                    let k: u64 = 0
+                    loop {
+                        if k >= 5 { break }
+                        assert blood_security.RateLimiter.allow(mut spent, app.now.to_u64() * 1000)
+                        k = k + 1
+                    }
+                    app.login_limiters.insert("unknown:b${b}", spent)
+                },
+                .Err(_) => { assert false },
+            }
+            b = b + 1
+        }
+        let unknown = login_attempt(mut app, "candidate@example.com", "wrong password")?
+        let known = login_attempt(mut app, "ana@example.com", "wrong password")?
+        assert unknown.status == 401
+        assert known.status == 401
+        assert unknown.body == known.body
+        assert unknown.set_cookie.is_empty()
+        assert known.set_cookie.is_empty()
+        // Exhausting a known account's exact limiter is the
+        // same uniform refusal, even with the correct
+        // password: no 429 oracle in either direction.
+        let i: u64 = 0
+        loop {
+            if i >= 4 { break }
+            assert login_attempt(mut app, "ana@example.com", "wrong password")?.status == 401
+            i = i + 1
+        }
+        let blocked = login_attempt(mut app, "ana@example.com", "correct horse battery staple")?
+        assert blocked.status == 401
+        assert blocked.body == unknown.body
+        assert blocked.set_cookie.is_empty()
+    }
+}
+
+test "negative r6 adapter without origin metadata is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let token = csrf_nth_from(home.body, 0)
+        // Genuine cookie + genuine CSRF token, but the adapter
+        // supplied no Origin, Host, or Sec-Fetch-Site at all:
+        // fail closed instead of silently dropping the Origin
+        // layer, and do not burn the token.
+        let bare = request("POST", "/notes", "en-US", cookie)
+        bare.form.insert("csrf", token.clone())
+        bare.form.insert("title", "No metadata")
+        assert handle(mut app, bare)?.status == 403
+        assert app.notes.len() == 0
+        // Host alone is partial metadata, same refusal.
+        let host_only = request("POST", "/notes", "en-US", cookie)
+        host_only.host = "notes.example.com"
+        host_only.form.insert("csrf", token.clone())
+        host_only.form.insert("title", "Host only")
+        assert handle(mut app, host_only)?.status == 403
+        assert app.notes.len() == 0
+        // The token survived: the same form through an adapter
+        // that copies the headers succeeds.
+        let ok = browser_request("POST", "/notes", "en-US", cookie)
+        ok.form.insert("csrf", token.clone())
+        ok.form.insert("title", "With metadata")
+        assert handle(mut app, ok)?.status == 303
+        assert app.notes.len() == 1
+        // Sec-Fetch-Site alone (an adapter that copies only
+        // Fetch Metadata) is still a real layer: the exact
+        // same-origin token passes.
+        let home2 = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let fetch_only = request("POST", "/notes", "en-US", cookie)
+        fetch_only.sec_fetch_site = "same-origin"
+        fetch_only.form.insert("csrf", csrf_nth_from(home2.body, 0))
+        fetch_only.form.insert("title", "Fetch metadata only")
+        assert handle(mut app, fetch_only)?.status == 303
+        assert app.notes.len() == 2
+        // Login is state-changing too: valid credentials and a
+        // genuine pre-login token without metadata get 403,
+        // and the token still works once metadata is present.
+        let guest = handle(mut app, request("GET", "/", "en-US", ""))?
+        let bare_login = request("POST", "/login", "en-US", guest.set_cookie.split(";")[0].clone())
+        bare_login.form.insert("csrf", csrf_from(guest.body))
+        bare_login.form.insert("email", "bima@example.com")
+        bare_login.form.insert("password", "correct horse battery staple")
+        assert handle(mut app, bare_login)?.status == 403
+        bare_login.origin = "https://notes.example.com"
+        bare_login.host = "notes.example.com"
+        bare_login.sec_fetch_site = "same-origin"
+        assert handle(mut app, bare_login)?.status == 303
+        // Safe methods need no metadata.
+        assert handle(mut app, request("GET", "/healthz", "en-US", ""))?.status == 200
+    }
+}
+
+// ---------- r7 differential: residual limiter / Origin /
+// vendor DELETE ----------
+
+test "negative r7 malformed ipv6 and oversized label origins refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let token = csrf_nth_from(home.body, 0)
+        // Origin and Host match byte for byte and the cookie +
+        // CSRF token are genuine, but the host itself is not an
+        // address/name a browser serializes: double "::"
+        // compression, a group over four hex digits, nine
+        // groups, a non-tail or invalid dotted quad, and a
+        // leading-zero octet.
+        for pair in ["https://[1::2::3]|[1::2::3]",
+                "https://[12345::]|[12345::]",
+                "https://[1:2:3:4:5:6:7:8:9]|[1:2:3:4:5:6:7:8:9]",
+                "https://[1:2:3:4:5:6:7]|[1:2:3:4:5:6:7]",
+                "https://[::ffff:999.1.1.1]|[::ffff:999.1.1.1]",
+                "https://[::ffff:192.000.2.1]|[::ffff:192.000.2.1]",
+                "https://[192.0.2.1::]|[192.0.2.1::]",
+                "https://[::ffff:192.0.2]|[::ffff:192.0.2]"] {
+            let parts = pair.split("|")
+            let req = browser_request("POST", "/notes", "en-US", cookie)
+            req.origin = parts[0].clone()
+            req.host = parts[1].clone()
+            req.form.insert("csrf", token.clone())
+            req.form.insert("title", "Malformed IPv6 origin")
+            assert handle(mut app, req)?.status == 403
+        }
+        // A DNS label over 63 bytes is likewise not a name a
+        // browser serializes, matching Host notwithstanding.
+        let long_host = "${long_str(64)}.example.com"
+        let long_req = browser_request("POST", "/notes", "en-US", cookie)
+        long_req.origin = "https://${long_host}"
+        long_req.host = long_host.clone()
+        long_req.form.insert("csrf", token.clone())
+        long_req.form.insert("title", "Oversized label")
+        assert handle(mut app, long_req)?.status == 403
+        assert app.notes.len() == 0
+        // The token survived: a valid dotted-quad tail, the
+        // expanded eight-group form, and an explicit :443
+        // Origin against a bare Host all still pass.
+        let tail = browser_request("POST", "/notes", "en-US", cookie)
+        tail.origin = "https://[::ffff:192.0.2.1]"
+        tail.host = "[::ffff:192.0.2.1]"
+        tail.form.insert("csrf", token.clone())
+        tail.form.insert("title", "IPv4 tail")
+        assert handle(mut app, tail)?.status == 303
+        let home2 = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let expanded = browser_request("POST", "/notes", "en-US", cookie)
+        expanded.origin = "https://[1:2:3:4:5:6:7:8]"
+        expanded.host = "[1:2:3:4:5:6:7:8]"
+        expanded.form.insert("csrf", csrf_nth_from(home2.body, 0))
+        expanded.form.insert("title", "Expanded IPv6")
+        assert handle(mut app, expanded)?.status == 303
+        let home3 = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let port = browser_request("POST", "/notes", "en-US", cookie)
+        port.origin = "https://notes.example.com:443"
+        port.host = "notes.example.com"
+        port.form.insert("csrf", csrf_nth_from(home3.body, 0))
+        port.form.insert("title", "Explicit default port")
+        assert handle(mut app, port)?.status == 303
+        assert app.notes.len() == 3
+    }
+}
+
+test "negative r7 vendor delete and unknown methods never delete" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let id = add_note(mut app, cookie, "Keep me too")?
+        let detail = handle(mut app, request("GET", "/notes/${id}", "en-US", cookie))?
+        let token = csrf_from(detail.body)
+        // DELETE is a method the vendor fetch-metadata decision
+        // knows: same-origin passes that layer, then routing
+        // refuses it (only POST .../delete deletes), even with
+        // the genuine delete token. Cross-site and metadata-
+        // free DELETEs die at the Origin layer instead.
+        let del = browser_request("DELETE", "/notes/${id}/delete", "en-US", cookie)
+        del.form.insert("csrf", token.clone())
+        assert handle(mut app, del)?.status == 404
+        let cross = browser_request("DELETE", "/notes/${id}/delete", "en-US", cookie)
+        cross.sec_fetch_site = "cross-site"
+        cross.form.insert("csrf", token.clone())
+        assert handle(mut app, cross)?.status == 403
+        let bare = request("DELETE", "/notes/${id}/delete", "en-US", cookie)
+        bare.form.insert("csrf", token.clone())
+        assert handle(mut app, bare)?.status == 403
+        // PUT/PATCH take the same vendor-known, route-refused
+        // path; an unknown method with Sec-Fetch-Site present
+        // is vendor-Unknown and fails closed, while without it
+        // a matching Origin/Host pair still only reaches the
+        // routing 404.
+        for method in ["PUT", "PATCH"] {
+            let req = browser_request(method.clone(), "/notes/${id}/delete", "en-US", cookie)
+            req.form.insert("csrf", token.clone())
+            assert handle(mut app, req)?.status == 404
+        }
+        let purge = browser_request("PURGE", "/notes/${id}/delete", "en-US", cookie)
+        purge.form.insert("csrf", token.clone())
+        assert handle(mut app, purge)?.status == 403
+        let purge_bare = browser_request("PURGE", "/notes/${id}/delete", "en-US", cookie)
+        purge_bare.sec_fetch_site = ""
+        purge_bare.form.insert("csrf", token.clone())
+        assert handle(mut app, purge_bare)?.status == 404
+        // Safe-method bypass of the Origin layer buys nothing:
+        // OPTIONS/HEAD are plain 404s and no CORS grant is
+        // emitted for a cross-site preflight to read.
+        let preflight = browser_request("OPTIONS", "/notes/${id}/delete", "en-US", cookie)
+        preflight.sec_fetch_site = "cross-site"
+        preflight.origin = "https://evil.example.com"
+        let pre = handle(mut app, preflight)?
+        assert pre.status == 404
+        assert (pre.headers.lookup("Access-Control-Allow-Origin") ?? "").is_empty()
+        assert handle(mut app, request("HEAD", "/notes/${id}", "en-US", cookie))?.status == 404
+        assert app.notes.len() == 1
+        // None of it burned the delete token: the real POST
+        // delete still works exactly once.
+        let ok = browser_request("POST", "/notes/${id}/delete", "en-US", cookie)
+        ok.form.insert("csrf", token.clone())
+        assert handle(mut app, ok)?.status == 303
+        assert app.notes.len() == 0
+    }
+}
+
+test "negative r7 limiter refill boundary and early refusals" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // Refusals before the limiter -- cross-origin and bad
+        // CSRF -- must not spend the victim's allowance: eight
+        // of each with the correct password, then four wrong
+        // passwords, and the correct fifth attempt still signs
+        // in (capacity is five).
+        let i: u64 = 0
+        loop {
+            if i >= 8 { break }
+            let guest = handle(mut app, request("GET", "/", "en-US", ""))?
+            let cross = browser_request("POST", "/login", "en-US", guest.set_cookie.split(";")[0].clone())
+            cross.origin = "https://evil.example.com"
+            cross.form.insert("csrf", csrf_from(guest.body))
+            cross.form.insert("email", "ana@example.com")
+            cross.form.insert("password", "correct horse battery staple")
+            assert handle(mut app, cross)?.status == 403
+            let guest2 = handle(mut app, request("GET", "/", "en-US", ""))?
+            let forged = browser_request("POST", "/login", "en-US", guest2.set_cookie.split(";")[0].clone())
+            forged.form.insert("csrf", "v1.1893459600.forged.forged")
+            forged.form.insert("email", "ana@example.com")
+            forged.form.insert("password", "correct horse battery staple")
+            assert handle(mut app, forged)?.status == 403
+            i = i + 1
+        }
+        let j: u64 = 0
+        loop {
+            if j >= 4 { break }
+            assert login_attempt(mut app, "ana@example.com", "wrong password")?.status == 401
+            j = j + 1
+        }
+        assert login_attempt(mut app, "ana@example.com", "correct horse battery staple")?.status == 303
+        // The bucket is now empty and refill is one token per
+        // ten seconds: at +9s the correct password is still
+        // refused uniformly, at +10s exactly one attempt is
+        // allowed, and the next is refused again -- a denied
+        // attempt at +9s does not reset the refill baseline.
+        app.now = app.now + 9
+        let early = login_attempt(mut app, "ana@example.com", "correct horse battery staple")?
+        assert early.status == 401
+        assert early.body == "invalid credentials"
+        app.now = app.now + 1
+        assert login_attempt(mut app, "ana@example.com", "correct horse battery staple")?.status == 303
+        assert login_attempt(mut app, "ana@example.com", "correct horse battery staple")?.status == 401
     }
 }

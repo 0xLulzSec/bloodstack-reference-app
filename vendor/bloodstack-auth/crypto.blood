@@ -913,8 +913,11 @@ pub fn ecdsa_der_to_raw(der: Vec<u8>, coord_len: u64) -> Result<Vec<u8>, str> {
 // strict RFC 8032 and ZIP-215 style verifiers, so a small-order
 // or non-canonical public key, R, or S >= L is refused here
 // regardless of the std variant. The blacklist is the standard
-// set of small-order point encodings (including sign-bit and
-// non-canonical y variants).
+// set of small-order point encodings: the identity, the
+// order-2 and order-4 points, and all four order-8 points
+// (including sign-bit and non-canonical y variants). The
+// prime-order base point B (586666...66) is valid and is
+// deliberately not in this list.
 
 pub fn ed25519_point_valid(enc: Vec<u8>) -> bool {
     if enc.len() != 32 { return false }
@@ -942,17 +945,20 @@ pub fn ed25519_point_valid(enc: Vec<u8>) -> bool {
             if rest_ff { return false }
         }
     }
-    let hex = hex_encode(enc)
+    // hex_encode is uppercase; the list below is lowercase.
+    let hex = std.text.ascii_lower_str(hex_encode(enc))
     for bad in [
         "0000000000000000000000000000000000000000000000000000000000000000",
         "0100000000000000000000000000000000000000000000000000000000000000",
-        "5866666666666666666666666666666666666666666666666666666666666666",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
         "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
         "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
         "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
         "0000000000000000000000000000000000000000000000000000000000000080",
         "0100000000000000000000000000000000000000000000000000000000000080",
-        "58666666666666666666666666666666666666666666666666666666666666e6",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
         "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",

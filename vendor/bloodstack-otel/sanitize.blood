@@ -1,0 +1,1732 @@
+namespace bloodstack_otel
+
+// Sanitisation layer applied at every ingest point (span/log/metric/
+// resource attributes, error messages, log bodies) and again at export
+// as defence in depth. Telemetry must never carry credentials or PII
+// to a collector.
+//
+// Attribute policy is an ALLOWLIST PER SIGNAL, not a denylist: only
+// built-in semantic-convention keys for that signal (plus keys the
+// caller explicitly allowlists on the Tracer/Meter/Logger/Resource)
+// keep their values; every other key's value is redacted wholesale.
+// A sensitive key (authorization, password, user.email, db.statement,
+// ...) is redacted even if allowlisted — allowlisting can never
+// resurrect a credential. Free text (log bodies, span names, error
+// messages) cannot be allowlisted, so it is scanned for credential
+// patterns (Bearer/Basic, key=value secrets, JWTs, URL userinfo,
+// e-mail addresses); that scan is a denylist and not a proof, so
+// still prefer route templates over raw URLs in free text.
+
+pub fn redacted_value() -> str { "[REDACTED]" }
+pub fn max_attr_value_len() -> u64 { 1024 }
+pub fn max_attr_key_len() -> u64 { 256 }
+pub fn max_text_len() -> u64 { 8192 }
+pub fn max_attrs_per_set() -> u64 { 128 }
+
+fn lower_ascii(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn contains_sub(hay: str, needle: str) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i + needle.len() > hay.len() { break }
+        let j: u64 = 0
+        let ok = true
+        loop {
+            if j >= needle.len() { break }
+            if hay.byte(i + j) != needle.byte(j) { ok = false; break }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn is_alnum_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+// Percent-decode a key for the sensitive check only, so an encoded
+// spelling ("pass%77ord" in baggage) cannot slip past a downstream
+// decoder that would read it as "password".
+fn pct_decode_key(key: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        if key.byte(i) == 37 && i + 2 < key.len()
+            && is_hex_byte(key.byte(i + 1)) && is_hex_byte(key.byte(i + 2)) {
+            buf.push_byte((hex_val(key.byte(i + 1)) * 16 + hex_val(key.byte(i + 2))).to_u8())
+            i = i + 3
+        } else {
+            buf.push_byte(key.byte(i))
+            i = i + 1
+        }
+    }
+    buf.to_str() ?? key.clone()
+}
+
+fn sensitive_segment(seg: str) -> bool {
+    seg == "authorization" || seg == "auth" || seg == "cookie"
+        || seg == "password" || seg == "passwd" || seg == "pwd"
+        || seg == "passphrase" || seg == "secret" || seg == "token"
+        || seg == "apikey" || seg == "credential" || seg == "credentials"
+        || seg == "session" || seg == "email" || seg == "phone"
+        || seg == "ssn" || seg == "bearer" || seg == "private"
+        || seg == "otp" || seg == "cvv" || seg == "cvc" || seg == "pin"
+        || seg == "dsn" || seg == "jwt" || seg == "totp"
+        || seg == "passcode"
+        || seg == "iban" || seg == "passport"
+        // Non-English credential words (Latin script; non-Latin keys
+        // are already refused by valid_attr_key / baggage tokens).
+        || seg == "sandi" || seg == "katasandi" || seg == "laluan"
+        || seg == "passwort" || seg == "kennwort" || seg == "senha"
+        || seg == "wachtwoord" || seg == "contrasena"
+        || seg == "motdepasse" || seg == "heslo" || seg == "haslo"
+        || seg == "jelszo" || seg == "salasana" || seg == "parola"
+        || seg == "sifre" || seg == "matkhau" || seg == "passord"
+        || seg == "adgangskode" || seg == "losenord" || seg == "clave"
+}
+
+// A key is sensitive when any segment is a credential/PII word, or
+// the separator-stripped key contains a known secret-bearing
+// compound. Segments split on non-alphanumerics AND camelCase
+// boundaries, so "clientSecret", "api.key", "pass-word" and
+// "pass%77ord" are all caught; segment matching still avoids false
+// hits like "author" / "tokenizer".
+pub fn is_sensitive_key(key: str) -> bool {
+    let decoded = normalize_text_encoding(pct_decode_key(key))
+    let k = lower_ascii(decoded)
+    if k == "db.statement" || k == "db.query.text" { return true }
+    // Alphanumeric-only form catches every separator spelling of a
+    // compound: api_key / api-key / api.key / apiKey -> "apikey".
+    let flat_buf = std.bytes.Bytes.new()
+    let fi: u64 = 0
+    loop {
+        if fi >= k.len() { break }
+        if is_alnum_byte(k.byte(fi)) { flat_buf.push_byte(k.byte(fi)) }
+        fi = fi + 1
+    }
+    let flat = flat_buf.to_str() ?? ""
+    let compounds = Vec.new<str>()
+    compounds.push("apikey"); compounds.push("privatekey")
+    compounds.push("accesstoken"); compounds.push("refreshtoken")
+    compounds.push("authtoken"); compounds.push("clientsecret")
+    compounds.push("sessionid"); compounds.push("sessionkey")
+    compounds.push("passwordhash"); compounds.push("secretkey")
+    compounds.push("signingkey"); compounds.push("encryptionkey")
+    compounds.push("masterkey"); compounds.push("accesskey")
+    compounds.push("password"); compounds.push("passphrase")
+    compounds.push("creditcard"); compounds.push("debitcard")
+    compounds.push("cardnumber"); compounds.push("bearertoken")
+    compounds.push("dbstatement"); compounds.push("dbquerytext")
+    compounds.push("katasandi"); compounds.push("katalaluan")
+    compounds.push("motdepasse"); compounds.push("passwort")
+    compounds.push("kennwort"); compounds.push("wachtwoord")
+    compounds.push("contrasena"); compounds.push("adgangskode")
+    // Differential r5: OAuth/connection/MFA credential compounds
+    // that carried no already-sensitive segment.
+    compounds.push("clientassertion"); compounds.push("connectionstring")
+    compounds.push("databaseurl"); compounds.push("redisurl")
+    compounds.push("mongodburi"); compounds.push("mfacode")
+    compounds.push("recoverycode"); compounds.push("backupcode")
+    compounds.push("licensekey"); compounds.push("sshkey")
+    compounds.push("serviceaccountkey")
+    for c in compounds {
+        if contains_sub(flat, c) { return true }
+    }
+    // Concatenated lowercase compounds: "useremail", "sessioncookie",
+    // "apisecret" carry no separator or camelCase boundary, so segment
+    // the flat form against a dictionary. Only a full segmentation
+    // into known words with a sensitive word among them counts, so
+    // "tokenizer" (token+izer) and "author" (auth+or) stay clean.
+    if flat.len() >= 5 && flat.len() <= 64 {
+        let dict = Vec.new<str>()
+        let dict_sensitive = Vec.new<bool>()
+        let words = Vec.new<str>()
+        words.push("authorization"); words.push("credentials")
+        words.push("credential"); words.push("passphrase")
+        words.push("password"); words.push("passcode")
+        words.push("passport"); words.push("session")
+        words.push("cookie"); words.push("secret")
+        words.push("bearer"); words.push("private")
+        words.push("email"); words.push("phone")
+        words.push("token"); words.push("auth")
+        words.push("ssn"); words.push("iban")
+        words.push("otp"); words.push("cvv"); words.push("cvc")
+        words.push("pin"); words.push("pwd"); words.push("passwd")
+        words.push("sandi"); words.push("laluan"); words.push("senha")
+        words.push("passwort"); words.push("wachtwoord")
+        words.push("kennwort"); words.push("heslo"); words.push("haslo")
+        words.push("jelszo"); words.push("salasana")
+        words.push("parola"); words.push("sifre")
+        for w in words { dict.push(w.clone()); dict_sensitive.push(true) }
+        let plain = Vec.new<str>()
+        plain.push("user"); plain.push("users"); plain.push("client")
+        plain.push("access"); plain.push("refresh"); plain.push("api")
+        plain.push("app"); plain.push("account"); plain.push("customer")
+        plain.push("admin"); plain.push("my"); plain.push("x")
+        plain.push("id"); plain.push("hash"); plain.push("value")
+        plain.push("key"); plain.push("code"); plain.push("name")
+        plain.push("type"); plain.push("data"); plain.push("address")
+        plain.push("number"); plain.push("birth"); plain.push("date")
+        plain.push("of"); plain.push("first"); plain.push("last")
+        plain.push("full"); plain.push("ip"); plain.push("device")
+        plain.push("fingerprint"); plain.push("public")
+        plain.push("signing"); plain.push("encryption")
+        plain.push("master"); plain.push("oauth"); plain.push("jwt")
+        plain.push("dsn"); plain.push("reset"); plain.push("verify")
+        plain.push("verification"); plain.push("magic")
+        plain.push("link"); plain.push("invite"); plain.push("verified")
+        plain.push("credit"); plain.push("debit"); plain.push("card")
+        plain.push("login"); plain.push("recovery"); plain.push("header")
+        plain.push("request"); plain.push("response"); plain.push("set")
+        plain.push("get"); plain.push("new"); plain.push("old")
+        plain.push("primary"); plain.push("contact"); plain.push("work")
+        plain.push("home"); plain.push("mobile"); plain.push("cell")
+        plain.push("kata"); plain.push("mot"); plain.push("de")
+        for w in plain { dict.push(w.clone()); dict_sensitive.push(false) }
+        let n = flat.len()
+        let reach_clean = Vec.new<bool>()
+        let reach_sens = Vec.new<bool>()
+        let ri: u64 = 0
+        loop {
+            if ri > n { break }
+            reach_clean.push(false); reach_sens.push(false)
+            ri = ri + 1
+        }
+        reach_clean[0] = true
+        let pos: u64 = 0
+        loop {
+            if pos >= n { break }
+            if reach_clean[pos] || reach_sens[pos] {
+                // a run of digits is a neutral segment ("token2")
+                if flat.byte(pos) >= 48 && flat.byte(pos) <= 57 {
+                    let dend = pos
+                    loop {
+                        if dend >= n { break }
+                        let db = flat.byte(dend)
+                        if db < 48 || db > 57 { break }
+                        dend = dend + 1
+                    }
+                    if reach_clean[pos] { reach_clean[dend] = true }
+                    if reach_sens[pos] { reach_sens[dend] = true }
+                }
+                let wi: u64 = 0
+                loop {
+                    if wi >= dict.len() { break }
+                    let w = dict[wi]
+                    if match_at(flat, pos, w) {
+                        let end = pos + w.len()
+                        if dict_sensitive[wi] {
+                            reach_sens[end] = true
+                        } else {
+                            if reach_clean[pos] { reach_clean[end] = true }
+                            if reach_sens[pos] { reach_sens[end] = true }
+                        }
+                    }
+                    wi = wi + 1
+                }
+            }
+            pos = pos + 1
+        }
+        if reach_sens[n] { return true }
+    }
+    let seg = ""
+    let i: u64 = 0
+    loop {
+        let at_end = i >= decoded.len()
+        let b: u8 = if at_end { 46 } else { decoded.byte(i) }
+        // camelCase boundary: lower/digit followed by upper.
+        let camel = !at_end && b >= 65 && b <= 90 && i > 0
+            && ((decoded.byte(i - 1) >= 97 && decoded.byte(i - 1) <= 122)
+                || (decoded.byte(i - 1) >= 48 && decoded.byte(i - 1) <= 57))
+        if at_end || !is_alnum_byte(b) || camel {
+            if sensitive_segment(seg) { return true }
+            seg = ""
+            if at_end { break }
+            if !is_alnum_byte(b) { i = i + 1; continue }
+        }
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        seg.push("${decoded[i..i + 1]}")
+        if lb != b { seg = lower_ascii(seg) }
+        i = i + 1
+    }
+    false
+}
+
+pub fn valid_attr_key(key: str) -> bool {
+    if key.is_empty() || key.len() > max_attr_key_len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        let b = key.byte(i)
+        let ok = is_alnum_byte(b) || b == 46 || b == 95 || b == 45 || b == 47
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Byte-cap a string without splitting a UTF-8 sequence; marks the cut.
+pub fn truncate_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let cut = max_len
+    loop {
+        if cut == 0 { break }
+        let b = s.byte(cut)
+        if b >= 128 && b <= 191 { cut = cut - 1 } else { break }
+    }
+    "${s[0..cut]}...[truncated]"
+}
+
+fn is_value_delim(b: u8) -> bool {
+    b <= 32 || b == 34 || b == 39 || b == 44 || b == 59 || b == 38
+        || b == 41 || b == 93 || b == 125 || b == 60 || b == 62
+}
+
+fn match_at(hay: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > hay.len() { return false }
+    let j: u64 = 0
+    loop {
+        if j >= needle.len() { break }
+        if hay.byte(at + j) != needle.byte(j) { return false }
+        j = j + 1
+    }
+    true
+}
+
+// Scan a credential value starting at `start` in the lowercased copy;
+// returns the index just past the value. Quoted values end at the
+// quote; cookie/authorization values run to end of line.
+fn is_blank(b: u8) -> bool { b == 32 || b == 9 }
+
+fn scan_secret_value(lower: str, start: u64, to_eol: bool) -> u64 {
+    let i = start
+    loop {
+        if i >= lower.len() || !is_blank(lower.byte(i)) { break }
+        i = i + 1
+    }
+    // "Authorization: Bearer <token>" — skip the scheme word.
+    if (match_at(lower, i, "bearer") && i + 6 < lower.len() && is_blank(lower.byte(i + 6)))
+        || (match_at(lower, i, "basic") && i + 5 < lower.len() && is_blank(lower.byte(i + 5))) {
+        loop {
+            if i >= lower.len() || is_blank(lower.byte(i)) { break }
+            i = i + 1
+        }
+        loop {
+            if i >= lower.len() || !is_blank(lower.byte(i)) { break }
+            i = i + 1
+        }
+    }
+    if i < lower.len() && (lower.byte(i) == 34 || lower.byte(i) == 39) {
+        let q = lower.byte(i)
+        i = i + 1
+        loop {
+            if i >= lower.len() || lower.byte(i) == q || lower.byte(i) == 10 { break }
+            if lower.byte(i) == 92 && i + 1 < lower.len() { i = i + 1 }
+            i = i + 1
+        }
+        return i
+    }
+    loop {
+        if i >= lower.len() { break }
+        let b = lower.byte(i)
+        if to_eol {
+            if b == 10 || b == 13 { break }
+        } else if is_value_delim(b) { break }
+        i = i + 1
+    }
+    i
+}
+
+// Accented Latin letters fold to their base letter for keyword
+// matching only (exported text is not rewritten): "pässword",
+// "tóken", "sécret" must not evade the scan. Combining diacritics
+// between letters are skipped by the matcher below.
+fn accented_base(cp: u64) -> u64 {
+    if (cp >= 192 && cp <= 198) || (cp >= 224 && cp <= 230)
+        || (cp >= 256 && cp <= 261) { return 97 }
+    if cp == 199 || cp == 231 || (cp >= 262 && cp <= 269) { return 99 }
+    if (cp >= 270 && cp <= 273) { return 100 }
+    if (cp >= 200 && cp <= 203) || (cp >= 232 && cp <= 235)
+        || (cp >= 274 && cp <= 283) { return 101 }
+    if cp >= 284 && cp <= 291 { return 103 }
+    if cp >= 292 && cp <= 295 { return 104 }
+    if (cp >= 204 && cp <= 207) || (cp >= 236 && cp <= 239)
+        || (cp >= 296 && cp <= 307) { return 105 }
+    if cp == 308 || cp == 309 { return 106 }
+    if cp == 310 || cp == 311 { return 107 }
+    if cp >= 313 && cp <= 322 { return 108 }
+    if cp == 209 || cp == 241 || (cp >= 323 && cp <= 331) { return 110 }
+    if (cp >= 210 && cp <= 214) || cp == 216 || (cp >= 242 && cp <= 246)
+        || cp == 248 || (cp >= 332 && cp <= 339) { return 111 }
+    if cp >= 340 && cp <= 345 { return 114 }
+    if cp == 223 || cp == 383 || (cp >= 346 && cp <= 353) { return 115 }
+    if cp >= 354 && cp <= 359 { return 116 }
+    if (cp >= 217 && cp <= 220) || (cp >= 249 && cp <= 252)
+        || (cp >= 360 && cp <= 371) { return 117 }
+    if cp == 372 || cp == 373 { return 119 }
+    if cp == 221 || cp == 253 || cp == 255 || cp == 374 || cp == 375 {
+        return 121
+    }
+    if cp >= 377 && cp <= 382 { return 122 }
+    0
+}
+
+fn utf8_cp_at(s: str, at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let b = s.byte(at).to_u64()
+    if b < 128 { return b }
+    let need: u64 = if b >= 194 && b <= 223 { 1 }
+        else if b >= 224 && b <= 239 { 2 }
+        else if b >= 240 && b <= 244 { 3 } else { 0 }
+    if need == 0 || at + need >= s.len() { return b }
+    let cp: u64 = if need == 1 { b % 32 }
+        else if need == 2 { b % 16 } else { b % 8 }
+    let j: u64 = 1
+    loop {
+        if j > need { break }
+        let cb = s.byte(at + j).to_u64()
+        if cb < 128 || cb > 191 { return b }
+        cp = cp * 64 + cb % 64
+        j = j + 1
+    }
+    cp
+}
+
+fn utf8_len_at(s: str, at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let b = s.byte(at)
+    if b < 128 { return 1 }
+    if b >= 194 && b <= 223 { return 2 }
+    if b >= 224 && b <= 239 { return 3 }
+    if b >= 240 && b <= 244 { return 4 }
+    1
+}
+
+// Match a credential keyword at `at`, byte length consumed or 0.
+// A space in the keyword matches one or more blanks ("kata  sandi",
+// "mot de passe"); an ASCII keyword letter also matches its accented
+// forms and ignores combining diacritics after the previous letter.
+fn keyword_match_len(lower: str, at: u64, word: str) -> u64 {
+    let hi = at
+    let wi: u64 = 0
+    loop {
+        if wi >= word.len() { break }
+        if word.byte(wi) == 32 {
+            if hi >= lower.len() || !is_blank(lower.byte(hi)) { return 0 }
+            loop {
+                if hi >= lower.len() || !is_blank(lower.byte(hi)) { break }
+                hi = hi + 1
+            }
+            wi = wi + 1
+            continue
+        }
+        loop {
+            let cp = utf8_cp_at(lower, hi)
+            if cp >= 768 && cp <= 879 {
+                hi = hi + utf8_len_at(lower, hi)
+            } else { break }
+        }
+        if hi >= lower.len() { return 0 }
+        if lower.byte(hi) == word.byte(wi) {
+            hi = hi + 1
+            wi = wi + 1
+            continue
+        }
+        let wb = word.byte(wi)
+        if wb < 128 && accented_base(utf8_cp_at(lower, hi)) == wb.to_u64() {
+            hi = hi + utf8_len_at(lower, hi)
+            wi = wi + 1
+            continue
+        }
+        return 0
+    }
+    hi - at
+}
+
+fn secret_keyword_len(lower: str, orig: str, at: u64) -> u64 {
+    // Longest first so "authorization" wins over "auth", and
+    // multiword non-English forms win over their last word.
+    let words = Vec.new<str>()
+    words.push("authorization"); words.push("access_token")
+    words.push("client_assertion"); words.push("client-assertion")
+    words.push("connection_string"); words.push("connection-string")
+    words.push("database_url"); words.push("database-url")
+    words.push("redis_url"); words.push("mongodb_uri")
+    words.push("recovery_code"); words.push("backup_code")
+    words.push("mfa_code"); words.push("license_key")
+    words.push("ssh_key"); words.push("totp")
+    words.push("refresh_token"); words.push("private_key")
+    words.push("private-key"); words.push("client_secret")
+    words.push("client-secret"); words.push("credentials")
+    words.push("api_key"); words.push("api-key"); words.push("apikey")
+    words.push("passphrase"); words.push("password"); words.push("passwd")
+    words.push("credential"); words.push("cookie"); words.push("secret")
+    words.push("token"); words.push("session"); words.push("bearer")
+    words.push("basic"); words.push("oauth"); words.push("auth")
+    words.push("pwd"); words.push("otp"); words.push("cvv")
+    words.push("passcode"); words.push("jwt"); words.push("dsn")
+    words.push("credit_card"); words.push("card_number")
+    words.push("creditcard"); words.push("cardnumber")
+    words.push("signature"); words.push("passport")
+    words.push("email"); words.push("phone"); words.push("ssn")
+    words.push("iban"); words.push("pin")
+    // Non-English credential keywords (differential r3): a log line
+    // in the operator's own language carries the same secret.
+    // Indonesian/Malay, German, French, Spanish, Portuguese, Dutch.
+    words.push("kata sandi"); words.push("kata-sandi")
+    words.push("kata_sandi"); words.push("katasandi")
+    words.push("kata laluan"); words.push("laluan"); words.push("sandi")
+    words.push("mot de passe"); words.push("mot-de-passe")
+    words.push("motdepasse"); words.push("passwort")
+    words.push("kennwort"); words.push("wachtwoord")
+    words.push("contraseña"); words.push("contrasena")
+    words.push("senha"); words.push("clave")
+    // Turkish, Polish, Czech/Slovak, Hungarian, Finnish, Swedish,
+    // Danish/Norwegian, Vietnamese (accented forms fold via matcher).
+    words.push("şifre"); words.push("sifre"); words.push("parola")
+    words.push("hasło"); words.push("haslo"); words.push("heslo")
+    words.push("jelszó"); words.push("jelszo"); words.push("salasana")
+    words.push("lösenord"); words.push("losenord")
+    words.push("adgangskode"); words.push("passord")
+    words.push("mật khẩu"); words.push("matkhau")
+    // Non-Latin scripts: Russian/Ukrainian, Chinese, Japanese,
+    // Korean, Thai, Hindi, Greek, Arabic, Hebrew, Persian.
+    words.push("пароль"); words.push("секрет"); words.push("токен")
+    words.push("密码"); words.push("密碼"); words.push("口令")
+    words.push("令牌"); words.push("密钥"); words.push("密鑰")
+    words.push("パスワード"); words.push("暗証番号")
+    words.push("비밀번호"); words.push("암호")
+    words.push("รหัสผ่าน"); words.push("पासवर्ड")
+    words.push("κωδικός"); words.push("συνθηματικό")
+    words.push("\u{643}\u{644}\u{645}\u{629} \u{627}\u{644}\u{645}\u{631}\u{648}\u{631}")
+    words.push("\u{643}\u{644}\u{645}\u{629} \u{627}\u{644}\u{633}\u{631}")
+    words.push("\u{5e1}\u{5d9}\u{5e1}\u{5de}\u{5d4}")
+    words.push("\u{631}\u{645}\u{632} \u{639}\u{628}\u{648}\u{631}")
+    for w in words {
+        let matched = keyword_match_len(lower, at, w)
+        if matched > 0 {
+            let after = at + matched
+            // A compound suffix still counts: camelCase ("sessionId",
+            // "passwordHash"), a digit ("password1"), or a non-Latin
+            // suffix letter. A lowercase ASCII continuation is a
+            // different word ("author", "tokenizer", "sandiego").
+            if after >= lower.len() || !is_alnum_byte(lower.byte(after))
+                || (orig.byte(after) >= 65 && orig.byte(after) <= 90)
+                || (orig.byte(after) >= 48 && orig.byte(after) <= 57) {
+                return matched
+            }
+        }
+    }
+    0
+}
+
+// Well-known credential token shapes that leak without any keyword:
+// GitHub/Stripe/Slack/OpenAI-style prefixes, AWS access key IDs,
+// Google API keys. Returns the index just past the token, or 0.
+fn known_token_end(lower: str, orig: str, at: u64) -> u64 {
+    let prefixes = Vec.new<str>()
+    prefixes.push("github_pat_"); prefixes.push("ghp_"); prefixes.push("gho_")
+    prefixes.push("ghu_"); prefixes.push("ghs_"); prefixes.push("ghr_")
+    prefixes.push("sk_live_"); prefixes.push("rk_live_"); prefixes.push("whsec_")
+    prefixes.push("xoxb-"); prefixes.push("xoxp-"); prefixes.push("xoxa-")
+    prefixes.push("xoxr-"); prefixes.push("xoxs-"); prefixes.push("sk-")
+    // Differential r5: GitLab/npm/Hugging Face/Shopify/PyPI/
+    // DigitalOcean/Square token shapes leaked bare before.
+    prefixes.push("glpat-"); prefixes.push("npm_"); prefixes.push("hf_")
+    prefixes.push("shpat_"); prefixes.push("pypi-"); prefixes.push("dop_v1_")
+    prefixes.push("sq0atp-"); prefixes.push("sq0csp-")
+    for p in prefixes {
+        if match_at(lower, at, p) {
+            let j = at + p.len()
+            loop {
+                if j >= orig.len() { break }
+                let b = orig.byte(j)
+                if is_alnum_byte(b) || b == 95 || b == 45 { j = j + 1 } else { break }
+            }
+            if j - at >= p.len() + 16 { return j }
+            return 0
+        }
+    }
+    // AWS access key ID: AKIA/ASIA + 16 upper/digit chars.
+    if (match_at(orig, at, "AKIA") || match_at(orig, at, "ASIA"))
+        && at + 20 <= orig.len() {
+        let j = at + 4
+        let ok = true
+        loop {
+            if j >= at + 20 { break }
+            let b = orig.byte(j)
+            if !((b >= 65 && b <= 90) || (b >= 48 && b <= 57)) { ok = false; break }
+            j = j + 1
+        }
+        if ok { return at + 20 }
+    }
+    // Google API key: AIza + 35 url-safe chars.
+    if match_at(orig, at, "AIza") {
+        let j = at + 4
+        loop {
+            if j >= orig.len() { break }
+            let b = orig.byte(j)
+            if is_alnum_byte(b) || b == 95 || b == 45 { j = j + 1 } else { break }
+        }
+        if j - at >= 35 { return j }
+    }
+    0
+}
+
+
+// ---------- encoding normalisation (differential r2) ----------
+// Free text is normalised before the credential scan so encoded
+// spellings cannot evade it: percent/entity/\u escapes of keyword
+// characters are decoded (twice, for double encoding), fullwidth
+// forms fold to ASCII, zero-width/bidi/ANSI/control characters are
+// stripped, and Cyrillic/Greek homoglyphs inside an otherwise ASCII
+// word fold to the Latin letter they imitate. Pure non-Latin words
+// are left untouched. The normalised text is what gets exported.
+
+fn decodable_escape_byte(b: u64) -> bool {
+    // Letters/digits and the punctuation credential syntax uses.
+    // Deliberately not '/' '?' '&' '#' or space: decoding those
+    // would rewrite URL structure instead of just revealing a key.
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || b == 61 || b == 58 || b == 64 || b == 46 || b == 95
+        || b == 45 || b == 43 || b == 37
+}
+
+fn decode_text_escapes(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        // %XX
+        if b == 37 && i + 2 < s.len()
+            && is_hex_byte(s.byte(i + 1)) && is_hex_byte(s.byte(i + 2)) {
+            let v = hex_val(s.byte(i + 1)) * 16 + hex_val(s.byte(i + 2))
+            if decodable_escape_byte(v) {
+                buf.push_byte(v.to_u8())
+                i = i + 3
+                continue
+            }
+        }
+        // \uXXXX and \xXX
+        if b == 92 && i + 1 < s.len() && (s.byte(i + 1) == 117 || s.byte(i + 1) == 120) {
+            let digits: u64 = if s.byte(i + 1) == 117 { 4 } else { 2 }
+            if i + 1 + digits < s.len() {
+                let v: u64 = 0
+                let ok = true
+                let j: u64 = 0
+                loop {
+                    if j >= digits { break }
+                    let hb = s.byte(i + 2 + j)
+                    if !is_hex_byte(hb) { ok = false; break }
+                    v = v * 16 + hex_val(hb)
+                    j = j + 1
+                }
+                if ok && decodable_escape_byte(v) {
+                    buf.push_byte(v.to_u8())
+                    i = i + 2 + digits
+                    continue
+                }
+            }
+        }
+        // HTML entities: &#NN; &#xNN; and a few named forms.
+        if b == 38 && i + 2 < s.len() && s.byte(i + 1) == 35 {
+            let j = i + 2
+            let hex = j < s.len() && (s.byte(j) == 120 || s.byte(j) == 88)
+            if hex { j = j + 1 }
+            let v: u64 = 0
+            let digits: u64 = 0
+            loop {
+                if j >= s.len() || digits >= 6 { break }
+                let db = s.byte(j)
+                if hex && is_hex_byte(db) { v = v * 16 + hex_val(db) }
+                else if !hex && db >= 48 && db <= 57 { v = v * 10 + (db - 48).to_u64() }
+                else { break }
+                digits = digits + 1
+                j = j + 1
+            }
+            if digits > 0 && j < s.len() && s.byte(j) == 59
+                && decodable_escape_byte(v) {
+                buf.push_byte(v.to_u8())
+                i = j + 1
+                continue
+            }
+        }
+        if b == 38 {
+            let named = Vec.new<str>()
+            named.push("equals;"); named.push("colon;"); named.push("commat;")
+            named.push("period;"); named.push("lowbar;"); named.push("plus;")
+            named.push("hyphen;")
+            let named_bytes = Vec.new<u64>()
+            named_bytes.push(61); named_bytes.push(58); named_bytes.push(64)
+            named_bytes.push(46); named_bytes.push(95); named_bytes.push(43)
+            named_bytes.push(45)
+            let ni: u64 = 0
+            let matched = false
+            loop {
+                if ni >= named.len() { break }
+                if match_at(s, i + 1, named[ni]) {
+                    buf.push_byte(named_bytes[ni].to_u8())
+                    i = i + 1 + named[ni].len()
+                    matched = true
+                    break
+                }
+                ni = ni + 1
+            }
+            if matched { continue }
+        }
+        buf.push_byte(b)
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn homoglyph_ascii(cp: u64) -> u64 {
+    // Cyrillic lookalikes
+    if cp == 1072 || cp == 945 { return 97 }   // а α -> a
+    if cp == 1077 || cp == 949 { return 101 }  // е ε -> e
+    if cp == 1086 || cp == 959 { return 111 }  // о ο -> o
+    if cp == 1088 || cp == 961 { return 112 }  // р ρ -> p
+    if cp == 1089 { return 99 }                // с -> c
+    if cp == 1093 || cp == 967 { return 120 }  // х χ -> x
+    if cp == 1091 { return 121 }               // у -> y
+    if cp == 1110 || cp == 953 { return 105 }  // і ι -> i
+    if cp == 1112 { return 106 }               // ј -> j
+    if cp == 1109 { return 115 }               // ѕ -> s
+    if cp == 1211 { return 104 }               // һ -> h
+    if cp == 1075 { return 114 }               // г ~ r (shape)
+    if cp == 954 { return 107 }                // κ -> k
+    if cp == 957 { return 118 }                // ν -> v
+    if cp == 964 { return 116 }                // τ -> t
+    if cp == 965 { return 117 }                // υ -> u
+    if cp == 969 { return 119 }                // ω -> w
+    // Uppercase Cyrillic/Greek lookalikes
+    if cp == 1040 || cp == 913 { return 65 }
+    if cp == 1042 || cp == 914 { return 66 }
+    if cp == 1045 || cp == 917 { return 69 }
+    if cp == 1050 || cp == 922 { return 75 }
+    if cp == 1052 || cp == 924 { return 77 }
+    if cp == 1047 || cp == 919 { return 72 }
+    if cp == 1054 || cp == 927 { return 79 }
+    if cp == 1056 || cp == 929 { return 80 }
+    if cp == 1057 { return 67 }
+    if cp == 1058 || cp == 932 { return 84 }
+    if cp == 1061 || cp == 935 { return 88 }
+    if cp == 918 { return 90 }
+    if cp == 921 { return 73 }
+    if cp == 925 { return 78 }
+    0
+}
+
+fn push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + cp / 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + cp / 4096).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else {
+        buf.push_byte((240 + cp / 262144).to_u8())
+        buf.push_byte((128 + (cp / 4096) % 64).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+fn normalize_unicode_text(s: str) -> str {
+    // Decode UTF-8 to codepoints (invalid bytes become U+FFFD).
+    let cps = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i).to_u64()
+        if b < 128 {
+            cps.push(b)
+            i = i + 1
+            continue
+        }
+        let need: u64 = if b >= 194 && b <= 223 { 1 }
+            else if b >= 224 && b <= 239 { 2 }
+            else if b >= 240 && b <= 244 { 3 } else { 0 }
+        if need == 0 || i + need >= s.len() {
+            cps.push(65533)
+            i = i + 1
+            continue
+        }
+        let cp: u64 = if need == 1 { b % 32 }
+            else if need == 2 { b % 16 } else { b % 8 }
+        let ok = true
+        let j: u64 = 1
+        loop {
+            if j > need { break }
+            let cb = s.byte(i + j).to_u64()
+            if cb < 128 || cb > 191 { ok = false; break }
+            cp = cp * 64 + cb % 64
+            j = j + 1
+        }
+        if !ok || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            cps.push(65533)
+            i = i + 1
+        } else {
+            cps.push(cp)
+            i = i + need + 1
+        }
+    }
+    // Mark homoglyphs that sit inside a word containing ASCII letters.
+    let fold = Vec.new<bool>()
+    for _cp in cps { fold.push(false) }
+    let start: u64 = 0
+    loop {
+        if start >= cps.len() { break }
+        let cp = cps[start]
+        let is_letter = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+            || homoglyph_ascii(cp) != 0 || cp >= 192
+        if !is_letter { start = start + 1; continue }
+        let end = start
+        let has_ascii = false
+        let has_homoglyph = false
+        loop {
+            if end >= cps.len() { break }
+            let c = cps[end]
+            let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                || homoglyph_ascii(c) != 0 || c >= 192
+            if !letter { break }
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { has_ascii = true }
+            if homoglyph_ascii(c) != 0 { has_homoglyph = true }
+            end = end + 1
+        }
+        if has_ascii && has_homoglyph {
+            let k = start
+            loop {
+                if k >= end { break }
+                if homoglyph_ascii(cps[k]) != 0 { fold[k] = true }
+                k = k + 1
+            }
+        }
+        start = end
+    }
+    let buf = std.bytes.Bytes.new()
+    let n: u64 = 0
+    loop {
+        if n >= cps.len() { break }
+        let cp = cps[n]
+        // ANSI escape sequences: CSI, OSC, and single-char escapes.
+        if cp == 27 {
+            if n + 1 < cps.len() && cps[n + 1] == 91 {
+                n = n + 2
+                loop {
+                    if n >= cps.len() { break }
+                    let c = cps[n]
+                    n = n + 1
+                    if c >= 64 && c <= 126 { break }
+                }
+                continue
+            }
+            if n + 1 < cps.len() && cps[n + 1] == 93 {
+                n = n + 2
+                loop {
+                    if n >= cps.len() { break }
+                    if cps[n] == 7 { n = n + 1; break }
+                    if cps[n] == 27 && n + 1 < cps.len() && cps[n + 1] == 92 {
+                        n = n + 2
+                        break
+                    }
+                    n = n + 1
+                }
+                continue
+            }
+            n = n + 2
+            continue
+        }
+        // Controls (keep tab/newline), DEL/C1, zero-width, bidi, BOM.
+        if (cp < 32 && cp != 9 && cp != 10) || (cp >= 127 && cp <= 159)
+            || cp == 173 || cp == 8203 || cp == 8204 || cp == 8205
+            || cp == 8288 || cp == 65279
+            || (cp >= 8234 && cp <= 8238) || (cp >= 8294 && cp <= 8297) {
+            n = n + 1
+            continue
+        }
+        if cp == 65106 || cp == 65108 || cp == 65109 || cp == 65119
+            || cp == 65120 || cp == 65123 || cp == 65126 || cp == 65128
+            || cp == 65130 || cp == 65131 {
+            // Small-form punctuation (differential r5): ﹒﹔﹕﹟﹠﹣﹦﹨﹪﹫
+            // fold to . ; : # & - = \ % @ so "password﹦…" cannot
+            // evade the separator the credential scan anchors on.
+            let folded: u64 = if cp == 65106 { 46 }
+                else if cp == 65108 { 59 }
+                else if cp == 65109 { 58 }
+                else if cp == 65119 { 35 }
+                else if cp == 65120 { 38 }
+                else if cp == 65123 { 45 }
+                else if cp == 65126 { 61 }
+                else if cp == 65128 { 92 }
+                else if cp == 65130 { 37 } else { 64 }
+            buf.push_byte(folded.to_u8())
+        } else if cp >= 65281 && cp <= 65374 {
+            buf.push_byte((cp - 65248).to_u8())
+        } else if cp == 12288 {
+            buf.push_byte(32)
+        } else if fold[n] {
+            buf.push_byte(homoglyph_ascii(cp).to_u8())
+        } else {
+            push_utf8(mut buf, cp)
+        }
+        n = n + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+pub fn normalize_text_encoding(s: str) -> str {
+    let once = decode_text_escapes(decode_text_escapes(s))
+    decode_text_escapes(normalize_unicode_text(once))
+}
+
+
+fn str_in_list(word: str, list: Vec<str>) -> bool {
+    for w in list { if w == word { return true } }
+    false
+}
+
+fn skip_blanks_pct(lower: str, start: u64) -> u64 {
+    let j = start
+    loop {
+        if j < lower.len() && is_blank(lower.byte(j)) { j = j + 1; continue }
+        if match_at(lower, j, "%20") { j = j + 3; continue }
+        break
+    }
+    j
+}
+
+// Opaque-token path segments (differential r2): password-reset /
+// verify / magic-link URLs carry the credential as a bare path
+// segment with no keyword or '=' for the scan to anchor on, e.g.
+// /password/reset/<token>. A segment after an action segment, a
+// long opaque segment anywhere in a path, and a long all-digit
+// segment (record/phone IDs) are redacted; route templates
+// (/users/{id}), short segments, and known action words survive.
+fn path_action_segment(seg: str) -> bool {
+    let actions = Vec.new<str>()
+    actions.push("reset"); actions.push("verify")
+    actions.push("verification"); actions.push("confirm")
+    actions.push("confirmation"); actions.push("activate")
+    actions.push("activation"); actions.push("invite")
+    actions.push("invitation"); actions.push("magic")
+    actions.push("unsubscribe"); actions.push("otp")
+    actions.push("token"); actions.push("auth")
+    actions.push("callback"); actions.push("password")
+    actions.push("passwd"); actions.push("secret")
+    actions.push("session"); actions.push("recovery")
+    actions.push("recover"); actions.push("redeem")
+    actions.push("claim"); actions.push("approve")
+    actions.push("share"); actions.push("shared")
+    actions.push("private"); actions.push("access")
+    actions.push("key"); actions.push("code")
+    actions.push("ticket"); actions.push("nonce")
+    actions.push("signature"); actions.push("download")
+    actions.push("mfa"); actions.push("2fa")
+    for part in seg.split("-") {
+        for sub in part.split("_") {
+            if str_in_list(sub, actions) { return true }
+        }
+    }
+    false
+}
+
+fn path_safe_segment(seg: str) -> bool {
+    let safe = Vec.new<str>()
+    safe.push("login"); safe.push("logout"); safe.push("register")
+    safe.push("signup"); safe.push("signin"); safe.push("callback")
+    safe.push("reset"); safe.push("verify"); safe.push("confirm")
+    safe.push("activate"); safe.push("invite"); safe.push("accept")
+    safe.push("decline"); safe.push("home"); safe.push("index")
+    safe.push("complete"); safe.push("success"); safe.push("failed")
+    safe.push("expired"); safe.push("new"); safe.push("edit")
+    safe.push("create"); safe.push("list"); safe.push("settings")
+    safe.push("profile"); safe.push("dashboard"); safe.push("oauth")
+    safe.push("authorize"); safe.push("token"); safe.push("refresh")
+    safe.push("revoke"); safe.push("password"); safe.push("email")
+    safe.push("phone"); safe.push("otp"); safe.push("mfa")
+    safe.push("2fa"); safe.push("sso"); safe.push("saml")
+    safe.push("oidc"); safe.push("change"); safe.push("forgot")
+    safe.push("recovery"); safe.push("magic"); safe.push("link")
+    safe.push("oauth2"); safe.push("openid"); safe.push("saml2")
+    safe.push("verify-email"); safe.push("reset-password")
+    safe.push("password-reset"); safe.push("magic-link")
+    str_in_list(seg, safe)
+}
+
+// If the segment after the '/' at `slash` must be redacted, returns
+// the index just past the redacted core (a file extension is kept);
+// the caller emits "/[REDACTED]" and resumes there. 0 = keep.
+fn opaque_path_segment_end(lower: str, orig: str, slash: u64) -> u64 {
+    let start = slash + 1
+    if start >= orig.len() { return 0 }
+    let end = start
+    loop {
+        if end >= orig.len() { break }
+        let b = orig.byte(end)
+        if b == 47 || b == 63 || b == 35 || b <= 32 || b == 34
+            || b == 39 || b == 60 || b == 62 || b == 41 || b == 93
+            || b == 125 || b == 44 || b == 59 || b == 38 { break }
+        end = end + 1
+    }
+    if end <= start { return 0 }
+    // Keep a short file extension: <token>.json -> [REDACTED].json
+    let core_end = end
+    let dot = end
+    let di = start
+    loop {
+        if di >= end { break }
+        if orig.byte(di) == 46 { dot = di }
+        di = di + 1
+    }
+    if dot > start && dot < end && end - dot - 1 >= 2 && end - dot - 1 <= 5 {
+        let ext_alpha = true
+        let ei = dot + 1
+        loop {
+            if ei >= end { break }
+            let b = orig.byte(ei)
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+                ext_alpha = false
+                break
+            }
+            ei = ei + 1
+        }
+        if ext_alpha { core_end = dot }
+    }
+    let seg_lower = lower[start..core_end]
+    if path_safe_segment(seg_lower) { return 0 }
+    // Previous segment, for action context.
+    let prev_start = slash
+    loop {
+        if prev_start == 0 { break }
+        let b = lower.byte(prev_start - 1)
+        if is_alnum_byte(b) || b == 45 || b == 95 || b == 46 {
+            prev_start = prev_start - 1
+        } else { break }
+    }
+    let prev_seg = lower[prev_start..slash]
+    let core_len = core_end - start
+    let has_digit = false
+    let has_lower = false
+    let has_upper = false
+    let all_digit = true
+    let all_hex = true
+    let charset_ok = true
+    let digit_count: u64 = 0
+    let seen_letter = false
+    let pending_digit = false
+    let internal_digit = false
+    let pure_letter = true
+    let case_transitions: u64 = 0
+    let vowel_count: u64 = 0
+    let prev_upper = false
+    let prev_lower = false
+    let ci = start
+    loop {
+        if ci >= core_end { break }
+        let b = orig.byte(ci)
+        if b >= 48 && b <= 57 {
+            has_digit = true
+            digit_count = digit_count + 1
+            if seen_letter { pending_digit = true }
+        } else { all_digit = false }
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) {
+            if pending_digit { internal_digit = true }
+            seen_letter = true
+        }
+        if b >= 97 && b <= 122 { has_lower = true }
+        if b >= 65 && b <= 90 { has_upper = true }
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90)) {
+            pure_letter = false
+        }
+        if (prev_upper && b >= 97 && b <= 122)
+            || (prev_lower && b >= 65 && b <= 90) {
+            case_transitions = case_transitions + 1
+        }
+        prev_upper = b >= 65 && b <= 90
+        prev_lower = b >= 97 && b <= 122
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lb == 97 || lb == 101 || lb == 105 || lb == 111 || lb == 117 {
+            vowel_count = vowel_count + 1
+        }
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+            || (b >= 65 && b <= 70) || b == 45) { all_hex = false }
+        if !(is_alnum_byte(b) || b == 45 || b == 95 || b == 126
+            || b == 46) { charset_ok = false }
+        ci = ci + 1
+    }
+    if !charset_ok { return 0 }
+    if path_action_segment(prev_seg) && core_len >= 4 { return core_end }
+    if all_digit && core_len >= 6 { return core_end }
+    if core_len >= 24 && has_digit && (has_lower || has_upper)
+        && (has_upper && has_lower || all_hex || core_len >= 32) {
+        return core_end
+    }
+    // Short opaque token after a non-action segment (differential
+    // r3): shortlink / invite codes like /u/Ab3xY9q, /s/x7k9p2q8,
+    // /files/a1b2c3d4. A digit must sit between letters (so slugs
+    // with a trailing year/number — post123, john2026, oauth2,
+    // sha256 — survive), and version segments (v2beta1) are exempt.
+    let version_like = core_len >= 2
+        && (orig.byte(start) == 118 || orig.byte(start) == 86)
+        && orig.byte(start + 1) >= 48 && orig.byte(start + 1) <= 57
+    if core_len >= 6 && internal_digit && !version_like
+        && ((has_lower && has_upper) || digit_count >= 2) {
+        return core_end
+    }
+    // Pure-letter token (differential r4): a digit-free code such as
+    // /u/AbCdEfGhIjKlMn or /s/xkqzpwvbnmrt carried no digit for the
+    // r3 rule to anchor on. Random-looking pure-letter segments are
+    // redacted — many case transitions (CamelCase route words have
+    // at most ~2: HelloWorld, GettingStarted), a consonant-heavy
+    // run with almost no vowels, or a long all-uppercase run
+    // (acronym route segments are short). Ordinary slugs survive:
+    // /blog/announcement, /docs/configuration, /users/JohnSmith.
+    if pure_letter && core_len >= 8 && has_lower && has_upper
+        && case_transitions >= 4 {
+        return core_end
+    }
+    if pure_letter && core_len >= 10 && vowel_count * 5 <= core_len {
+        return core_end
+    }
+    if pure_letter && core_len >= 12 && has_upper && !has_lower {
+        return core_end
+    }
+    0
+}
+
+// Standalone opaque token in free text: long mixed-case/digit runs,
+// long hex (SHA-1 and up), and padded base64. A bare 32-hex trace
+// ID or a UUID is deliberately kept (correlation, not a credential);
+// the same shapes inside a path are redacted above.
+fn opaque_token_end(orig: str, at: u64) -> u64 {
+    let end = at
+    let has_digit = false
+    let has_lower = false
+    let has_upper = false
+    let all_hex = true
+    loop {
+        if end >= orig.len() { break }
+        let b = orig.byte(end)
+        if !(is_alnum_byte(b) || b == 43 || b == 95 || b == 45) { break }
+        if b >= 48 && b <= 57 { has_digit = true }
+        if b >= 97 && b <= 122 { has_lower = true }
+        if b >= 65 && b <= 90 { has_upper = true }
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+            || (b >= 65 && b <= 70) || b == 45) { all_hex = false }
+        end = end + 1
+    }
+    let len = end - at
+    if len >= 32 && has_digit && has_lower && has_upper { return end }
+    if len >= 40 && has_digit && (has_lower || has_upper) && all_hex {
+        return end
+    }
+    // Bare payment-card-length digit run (13-19 digits, no letters).
+    if len >= 13 && len <= 19 && has_digit && !has_lower && !has_upper
+        && all_hex {
+        let all_digit = true
+        let di = at
+        loop {
+            if di >= end { break }
+            let b = orig.byte(di)
+            if b < 48 || b > 57 { all_digit = false; break }
+            di = di + 1
+        }
+        if all_digit { return end }
+    }
+    // Padded base64: <run>= or <run>== followed by a delimiter.
+    if len >= 20 && has_digit && has_lower && has_upper
+        && end < orig.len() && orig.byte(end) == 61 {
+        let pad_end = end
+        loop {
+            if pad_end >= orig.len() || orig.byte(pad_end) != 61 { break }
+            pad_end = pad_end + 1
+        }
+        if pad_end - end <= 2
+            && (pad_end >= orig.len() || is_value_delim(orig.byte(pad_end))) {
+            return pad_end
+        }
+    }
+    0
+}
+
+// Redact credential/PII patterns from free text (log bodies, error
+// messages, attribute string values). Input is capped first so a huge
+// body cannot make the scan unbounded.
+pub fn sanitize_text(s: str) -> str {
+    let input = normalize_text_encoding(truncate_str(s, max_text_len()))
+    let lower = lower_ascii(input)
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= input.len() { break }
+        // Underscore is a boundary too: "my_password=" / "client_secret="
+        // must reach the keyword check.
+        let prev_ok = i == 0 || !is_alnum_byte(lower.byte(i - 1))
+        // PEM private key block: redact through the END marker (or to
+        // end of input when the block is unterminated — fail closed).
+        if prev_ok && match_at(lower, i, "-----begin") {
+            let head_end = if i + 64 < input.len() { i + 64 } else { input.len() }
+            // Byte search, never lower[i..head_end]: i+64 can
+            // fall inside a multibyte character and trap.
+            let pem_head = false
+            let hj = i
+            loop {
+                if hj + 11 > head_end { break }
+                if match_at(lower, hj, "private key") {
+                    pem_head = true
+                    break
+                }
+                hj = hj + 1
+            }
+            if pem_head {
+                let j = i + 10
+                let end_at: u64 = input.len()
+                loop {
+                    if j + 8 > input.len() { break }
+                    if match_at(lower, j, "-----end") { end_at = j; break }
+                    j = j + 1
+                }
+                let stop = input.len()
+                if end_at < input.len() {
+                    let k = end_at + 8
+                    loop {
+                        if k + 5 > input.len() { break }
+                        if match_at(lower, k, "-----") { stop = k + 5; break }
+                        k = k + 1
+                    }
+                }
+                buf.push_str("[REDACTED]")
+                i = stop
+                continue
+            }
+        }
+        // Well-known credential token shapes (ghp_…, sk_live_…, AKIA…).
+        if prev_ok {
+            let tok_end = known_token_end(lower, input, i)
+            if tok_end > i {
+                buf.push_str("[REDACTED]")
+                i = tok_end
+                continue
+            }
+        }
+        // URL userinfo: scheme://user:pass@host and scheme://token@host
+        if match_at(lower, i, "://") {
+            let j = i + 3
+            let at: u64 = input.len()
+            loop {
+                if j >= input.len() { break }
+                let b = input.byte(j)
+                if b == 64 { at = j; break }
+                if b == 47 || b == 63 || b == 35 || b <= 32 { break }
+                j = j + 1
+            }
+            if at < input.len() && at > i + 3 {
+                buf.push_str("://[REDACTED]@")
+                i = at + 1
+                continue
+            }
+        }
+        // Opaque token as a path segment: /reset/<token>, /users/<uuid>
+        if input.byte(i) == 47 {
+            let seg_end = opaque_path_segment_end(lower, input, i)
+            if seg_end > i + 1 {
+                buf.push_str("/[REDACTED]")
+                i = seg_end
+                continue
+            }
+        }
+        // Opaque query/fragment parameters with innocuous names:
+        // ?code=, &key=, #state=, ?sig= carry credentials too.
+        if i > 0 && (input.byte(i - 1) == 63 || input.byte(i - 1) == 38
+            || input.byte(i - 1) == 35) {
+            let params = Vec.new<str>()
+            params.push("code"); params.push("key"); params.push("sig")
+            params.push("signature"); params.push("state")
+            params.push("nonce"); params.push("ticket")
+            params.push("otp"); params.push("auth")
+            params.push("session"); params.push("token")
+            let param_end: u64 = 0
+            let param_name_len: u64 = 0
+            for pname in params {
+                if match_at(lower, i, pname)
+                    && i + pname.len() < input.len()
+                    && input.byte(i + pname.len()) == 61 {
+                    param_name_len = pname.len()
+                    param_end = scan_secret_value(lower, i + pname.len() + 1, false)
+                    break
+                }
+            }
+            if param_end > i {
+                buf.push_str(input[i..i + param_name_len + 1])
+                buf.push_str("[REDACTED]")
+                i = param_end
+                continue
+            }
+        }
+        // JWT: eyJ........
+        if prev_ok && match_at(lower, i, "eyj") {
+            let j = i
+            let dots: u64 = 0
+            loop {
+                if j >= input.len() { break }
+                let b = input.byte(j)
+                if is_alnum_byte(b) || b == 95 || b == 45 { j = j + 1 }
+                else if b == 46 { dots = dots + 1; j = j + 1 }
+                else { break }
+            }
+            if dots >= 1 && j - i > 10 {
+                buf.push_str("[REDACTED]")
+                i = j
+                continue
+            }
+        }
+        // E-mail address as a standalone token (local part may start
+        // with _ - . + %).
+        let first = input.byte(i)
+        if prev_ok && (is_alnum_byte(first) || first == 95 || first == 45
+            || first == 46 || first == 43 || first == 37) {
+            let j = i
+            let at: u64 = input.len()
+            let dot_after = false
+            let local_alnum = false
+            loop {
+                if j >= input.len() { break }
+                let b = input.byte(j)
+                if is_alnum_byte(b) || b == 46 || b == 95 || b == 45 || b == 43 || b == 37 {
+                    if b == 46 && at < input.len() { dot_after = true }
+                    if is_alnum_byte(b) && at >= input.len() { local_alnum = true }
+                    j = j + 1
+                } else if b == 64 && at >= input.len() {
+                    at = j
+                    j = j + 1
+                } else { break }
+            }
+            if at < input.len() && at > i && local_alnum && dot_after && j - at > 3 {
+                buf.push_str("[REDACTED]")
+                i = j
+                continue
+            }
+        }
+        // Standalone opaque token (base64 blob, long hex, mixed run).
+        if prev_ok && is_alnum_byte(input.byte(i)) {
+            let opaque_end = opaque_token_end(input, i)
+            if opaque_end > i {
+                buf.push_str("[REDACTED]")
+                i = opaque_end
+                continue
+            }
+        }
+        // Credential keywords: "Bearer <t>", "password=x", "token: <v>",
+        // plus compound keys (session_id, passwordHash), JSON-quoted keys,
+        // tab separators, "=>", and %3D/%3A separators. The keyword may
+        // also be concatenated onto a prefix with no boundary at all
+        // ("userpassword=x", "clientsecret=x"): secret_keyword_len
+        // already rejects lowercase continuations, so "author=x" and
+        // "tokenizer=x" stay clean while the inner keyword redacts.
+        if true {
+            let kw = secret_keyword_len(lower, input, i)
+            if kw > 0 {
+                let after = i + kw
+                let compound = after < input.len() && is_alnum_byte(input.byte(after))
+                if (keyword_match_len(lower, i, "bearer") == kw
+                    || keyword_match_len(lower, i, "basic") == kw)
+                    && !compound && prev_ok {
+                    let vstart = skip_blanks_pct(lower, after)
+                    if vstart == after && vstart < input.len()
+                        && (input.byte(vstart) == 58 || input.byte(vstart) == 61) {
+                        vstart = skip_blanks_pct(lower, vstart + 1)
+                    }
+                    if vstart > after && vstart < input.len() && !is_value_delim(input.byte(vstart)) {
+                        buf.push_str(input[i..vstart])
+                        buf.push_str("[REDACTED]")
+                        i = scan_secret_value(lower, vstart, false)
+                        continue
+                    }
+                } else {
+                    let j = after
+                    // Compound suffix segments: _id, -hash, .value,
+                    // camelCase (Id, Hash) and digits (password1).
+                    loop {
+                        if j + 1 < input.len()
+                            && (input.byte(j) == 95 || input.byte(j) == 45 || input.byte(j) == 46)
+                            && is_alnum_byte(input.byte(j + 1)) {
+                            j = j + 1
+                            loop {
+                                if j >= input.len() || !is_alnum_byte(input.byte(j)) { break }
+                                j = j + 1
+                            }
+                            continue
+                        }
+                        if j < input.len()
+                            && ((input.byte(j) >= 65 && input.byte(j) <= 90)
+                                || (input.byte(j) >= 48 && input.byte(j) <= 57)) {
+                            loop {
+                                if j >= input.len() || !is_alnum_byte(input.byte(j)) { break }
+                                j = j + 1
+                            }
+                            continue
+                        }
+                        // Non-Latin suffix letter ("passwordé=").
+                        if j < input.len() && input.byte(j) >= 128 {
+                            loop {
+                                if j >= input.len()
+                                    || !(is_alnum_byte(input.byte(j))
+                                        || input.byte(j) >= 128) { break }
+                                j = j + 1
+                            }
+                            continue
+                        }
+                        break
+                    }
+                    // Closing quote of a JSON/YAML-quoted key.
+                    if j < input.len() && (input.byte(j) == 34 || input.byte(j) == 39) {
+                        j = j + 1
+                    }
+                    j = skip_blanks_pct(lower, j)
+                    let sep_end: u64 = 0
+                    if match_at(lower, j, "%3d") || match_at(lower, j, "%3a") {
+                        sep_end = j + 3
+                    } else if j < input.len() && (input.byte(j) == 61 || input.byte(j) == 58) {
+                        sep_end = j + 1
+                        if input.byte(j) == 61 && j + 1 < input.len()
+                            && input.byte(j + 1) == 62 {
+                            sep_end = j + 2
+                        }
+                    }
+                    if sep_end > j {
+                        let to_eol = keyword_match_len(lower, i, "cookie") == kw
+                            || keyword_match_len(lower, i, "authorization") == kw
+                        buf.push_str(input[i..sep_end])
+                        buf.push_str("[REDACTED]")
+                        i = scan_secret_value(lower, sep_end, to_eol)
+                        continue
+                    }
+                }
+            }
+        }
+        buf.push_byte(input.byte(i))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// ---------- per-signal attribute allowlist ----------
+
+// Signal identifiers for the allowlist. signal_common() is the strict
+// intersection used by the signal-agnostic attr_json/attrs_json.
+pub fn signal_common() -> u64 { 0 }
+pub fn signal_trace() -> u64 { 1 }
+pub fn signal_metric() -> u64 { 2 }
+pub fn signal_log() -> u64 { 3 }
+pub fn signal_resource() -> u64 { 4 }
+
+fn key_in(key: str, keys: Vec<str>) -> bool {
+    for k in keys { if k == key { return true } }
+    false
+}
+
+fn common_allowlist() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("error.type"); v.push("otel.status_code")
+    v.push("otel.status_description")
+    v
+}
+
+fn trace_allowlist() -> Vec<str> {
+    let v = common_allowlist()
+    v.push("http.request.method"); v.push("http.response.status_code")
+    v.push("http.route"); v.push("http.request.body.size")
+    v.push("http.response.body.size"); v.push("http.request.resend_count")
+    v.push("url.path"); v.push("url.scheme"); v.push("url.template")
+    v.push("server.port"); v.push("network.protocol.name")
+    v.push("network.protocol.version"); v.push("network.transport")
+    v.push("network.type"); v.push("db.system")
+    v.push("db.operation.name"); v.push("db.namespace")
+    v.push("db.collection.name"); v.push("db.response.status_code")
+    v.push("rpc.system"); v.push("rpc.service"); v.push("rpc.method")
+    v.push("rpc.grpc.status_code"); v.push("messaging.system")
+    v.push("messaging.operation.name"); v.push("messaging.destination.name")
+    v.push("exception.type"); v.push("exception.message")
+    v.push("exception.stacktrace"); v.push("exception.escaped")
+    v.push("code.function.name"); v.push("code.line.number")
+    v.push("thread.id"); v.push("thread.name")
+    v.push("gen_ai.system"); v.push("gen_ai.request.model")
+    v.push("gen_ai.response.model"); v.push("gen_ai.operation.name")
+    v
+}
+
+fn metric_allowlist() -> Vec<str> {
+    let v = common_allowlist()
+    v.push("http.request.method"); v.push("http.response.status_code")
+    v.push("http.route"); v.push("url.scheme"); v.push("server.port")
+    v.push("network.protocol.name"); v.push("network.transport")
+    v.push("db.system"); v.push("db.operation.name")
+    v.push("db.namespace"); v.push("rpc.system"); v.push("rpc.service")
+    v.push("rpc.method"); v.push("rpc.grpc.status_code")
+    v.push("messaging.system"); v.push("messaging.destination.name")
+    v.push("otel.metric.overflow")
+    v
+}
+
+fn log_allowlist() -> Vec<str> {
+    let v = common_allowlist()
+    v.push("http.request.method"); v.push("http.response.status_code")
+    v.push("http.route"); v.push("exception.type")
+    v.push("exception.message"); v.push("exception.stacktrace")
+    v.push("code.function.name"); v.push("code.line.number")
+    v.push("thread.id"); v.push("thread.name"); v.push("event.name")
+    v.push("log.iostream")
+    v
+}
+
+fn resource_allowlist() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("service.name"); v.push("service.version")
+    v.push("service.namespace"); v.push("service.instance.id")
+    v.push("telemetry.sdk.name"); v.push("telemetry.sdk.language")
+    v.push("telemetry.sdk.version"); v.push("deployment.environment")
+    v.push("deployment.environment.name"); v.push("cloud.provider")
+    v.push("cloud.region"); v.push("cloud.availability_zone")
+    v.push("host.arch"); v.push("os.type"); v.push("os.description")
+    v.push("process.runtime.name"); v.push("process.runtime.version")
+    v.push("process.pid"); v.push("k8s.namespace.name")
+    v.push("k8s.deployment.name"); v.push("k8s.pod.name")
+    v.push("container.name"); v.push("container.image.name")
+    v.push("container.image.tag")
+    v
+}
+
+// Built-in allowlist membership for one signal: exact keys only, no
+// prefix wildcards — "otel.custom" / "exception.custom" grant
+// nothing. A key allowlisted for one signal is NOT thereby allowed
+// on another (e.g. service.name is resource-only, db.system is not
+// a log key, otel.metric.overflow is metric-only).
+pub fn allowlisted_attr_key(signal: u64, key: str) -> bool {
+    if signal == signal_trace() {
+        return key_in(key, trace_allowlist())
+    }
+    if signal == signal_metric() { return key_in(key, metric_allowlist()) }
+    if signal == signal_log() { return key_in(key, log_allowlist()) }
+    if signal == signal_resource() { return key_in(key, resource_allowlist()) }
+    key_in(key, common_allowlist())
+}
+
+// Caller allowlist entries: an exact key, or a prefix entry ending in
+// "." (allow_attr_prefix stores the prefix as given). Entries are
+// validated on insertion; sensitive keys can never be allowlisted.
+pub fn valid_allowlist_entry(entry: str) -> bool {
+    if entry.is_empty() || entry.len() > max_attr_key_len() { return false }
+    if is_sensitive_key(entry) { return false }
+    let i: u64 = 0
+    loop {
+        if i >= entry.len() { break }
+        let b = entry.byte(i)
+        let ok = is_alnum_byte(b) || b == 46 || b == 95 || b == 45 || b == 47
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn allowlist_add(mut entries: Vec<str>, entry: str) -> bool {
+    if !valid_allowlist_entry(entry) { return false }
+    for e in entries { if e == entry { return true } }
+    if entries.len() >= 256 { return false }
+    entries.push(entry.clone())
+    true
+}
+
+// Prefix entry (stored with a trailing "*" marker): allows every key
+// starting with `prefix`. Sensitive keys under the prefix are still
+// redacted by attr_key_allowed.
+pub fn allowlist_add_prefix(mut entries: Vec<str>, prefix: str) -> bool {
+    if prefix.is_empty() || !valid_allowlist_entry(prefix) { return false }
+    let entry = "${prefix}*"
+    for e in entries { if e == entry { return true } }
+    if entries.len() >= 256 { return false }
+    entries.push(entry)
+    true
+}
+
+fn caller_allowlisted(entries: Vec<str>, key: str) -> bool {
+    for e in entries {
+        // Entries are re-validated so a hand-built allowed_keys list
+        // (e.g. ["*"]) cannot grant what allowlist_add would refuse.
+        if e.ends_with("*") {
+            let prefix = e[0..e.len() - 1]
+            if !prefix.is_empty() && valid_allowlist_entry(prefix)
+                && key.starts_with(prefix) { return true }
+        } else if e == key && valid_allowlist_entry(e) {
+            return true
+        }
+    }
+    false
+}
+
+// The full per-signal decision: sensitive always loses, then the
+// built-in signal allowlist, then the caller's explicit entries.
+pub fn attr_key_allowed(signal: u64, key: str, caller_entries: Vec<str>) -> bool {
+    if is_sensitive_key(key) { return false }
+    allowlisted_attr_key(signal, key) || caller_allowlisted(caller_entries, key)
+}
+
+pub fn sanitize_attr(a: Attr) -> Attr {
+    if is_sensitive_key(a.key) {
+        return Attr { key: a.key.clone(), kind: 0, s: redacted_value(), i: 0, f: 0.0, b: false }
+    }
+    if a.kind == 1 {
+        return Attr { key: a.key.clone(), kind: 1, s: "", i: a.i, f: 0.0, b: false }
+    }
+    if a.kind == 2 {
+        return Attr { key: a.key.clone(), kind: 2, s: "", i: 0, f: a.f, b: false }
+    }
+    if a.kind == 3 {
+        return Attr { key: a.key.clone(), kind: 3, s: "", i: 0, f: 0.0, b: a.b }
+    }
+    // kind 0 and any unknown kind (hand-built literal) are strings:
+    // the value still passes the credential scan, never raw.
+    Attr {
+        key: a.key.clone(), kind: 0,
+        s: truncate_str(sanitize_text(a.s), max_attr_value_len()),
+        i: 0, f: 0.0, b: false,
+    }
+}
+
+pub struct NormalizedAttrs {
+    pub attrs: Vec<Attr>
+    pub dropped: u64
+}
+
+// Per-signal sanitisation: a key that is sensitive or not on the
+// signal allowlist (built-in + caller entries) has its value redacted
+// wholesale, whatever its type. Allowed string values still pass the
+// free-text credential scan.
+pub fn sanitize_attr_for(signal: u64, a: Attr, caller_entries: Vec<str>) -> Attr {
+    if !attr_key_allowed(signal, a.key, caller_entries) {
+        return Attr { key: a.key.clone(), kind: 0, s: redacted_value(), i: 0, f: 0.0, b: false }
+    }
+    sanitize_attr(a)
+}
+
+// Ingest normalisation for an attribute set: invalid keys and
+// non-finite doubles dropped, values sanitised, duplicates resolved
+// last-wins, count capped. `dropped` counts every attribute lost.
+// Signal-agnostic denylist form, kept for compatibility; signal
+// ingest/export paths use normalize_attrs_for.
+pub fn max_attrs_examined() -> u64 { 4096 }
+
+pub fn normalize_attrs(attrs: Vec<Attr>, cap: u64) -> NormalizedAttrs {
+    let out = Vec.new<Attr>()
+    let dropped: u64 = 0
+    let examined: u64 = 0
+    for a in attrs {
+        // Bound ingest work: attributes past the examined cap are
+        // counted dropped without scanning their values.
+        examined = examined + 1
+        if examined > max_attrs_examined() { dropped = dropped + 1; continue }
+        if !valid_attr_key(a.key) { dropped = dropped + 1; continue }
+        if a.kind == 2 && (a.f != a.f || a.f > 1.7976931348623157e308
+            || a.f < 0.0 - 1.7976931348623157e308) {
+            dropped = dropped + 1
+            continue
+        }
+        let clean = sanitize_attr(a)
+        let exists = find_attr_ci(out, clean.key) is .Some(_)
+        if !exists && out.len() >= cap {
+            dropped = dropped + 1
+            continue
+        }
+        // upsert_attr is defined in traces.blood (same namespace).
+        let next = upsert_attr(out, clean)
+        out = next
+    }
+    NormalizedAttrs { attrs: out, dropped: dropped }
+}
+
+// Last-wins dedup without sanitising (identity encoding for attrs_key).
+pub fn dedup_attrs(attrs: Vec<Attr>) -> Vec<Attr> {
+    let out = Vec.new<Attr>()
+    let examined: u64 = 0
+    for a in attrs {
+        examined = examined + 1
+        if examined > max_attrs_examined() { break }
+        let next = upsert_attr(out, a)
+        out = next
+    }
+    out
+}
+
+// Per-signal ingest normalisation: same shape as normalize_attrs, but
+// values pass the signal allowlist (built-in + caller entries).
+pub fn normalize_attrs_for(signal: u64, attrs: Vec<Attr>, cap: u64, caller_entries: Vec<str>) -> NormalizedAttrs {
+    normalize_attrs_impl(signal, attrs, cap, caller_entries, false)
+}
+
+// Metric-ingest form: otel.metric.overflow is reserved for the SDK's
+// own overflow point (differential r4). A caller-supplied copy is
+// dropped (counted) so it cannot pre-create/spoof the overflow
+// series or merge genuine overflow into a user point. Export keeps
+// using normalize_attrs_for, so the genuine overflow point's
+// attribute still renders.
+fn normalize_metric_ingest(attrs: Vec<Attr>, cap: u64, caller_entries: Vec<str>) -> NormalizedAttrs {
+    normalize_attrs_impl(signal_metric(), attrs, cap, caller_entries, true)
+}
+
+fn normalize_attrs_impl(signal: u64, attrs: Vec<Attr>, cap: u64, caller_entries: Vec<str>, metric_ingest: bool) -> NormalizedAttrs {
+    let out = Vec.new<Attr>()
+    let dropped: u64 = 0
+    let examined: u64 = 0
+    for a in attrs {
+        examined = examined + 1
+        if examined > max_attrs_examined() { dropped = dropped + 1; continue }
+        // Metric points are keyed by attribute set: a non-allowlisted
+        // key kept as a "[REDACTED]" placeholder would still mint a
+        // new series per junk key name (junk1, junk2, ...), so on
+        // the metric signal such attributes are dropped outright
+        // (counted) instead of redacted in place.
+        if signal == signal_metric()
+            && !attr_key_allowed(signal, a.key, caller_entries) {
+            dropped = dropped + 1
+            continue
+        }
+        if metric_ingest
+            && ascii_lower(a.key) == "otel.metric.overflow" {
+            dropped = dropped + 1
+            continue
+        }
+        if !valid_attr_key(a.key) { dropped = dropped + 1; continue }
+        if a.kind == 2 && (a.f != a.f || a.f > 1.7976931348623157e308
+            || a.f < 0.0 - 1.7976931348623157e308) {
+            dropped = dropped + 1
+            continue
+        }
+        let clean = sanitize_attr_for(signal, a, caller_entries)
+        let exists = find_attr_ci(out, clean.key) is .Some(_)
+        if !exists && out.len() >= cap {
+            dropped = dropped + 1
+            continue
+        }
+        let next = upsert_attr(out, clean)
+        out = next
+    }
+    NormalizedAttrs { attrs: out, dropped: dropped }
+}

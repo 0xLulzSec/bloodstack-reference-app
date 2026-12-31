@@ -282,8 +282,8 @@ fn parse_url(s: str) -> Vec<str> {
     if authority.is_empty() || authority.contains("@") || authority.contains("%") {
         return empty
     }
-    let host = "".clone()
-    let port = "".clone()
+    let host = ""
+    let port = ""
     let kind = "4"
     if authority.starts_with("[") {
         let close = (try authority.find("]")).ok()
@@ -355,7 +355,7 @@ fn ipv4_is_public(o: Vec<u64>) -> bool {
     if a == 172 && b >= 16 && b <= 31 { return false }
     if a == 192 && b == 168 { return false }
     if a == 100 && b >= 64 && b <= 127 { return false }
-    if a == 192 && (b == 0 || b == 2) { return false }
+    if a == 192 && (b == 0 || b == 2 || b == 88) { return false }
     if a == 198 && (b == 18 || b == 19 || b == 51) { return false }
     if a == 203 && b == 0 { return false }
     if a >= 224 { return false }
@@ -388,8 +388,21 @@ pub fn url_is_public(s: str) -> bool {
         if g[0] >= 65280 { return false }
         if g[0] == 8193 && g[1] == 3512 { return false }
         if g[0] == 100 && g[1] == 65435 { return false }
+        // Teredo 2001:0000::/32 (embeds an XORed IPv4), ORCHID
+        // 2001:0010::/28 and ORCHIDv2 2001:0020::/28,
+        // benchmarking 2001:0002::/48, discard-only 0100::/64,
+        // SRv6 SIDs 5f00::/16, deprecated site-local fec0::/10.
+        if g[0] == 8193 && g[1] == 0 { return false }
+        if g[0] == 8193 && g[1] >= 16 && g[1] <= 47 { return false }
+        if g[0] == 8193 && g[1] == 2 { return false }
+        if g[0] == 256 && g[1] == 0 && g[2] == 0 && g[3] == 0 { return false }
+        if g[0] == 24320 { return false }
+        if g[0] >= 65216 && g[0] <= 65279 { return false }
+        // IPv4-mapped ::ffff:a.b.c.d and the deprecated
+        // IPv4-compatible ::a.b.c.d are judged by the IPv4
+        // address they embed, so ::127.0.0.1 is loopback.
         if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
-            && g[4] == 0 && g[5] == 65535 {
+            && g[4] == 0 && (g[5] == 65535 || g[5] == 0) {
             return ipv4_is_public([g[6] / 256, g[6] % 256, g[7] / 256, g[7] % 256])
         }
         if g[0] == 8194 {
@@ -429,8 +442,71 @@ pub fn valid_origin(origin: str, allowlist: Vec<str>) -> bool {
     false
 }
 
+// Same-origin redirect path for a ?next= parameter: exactly one
+// leading slash, no scheme, no authority, no backslash (browsers
+// treat "/\\evil" as "//evil"), no controls/space/non-ASCII,
+// no "." or ".." segment, and no percent-encoded slash,
+// backslash, dot, or control that a decoding router would turn
+// into one. Anything else is refused; the caller falls back to
+// a fixed path such as "/".
+pub fn safe_redirect_path(s: str) -> bool {
+    if s.is_empty() || s.len() > 2048 { return false }
+    if !s.starts_with("/") || s.starts_with("//") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b <= 32 || b >= 127 || b == 92 || b == 34 || b == 60 || b == 62 {
+            return false
+        }
+        if b == 37 {
+            if i + 2 >= s.len() { return false }
+            let hi = parse_hex_group(s[i + 1..i + 2])
+            let lo = parse_hex_group(s[i + 2..i + 3])
+            if hi < 0 || lo < 0 { return false }
+            let decoded = hi * 16 + lo
+            if decoded == 46 || decoded == 47 || decoded == 92
+                || decoded <= 32 || decoded == 127 {
+                return false
+            }
+            i = i + 2
+        }
+        i = i + 1
+    }
+    for segment in s.split("/") {
+        if segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+// Exact-origin allowlist for redirect/fetch targets where the
+// port matters too (url_host_allowed deliberately ignores the
+// port): the URL must be https (http only for localhost) and
+// its scheme://host[:port] prefix must equal an allowlisted
+// origin byte-for-byte, in canonical lowercase form.
+pub fn url_origin_allowed(s: str, allowlist: Vec<str>) -> bool {
+    let parsed = parse_url(s)
+    if parsed.len() != 4 { return false }
+    if parsed[0] != "https" && parsed[1] != "localhost" { return false }
+    let host_part = if parsed[3] == "6" { "[${parsed[1]}]" } else { parsed[1].clone() }
+    let origin = if parsed[2].is_empty() {
+        "${parsed[0]}://${host_part}"
+    } else {
+        "${parsed[0]}://${host_part}:${parsed[2]}"
+    }
+    for entry in allowlist {
+        if entry == origin { return true }
+    }
+    false
+}
+
 pub fn valid_username(s: str) -> bool {
     if s.len() < 3 || s.len() > 32 { return false }
+    // Must start and end alphanumeric: "...", "---", "-ana-",
+    // and ".ana." are punctuation, not names, and consecutive
+    // dots invite display confusion.
+    if !is_alnum(s.byte(0)) || !is_alnum(s.byte(s.len() - 1)) { return false }
+    if s.contains("..") { return false }
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
@@ -442,17 +518,26 @@ pub fn valid_username(s: str) -> bool {
 }
 
 // Password policy: length first (NIST SP 800-63B), no composition
-// rules, reject control characters and very long inputs (DoS guard).
+// rules. Length is counted in characters (Unicode code points),
+// not bytes -- four 3-byte characters are a 4-character password,
+// not a 12-character one -- with a byte cap as the DoS guard.
+// All-whitespace and control characters are refused; spaces
+// inside a passphrase are fine and significant.
 pub fn valid_password(s: str) -> bool {
-    if s.len() < 12 || s.len() > 256 { return false }
+    if s.len() > 1024 { return false }
+    if s.trim().is_empty() { return false }
+    let chars: u64 = 0
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
         if b < 32 || b == 127 { return false }
+        // Count code points: every byte that is not a UTF-8
+        // continuation byte starts a character.
+        if b < 128 || b > 191 { chars = chars + 1 }
         i = i + 1
     }
-    true
+    chars >= 12 && chars <= 128
 }
 
 // ---------- output encoding ----------
@@ -574,6 +659,16 @@ pub fn Csp.try_set(mut c: Csp, directive: str, value: str) -> bool {
     if !valid_csp_directive(directive) { return false }
     if !valid_csp_value(value) { return false }
     if value.is_empty() && !csp_empty_value_ok(directive) { return false }
+    // 'none' must stand alone (CSP keywords are ASCII
+    // case-insensitive): "'none' 'self'" reads as deny-all but
+    // browsers ignore the 'none', so the emitted policy would
+    // be weaker than it looks.
+    let tokens = value.split(" ")
+    if tokens.len() > 1 {
+        for token in tokens {
+            if token.lower() == "'none'" { return false }
+        }
+    }
     let previous = c.directives.lookup(directive)
     c.directives.insert(directive.clone(), value.clone())
     if csp_built_len(c) > MAX_CSP_HEADER_BYTES {
@@ -596,10 +691,22 @@ pub fn Csp.try_set_strict(mut c: Csp, directive: str, value: str) -> bool {
     let guarded = directive == "default-src"
         || directive.starts_with("script-src")
         || directive.starts_with("style-src")
+        || directive == "worker-src" || directive == "frame-src"
+        || directive == "child-src" || directive == "object-src"
+        || directive == "base-uri" || directive == "form-action"
+        || directive == "connect-src"
     if guarded {
         for token in value.split(" ") {
-            if token == "*" || token == "'unsafe-inline'"
-                || token == "'unsafe-eval'" || token == "'unsafe-hashes'" {
+            // CSP keywords and schemes are ASCII case-insensitive:
+            // 'UNSAFE-INLINE' is honoured by browsers exactly
+            // like 'unsafe-inline', so compare lowercased. A
+            // bare scheme ("https:", "data:") allows every host
+            // on that scheme and is refused for guarded sources.
+            let lower = token.lower()
+            if lower == "*" || lower == "'unsafe-inline'"
+                || lower == "'unsafe-eval'" || lower == "'unsafe-hashes'"
+                || lower == "data:" || lower == "http:" || lower == "https:"
+                || lower == "blob:" || lower.starts_with("*.") {
                 return false
             }
         }
@@ -755,8 +862,8 @@ pub fn fetch_metadata_decision(headers: Vec<str>, method: str) -> FetchMetadataD
         || method == "PATCH" || method == "DELETE"
     if !known_method { return .Unknown }
     if headers.len() > 64 { return .Unknown }
-    let site = "".clone()
-    let mode = "".clone()
+    let site = ""
+    let mode = ""
     let seen_site = false
     let seen_mode = false
     for line in headers {
@@ -875,7 +982,7 @@ fn secret_key_len(s: str, at: u64) -> u64 {
     for key in ["access_token", "refresh_token", "client_secret",
             "private_key", "csrf_token", "authorization", "set-cookie",
             "x-api-key", "api_key", "api-key", "apikey", "id_token",
-            "password", "passwd", "secret", "cookie", "token", "pwd"] {
+            "password", "passwd", "secret", "session", "cookie", "token", "pwd"] {
         if match_ci(s, at, key) { return key.len() }
     }
     0
@@ -914,6 +1021,44 @@ pub fn redact_secrets(s: str) -> str {
                 buf.push_str("://[REDACTED]@")
                 i = at_sign.to_u64() + 1
                 continue
+            }
+        }
+        // JSON-style: "password": "value" / 'token': 'value'.
+        // The quote before the key defeats the plain key scan
+        // below, so handle the quoted-key form explicitly.
+        if (s.byte(i) == 34 || s.byte(i) == 39) && i + 1 < s.len() {
+            let quote = s.byte(i)
+            let key_len = secret_key_len(s, i + 1)
+            if key_len > 0 {
+                let after_key = i + 1 + key_len
+                if after_key < s.len() && s.byte(after_key) == quote {
+                    let j = after_key + 1
+                    loop {
+                        if j < s.len() && (s.byte(j) == 32 || s.byte(j) == 9) { j = j + 1 } else { break }
+                    }
+                    if j < s.len() && s.byte(j) == 58 {
+                        j = j + 1
+                        loop {
+                            if j < s.len() && (s.byte(j) == 32 || s.byte(j) == 9) { j = j + 1 } else { break }
+                        }
+                        if j < s.len() && (s.byte(j) == 34 || s.byte(j) == 39) {
+                            let value_quote = s.byte(j)
+                            buf.push_str(s[i..j + 1])
+                            buf.push_str("[REDACTED]")
+                            j = j + 1
+                            loop {
+                                if j >= s.len() || s.byte(j) == value_quote { break }
+                                j = j + 1
+                            }
+                            if j < s.len() {
+                                buf.push_byte(value_quote)
+                                j = j + 1
+                            }
+                            i = j
+                            continue
+                        }
+                    }
+                }
             }
         }
         if at_word_boundary(s, i) {
@@ -973,20 +1118,34 @@ pub fn redact_secrets(s: str) -> str {
             if key_len > 0 {
                 let j = i + key_len
                 loop {
-                    if j < s.len() && s.byte(j) == 32 { j = j + 1 } else { break }
+                    if j < s.len() && (s.byte(j) == 32 || s.byte(j) == 9) { j = j + 1 } else { break }
                 }
                 if j < s.len() && (s.byte(j) == 61 || s.byte(j) == 58) {
                     let sep_end = j + 1
                     j = sep_end
                     loop {
-                        if j < s.len() && s.byte(j) == 32 { j = j + 1 } else { break }
+                        if j < s.len() && (s.byte(j) == 32 || s.byte(j) == 9) { j = j + 1 } else { break }
                     }
                     if j < s.len() && is_secret_value_byte(s.byte(j)) {
+                        // "Authorization: Bearer <token>": the
+                        // scheme word is not the secret, the
+                        // token after it is -- consume both.
+                        let scheme_value = match_ci(s, j, "bearer")
+                            || match_ci(s, j, "basic")
                         buf.push_str(s[i..sep_end])
                         buf.push_str("[REDACTED]")
                         loop {
                             if j >= s.len() || !is_secret_value_byte(s.byte(j)) { break }
                             j = j + 1
+                        }
+                        if scheme_value {
+                            loop {
+                                if j < s.len() && s.byte(j) == 32 { j = j + 1 } else { break }
+                            }
+                            loop {
+                                if j >= s.len() || !is_secret_value_byte(s.byte(j)) { break }
+                                j = j + 1
+                            }
                         }
                         i = j
                         continue
@@ -1018,7 +1177,22 @@ pub fn redact_secrets(s: str) -> str {
 // silent. The detail field is redacted before either step, so a
 // secret cannot survive by straddling the truncation point.
 priv fn audit_field(s: str, max_bytes: u64, redact: bool) -> str {
-    let input = if redact { redact_secrets(s) } else { s.clone() }
+    // Cap the work before redaction: scanning/copying a
+    // multi-megabyte detail just to truncate it to max_bytes
+    // is itself the DoS. A margin past the cap keeps a secret
+    // straddling the cut recognisable to the redactor; the
+    // truncation marker below still applies.
+    let bounded = if s.len() > max_bytes + 512 {
+        let n = max_bytes + 512
+        loop {
+            if n == 0 || n >= s.len() || s.byte(n) < 128 || s.byte(n) > 191 { break }
+            n = n - 1
+        }
+        "${s[0..n]}..[truncated]"
+    } else {
+        s.clone()
+    }
+    let input = if redact { redact_secrets(bounded) } else { bounded }
     if input.len() <= max_bytes {
         return sanitize_log_field(input)
     }
@@ -1063,9 +1237,9 @@ pub fn AuditLog.record(mut log: AuditLog, at_unix: u64, kind: str, subject: str,
     if log.next_sequence == 18446744073709551615 {
         return .Err("audit sequence is exhausted")
     }
-    let kind_folded = audit_field(kind, MAX_AUDIT_FIELD_BYTES, false).replace(" ", "_")
+    let kind_folded = audit_field(kind, MAX_AUDIT_FIELD_BYTES, true).replace(" ", "_")
     let safe_kind = if kind_folded.is_empty() { "-" } else { kind_folded }
-    let subject_folded = audit_field(subject, MAX_AUDIT_FIELD_BYTES, false).replace(" ", "_")
+    let subject_folded = audit_field(subject, MAX_AUDIT_FIELD_BYTES, true).replace(" ", "_")
     let safe_subject = if subject_folded.is_empty() { "-" } else { subject_folded }
     let safe_detail = audit_field(detail, MAX_AUDIT_DETAIL_BYTES, true)
     let sequence = log.next_sequence

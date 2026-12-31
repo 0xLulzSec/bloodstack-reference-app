@@ -14,6 +14,8 @@ namespace bloodstack_reference_app
 //   <queue_path>.audit    HMAC-chained audit sink (see audit())
 //   <queue_path>.audit-head  anchored audit head (truncation check)
 //   <queue_path>.revoked  revoked session ids (hashed, with expiry)
+//                         plus subject-epoch bumps (sign out
+//                         everywhere; see revoke_subject_sessions)
 //   <queue_path>.outbox   transactional-outbox + processed-job keys
 // A malformed or torn record in any of them refuses boot
 // (std.Malformed) instead of resetting state. Session/CSRF entropy
@@ -41,6 +43,10 @@ pub struct Note {
 pub struct RevokedSession {
     pub session_id_hash: str
     pub expires_at: i64
+    // Partition key: SHA-256 of the owning subject, or "" for
+    // legacy/unknown-subject rows. Partitioning is what stops one
+    // account filling the denylist and denying logout to everyone.
+    pub subject_hash: str
 }
 
 // One outbox row: a job that must be delivered exactly once in
@@ -56,10 +62,51 @@ pub struct OutboxEntry {
     pub processed: bool
 }
 
-// Unexpired revocations kept at once. At the cap, logout fails
-// closed (503, cookie not cleared, session still valid and the
-// caller told) rather than evicting someone else's revocation.
+// Revocation capacity is partitioned, never one global pool an
+// attacker can fill to deny logout to every user (audit
+// 2026-12-31): each subject gets its own pool, legacy
+// unknown-subject rows keep the old 1024 pool, and a larger
+// global ceiling bounds total memory. At a subject's cap, that
+// subject's logout fails closed (503, cookie not cleared,
+// session still valid and the caller told) rather than evicting
+// someone else's revocation; other subjects are unaffected.
 pub const MAX_REVOKED_SESSIONS: u64 = 1024
+pub const MAX_REVOKED_PER_SUBJECT: u64 = 256
+pub const MAX_REVOKED_SESSIONS_GLOBAL: u64 = 8192
+// Unauthenticated login audit coalescing window (seconds): see
+// audit_login. Bounds durable audit writes per account/bucket.
+pub const LOGIN_AUDIT_WINDOW_SECS: i64 = 60
+
+// Resource bounds: a note title, the notes one owner may hold,
+// and one rendered page. Without them a single account can grow
+// memory and every home render without limit.
+pub const MAX_TITLE_BYTES: u64 = 500
+pub const MAX_NOTES_PER_OWNER: u64 = 1000
+pub const NOTES_PAGE_SIZE: u64 = 50
+
+// Outstanding (session, action) CSRF epochs kept at once. Each
+// entry is pruned once every token minted under it has expired;
+// at the cap minting fails closed instead of evicting an epoch
+// (eviction would resurrect tokens minted under the old epoch).
+// The cap is partitioned: pre-login ("login") epochs are minted
+// for unauthenticated anonymous sessions, so an attacker can
+// create them at will by omitting the cookie; they get their
+// own smaller pool and can never starve the authenticated
+// forms (notes:create / logout / notes:delete:<id>), and the
+// reverse holds too. Exhausting the login pool still denies
+// NEW anonymous login forms until entries expire (existing
+// entries keep minting); a per-IP edge limit is the complement.
+pub const MAX_CSRF_EPOCHS: u64 = 4096
+pub const MAX_LOGIN_CSRF_EPOCHS: u64 = 1024
+
+// Per-form CSRF rotation state: tokens are bound to the epoch
+// current at mint time, and a successful use advances the epoch,
+// so every token minted before that use -- the submitted one and
+// any stale tab's copy -- stops verifying.
+pub struct CsrfEpoch {
+    pub epoch: u64
+    pub expires_at: i64
+}
 
 // __Host- prefixed: browsers only accept it Secure, Path=/, and
 // without Domain, so a sibling subdomain cannot toss (plant) a
@@ -79,6 +126,10 @@ pub struct App {
     pub revoked_path: str
     pub outbox_path: str
     pub now: i64
+    // Highest plausible app.now ever observed by this process.
+    // Not pub: a caller rewinding app.now must not be able to
+    // rewind this too (see clamp_now).
+    now_high_water: i64
     pub tracer: bloodstack_otel.Tracer
     pub login_limiters: Map<str, blood_security.RateLimiter>
     pub audit: blood_security.AuditLog
@@ -87,6 +138,45 @@ pub struct App {
     pub audit_broken: bool
     pub revoked: Vec<RevokedSession>
     pub outbox: Vec<OutboxEntry>
+    // Authenticated-action CSRF epochs; pre-login epochs live in
+    // the partitioned pool below (see MAX_LOGIN_CSRF_EPOCHS).
+    pub csrf_epochs: Map<str, CsrfEpoch>
+    pub csrf_login_epochs: Map<str, CsrfEpoch>
+    // Externally pinned audit head (0 + genesis = none pinned).
+    // Set only through App.new_with_external_anchor.
+    pub external_anchor_seq: u64
+    pub external_anchor_hash: str
+    // Keyed hash chains over the raw .revoked / .outbox lines
+    // (count + head), maintained on replay and on every append,
+    // so state_anchor can pin those files externally too. The
+    // pinned prefix (count + hash at that count) is checked at
+    // boot; lines appended after the pin are normal "ahead"
+    // state, exactly like the audit pin. 0 + genesis = no pin,
+    // which every file trivially satisfies.
+    pub revoked_chain_count: u64
+    pub revoked_chain_hash: str
+    pub outbox_chain_count: u64
+    pub outbox_chain_hash: str
+    pub external_revoked_count: u64
+    pub external_revoked_hash: str
+    pub external_outbox_count: u64
+    pub external_outbox_hash: str
+    // Subject-wide revocation epochs, subject -> current epoch.
+    // Only subjects bumped at least once appear (absent = 0);
+    // bounded by the user table, since only a seeded subject can
+    // be bumped. Durable as "S" rows in .revoked, so the state
+    // anchor's revoked chain pins them with everything else.
+    pub subject_epochs: Map<str, u64>
+    // Externally pinned queue-WAL line-chain prefix (0 + genesis
+    // = none pinned). Set only through
+    // App.new_with_external_state_anchor_v3.
+    pub external_wal_count: u64
+    pub external_wal_hash: str
+    // Login-audit coalescing state (in-memory only): suppression
+    // key -> window end (unix secs) and suppressed count. Keys
+    // are bounded by users + 1024 unknown buckets, per kind.
+    pub audit_login_windows: Map<str, i64>
+    pub audit_login_suppressed: Map<str, u64>
 }
 
 pub struct Request {
@@ -95,6 +185,15 @@ pub struct Request {
     pub locale: str
     pub cookie_header: str
     pub form: Map<str, str>
+    // Transport metadata for the Origin / Fetch-Metadata check,
+    // copied verbatim by the caller's HTTP adapter from the
+    // Origin, Host, and Sec-Fetch-Site headers. All three empty
+    // means the adapter supplied none, and a state-changing
+    // request then fails closed (see origin_ok for the exact
+    // rules); never synthesize these from client input.
+    pub origin: str
+    pub host: str
+    pub sec_fetch_site: str
 }
 
 pub struct Response {
@@ -138,7 +237,66 @@ fn seed_hash_ok(encoded: str) -> bool {
 // is never silently reset. Restarting with the same queue_path
 // therefore keeps revocations, audit chain, and job idempotency.
 pub fn App.new(secret: Vec<u8>, queue_path: str, now: i64) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    App.new_with_external_anchor(secret, queue_path, now, 0, audit_genesis_hash())?
+}
+
+// Boot with an audit head pinned OUTSIDE this host (append-only
+// log, transparency service, another machine): the operator
+// exports audit_anchor(app) after audited events, stores the
+// line where a local-file attacker cannot rewrite it, and passes
+// its (seq, hash) back at boot. The local chain must reach that
+// seq with that exact hash, so rolling audit + audit-head back
+// together to a consistent earlier state -- undetectable from
+// the local files alone -- refuses boot. A local chain AHEAD of
+// the pin is normal (events since the last export); the hash at
+// the pinned seq is captured during replay and must still match.
+pub fn App.new_with_external_anchor(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    App.new_with_external_state_anchor(
+        secret, queue_path, now, anchor_seq, anchor_hash,
+        0, audit_genesis_hash(), 0, audit_genesis_hash())?
+}
+
+// Boot with the full durable-state pin exported by
+// state_anchor(app): audit head plus the .revoked and .outbox
+// line-chain prefixes. Rolling any of those files back (or
+// substituting a same-length valid-format line) while keeping
+// the others consistent -- resurrecting a revoked session or a
+// processed outbox key -- refuses boot, however consistent the
+// local files look. State AHEAD of the pin (more audit events,
+// more revocations, outbox rows progressing P -> D -> X since
+// the export) boots normally: only the pinned prefix must
+// still hash the same. This v2-shaped entry point pins no WAL
+// prefix; use App.new_with_external_state_anchor_v3 for that.
+pub fn App.new_with_external_state_anchor(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str, revoked_count: u64, revoked_hash: str, outbox_count: u64, outbox_hash: str) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    App.new_with_external_state_anchor_v3(
+        secret, queue_path, now, anchor_seq, anchor_hash,
+        revoked_count, revoked_hash, outbox_count, outbox_hash,
+        0, audit_genesis_hash())?
+}
+
+// Boot with the v3 state pin: everything above plus the queue
+// WAL line-chain prefix from state_anchor(app). Rolling the WAL
+// back (a dispatched job whose outbox row already says D would
+// be lost, the relay never re-dispatches it), deleting it, or
+// substituting a same-length record refuses boot. WAL records
+// appended since the export are normal ahead state. The one
+// legitimate rewrite is queue compaction, which replaces the
+// whole log: re-export the anchor after compacting, or the pin
+// refuses boot (the app itself never compacts). A torn final
+// record after the pinned prefix is the crash window the queue
+// truncates on open and does not refuse boot.
+pub fn App.new_with_external_state_anchor_v3(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str, revoked_count: u64, revoked_hash: str, outbox_count: u64, outbox_hash: str, wal_count: u64, wal_hash: str) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if secret.len() < 32 || queue_path.is_empty() || now <= 0 {
+        fail std.Malformed { at: 0 }
+    }
+    if (anchor_seq == 0 && anchor_hash != audit_genesis_hash())
+        || (anchor_seq > 0 && !is_hex64(anchor_hash))
+        || (revoked_count == 0 && revoked_hash != audit_genesis_hash())
+        || (revoked_count > 0 && !is_hex64(revoked_hash))
+        || (outbox_count == 0 && outbox_hash != audit_genesis_hash())
+        || (outbox_count > 0 && !is_hex64(outbox_hash))
+        || (wal_count == 0 && wal_hash != audit_genesis_hash())
+        || (wal_count > 0 && !is_hex64(wal_hash)) {
         fail std.Malformed { at: 0 }
     }
     if !seed_hash_ok(demo_password_hash())
@@ -171,6 +329,7 @@ pub fn App.new(secret: Vec<u8>, queue_path: str, now: i64) -> App needs { std.sy
         revoked_path: "${queue_path}.revoked",
         outbox_path: "${queue_path}.outbox",
         now: now,
+        now_high_water: now,
         tracer: bloodstack_otel.Tracer.new("reference-app", "0.1.0", 42, 1000),
         login_limiters: Map.new<str, blood_security.RateLimiter>(),
         audit: blood_security.AuditLog.new(),
@@ -179,13 +338,35 @@ pub fn App.new(secret: Vec<u8>, queue_path: str, now: i64) -> App needs { std.sy
         audit_broken: false,
         revoked: Vec.new<RevokedSession>(),
         outbox: Vec.new<OutboxEntry>(),
+        csrf_epochs: Map.new<str, CsrfEpoch>(),
+        csrf_login_epochs: Map.new<str, CsrfEpoch>(),
+        external_anchor_seq: anchor_seq,
+        external_anchor_hash: anchor_hash.clone(),
+        revoked_chain_count: 0,
+        revoked_chain_hash: audit_genesis_hash(),
+        outbox_chain_count: 0,
+        outbox_chain_hash: audit_genesis_hash(),
+        external_revoked_count: revoked_count,
+        external_revoked_hash: revoked_hash.clone(),
+        external_outbox_count: outbox_count,
+        external_outbox_hash: outbox_hash.clone(),
+        subject_epochs: Map.new<str, u64>(),
+        external_wal_count: wal_count,
+        external_wal_hash: wal_hash.clone(),
+        audit_login_windows: Map.new<str, i64>(),
+        audit_login_suppressed: Map.new<str, u64>(),
     }
     load_revoked(mut app)?
     load_audit_chain(mut app)?
     load_outbox(mut app)?
+    load_wal_pin(mut app)?
     app
 }
 
+// Bare request with no transport metadata: fine for safe
+// methods, but a state-changing request built this way is
+// refused until the adapter fills origin/host/sec_fetch_site
+// from the real headers.
 pub fn request(method: str, path: str, locale: str, cookie_header: str) -> Request {
     Request {
         method: method.clone(),
@@ -193,6 +374,32 @@ pub fn request(method: str, path: str, locale: str, cookie_header: str) -> Reque
         locale: locale.clone(),
         cookie_header: cookie_header.clone(),
         form: Map.new<str, str>(),
+        origin: "",
+        host: "",
+        sec_fetch_site: "",
+    }
+}
+
+// The caller advances app.now from its wall clock, and wall
+// clocks step backwards (NTP, VM resume, operator error). A
+// rewound now must never revive an expired session or CSRF
+// token, refill a login limiter, or move audit timestamps
+// backwards, so the effective time is monotonic within the
+// process: now is clamped up to the highest plausible value
+// seen so far. A transient implausible future value (past the
+// audit/session bound of 2100-01-01) is not recorded, so one
+// garbage reading cannot brick the process; that request still
+// sees the garbage value and fails closed (guest / 500), and
+// the next sane reading works. Across a restart the floor is
+// the boot time: a clock rolled back before a restart can
+// still revive a session until its expiry, which only an
+// external time source or a durable clock file can prevent
+// (see README Limits).
+fn clamp_now(mut app: App) {
+    if app.now < app.now_high_water {
+        app.now = app.now_high_water
+    } else if app.now <= 4102444800 {
+        app.now_high_water = app.now
     }
 }
 
@@ -249,6 +456,34 @@ fn audit_genesis_hash() -> str {
     "0000000000000000000000000000000000000000000000000000000000000000"
 }
 
+// Keyed chain over one durable state file's raw lines, in file
+// order, duplicates and expired rows included: the chain is
+// over what is on disk, not over the interpreted state, so any
+// rollback, deletion, reordering, or substitution changes the
+// head at every count from the edit onward.
+fn state_chain_hash(secret: Vec<u8>, domain: str, prev: str, line: str) -> str {
+    blood_security.hex_encode(blood_security.hmac_sha256(
+        secret,
+        blood_security.bytes_of("bloodstack-reference-app/state-chain/v1\n${domain}\n${prev}\n${line}"),
+    ))
+}
+
+// Append to .revoked / .outbox and advance that file's chain in
+// the same step, so state_anchor(app) always pins exactly the
+// lines this process has durably written or replayed. A failed
+// append advances nothing.
+fn append_revoked_line(mut app: App, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_durable(app.revoked_path, line)?
+    app.revoked_chain_hash = state_chain_hash(app.secret, "revoked", app.revoked_chain_hash, line)
+    app.revoked_chain_count = app.revoked_chain_count + 1
+}
+
+fn append_outbox_line(mut app: App, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_durable(app.outbox_path, line)?
+    app.outbox_chain_hash = state_chain_hash(app.secret, "outbox", app.outbox_chain_hash, line)
+    app.outbox_chain_count = app.outbox_chain_count + 1
+}
+
 // ---------- session revocation ----------
 
 fn session_id_hash(session_id: str) -> str {
@@ -258,7 +493,7 @@ fn session_id_hash(session_id: str) -> str {
 fn is_revoked(app: App, session_id: str) -> bool {
     let hash = session_id_hash(session_id)
     for entry in app.revoked {
-        if entry.session_id_hash == hash && entry.expires_at > app.now {
+        if blood_security.constant_time_eq_str(entry.session_id_hash, hash) && entry.expires_at > app.now {
             return true
         }
     }
@@ -278,42 +513,177 @@ fn prune_revoked(mut app: App) {
 // false only at the unexpired-entry cap (fail closed: nothing is
 // evicted and the caller must not claim the session is dead).
 pub fn revoke_session(mut app: App, session_id: str, expires_at: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    revoke_session_for_subject(mut app, session_id, expires_at, "")?
+}
+
+fn revoked_subject_hash(subject: str) -> str {
+    if subject.is_empty() { return "" }
+    blood_security.sha256_hex(
+        "bloodstack-reference-app/revoked-subject/v1\n${subject}")
+}
+
+// Revoke in the owning subject's partition ("" = legacy unknown
+// pool). Fails closed only when that partition or the global
+// ceiling is full; filling one partition never blocks another.
+pub fn revoke_session_for_subject(mut app: App, session_id: str, expires_at: i64, subject: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    clamp_now(mut app)
     if session_id.is_empty() || expires_at <= app.now { return true }
     prune_revoked(mut app)
     let hash = session_id_hash(session_id)
     for entry in app.revoked {
-        if entry.session_id_hash == hash { return true }
+        if blood_security.constant_time_eq_str(entry.session_id_hash, hash) { return true }
     }
-    if app.revoked.len() >= MAX_REVOKED_SESSIONS { return false }
-    append_durable(app.revoked_path, "${hash} ${expires_at}")?
+    let subject_hash = revoked_subject_hash(subject)
+    let partition: u64 = 0
+    for entry in app.revoked {
+        if entry.subject_hash == subject_hash { partition = partition + 1 }
+    }
+    let partition_cap = if subject_hash.is_empty() {
+        MAX_REVOKED_SESSIONS
+    } else {
+        MAX_REVOKED_PER_SUBJECT
+    }
+    if partition >= partition_cap
+        || app.revoked.len() >= MAX_REVOKED_SESSIONS_GLOBAL {
+        return false
+    }
+    let subject_field = if subject_hash.is_empty() { "-" } else { subject_hash.clone() }
+    append_revoked_line(mut app, "${hash} ${expires_at} ${subject_field}")?
     app.revoked.push(RevokedSession {
         session_id_hash: hash,
         expires_at: expires_at,
+        subject_hash: subject_hash,
     })
     true
 }
 
+// ---------- subject-wide revocation (epoch bump) ----------
+
+// Current revocation epoch for a subject (0 = never bumped).
+// Authenticated sessions carry the epoch at mint time in their
+// signed data; session_of rejects any whose epoch is not the
+// subject's current one, so one bump kills every session the
+// subject holds -- every device, copied cookies included --
+// without needing an inventory of live session ids, and
+// without touching other subjects.
+pub fn subject_epoch(app: App, subject: str) -> u64 {
+    app.subject_epochs.lookup(subject) ?? 0
+}
+
+fn subject_epoch_hash(subject: str) -> str {
+    blood_security.sha256_hex(
+        "bloodstack-reference-app/subject-epoch/v1\n${subject}")
+}
+
+fn known_subject(app: App, subject: str) -> bool {
+    for u in app.users {
+        if u.email == subject { return true }
+    }
+    false
+}
+
+// Sign out everywhere for one subject: durably bump its epoch
+// (an "S" row in .revoked, so the state anchor pins it and a
+// rollback resurrecting pre-bump sessions refuses boot under a
+// pin), then audit. The bump is never pruned and epochs only
+// move by exactly one, so replay refuses a gap, a repeat, or a
+// row naming a non-seeded subject. Returns false -- nothing
+// written -- for an unknown subject or an exhausted epoch
+// space; the caller must not claim the subject is signed out.
+// This is the wiring a password-change / compromise flow calls;
+// POST /logout-all is the self-service route over it.
+pub fn revoke_subject_sessions(mut app: App, subject: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    clamp_now(mut app)
+    if !known_subject(app, subject) { return false }
+    let current = subject_epoch(app, subject)
+    if current == 18446744073709551615 { return false }
+    append_revoked_line(mut app, "S ${subject_epoch_hash(subject)} ${current + 1}")?
+    app.subject_epochs.insert(subject.clone(), current + 1)
+    audit(mut app, "logout_all", subject)?
+    true
+}
+
 fn load_revoked(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Hash the replay passes at the externally pinned count.
+    let pinned_hash = audit_genesis_hash()
     for line in read_state_lines(app.revoked_path)? {
+        app.revoked_chain_hash = state_chain_hash(app.secret, "revoked", app.revoked_chain_hash, line)
+        app.revoked_chain_count = app.revoked_chain_count + 1
+        if app.revoked_chain_count == app.external_revoked_count {
+            pinned_hash = app.revoked_chain_hash.clone()
+        }
         let parts = line.split(" ")
-        if parts.len() != 2 || !is_hex64(parts[0]) {
+        if parts.len() == 3 && parts[0] == "S" {
+            // Subject-epoch bump. The hash must name a seeded
+            // subject and the epoch must be exactly one past
+            // the replayed value: a planted, repeated, or
+            // gap epoch is tamper evidence, never adopted.
+            // Subject rows do not count toward the revoked-
+            // session cap and never expire.
+            if !is_hex64(parts[1]) { fail std.Malformed { at: 0 } }
+            let epoch = std.num.parse_u64(parts[2]) ?? 0
+            if epoch == 0 || "${epoch}" != parts[2] {
+                fail std.Malformed { at: 0 }
+            }
+            let owner = ""
+            for u in app.users {
+                if blood_security.constant_time_eq_str(subject_epoch_hash(u.email), parts[1]) {
+                    owner = u.email.clone()
+                }
+            }
+            if owner.is_empty()
+                || epoch != subject_epoch(app, owner) + 1 {
+                fail std.Malformed { at: 0 }
+            }
+            app.subject_epochs.insert(owner, epoch)
+            continue
+        }
+        // Legacy rows are "<hash> <expiry>"; current rows add the
+        // subject partition hash (or "-" for unknown subject).
+        if (parts.len() != 2 && parts.len() != 3) || !is_hex64(parts[0]) {
             fail std.Malformed { at: 0 }
         }
+        let subject_hash = if parts.len() == 3 && parts[2] != "-" {
+            if !is_hex64(parts[2]) { fail std.Malformed { at: 0 } }
+            parts[2].clone()
+        } else { "" }
         let expires_at = std.num.parse_i64(parts[1]) ?? 0
         if expires_at <= 0 || "${expires_at}" != parts[1] {
             fail std.Malformed { at: 0 }
         }
         if expires_at <= app.now { continue }
         let seen = false
+        let partition: u64 = 0
         for entry in app.revoked {
-            if entry.session_id_hash == parts[0] { seen = true }
+            if blood_security.constant_time_eq_str(entry.session_id_hash, parts[0]) { seen = true }
+            if entry.subject_hash == subject_hash { partition = partition + 1 }
         }
         if !seen {
+            // The app never writes past a partition/global cap,
+            // so a file past one is tampered or corrupt: refuse
+            // boot instead of loading an unbounded denylist.
+            let partition_cap = if subject_hash.is_empty() {
+                MAX_REVOKED_SESSIONS
+            } else {
+                MAX_REVOKED_PER_SUBJECT
+            }
+            if partition >= partition_cap
+                || app.revoked.len() >= MAX_REVOKED_SESSIONS_GLOBAL {
+                fail std.Malformed { at: 0 }
+            }
             app.revoked.push(RevokedSession {
                 session_id_hash: parts[0].clone(),
                 expires_at: expires_at,
+                subject_hash: subject_hash,
             })
         }
+    }
+    // External pin: a file shorter than the pinned count (rows
+    // deleted / rolled back) or hashing differently at that
+    // count (row substituted) refuses boot. Ahead is normal.
+    if app.revoked_chain_count < app.external_revoked_count
+        || !blood_security.constant_time_eq_str(pinned_hash, app.external_revoked_hash) {
+        fail std.Malformed { at: 0 }
     }
 }
 
@@ -338,8 +708,8 @@ fn load_revoked(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.
 // the crash window between the two appends: the HMAC chain
 // proves those lines genuine, so boot re-anchors instead of
 // bricking. Rolling BOTH files back to a consistent earlier
-// state is still undetectable locally; that needs an external
-// anchor (see README Limits).
+// state is still undetectable from the local files alone; the
+// external pin (App.new_with_external_anchor) is what catches it.
 fn audit_head_path(app: App) -> str { "${app.queue_path}.audit-head" }
 
 fn audit_chain_hash(app: App, prev: str, seq: u64, record: str) -> str {
@@ -349,14 +719,183 @@ fn audit_chain_hash(app: App, prev: str, seq: u64, record: str) -> str {
     ))
 }
 
-fn audit_head_line(app: App, seq: u64, hash: str) -> str {
-    let mac = blood_security.hex_encode(blood_security.hmac_sha256(
-        app.secret,
+fn audit_head_mac(secret: Vec<u8>, seq: u64, hash: str) -> str {
+    blood_security.hex_encode(blood_security.hmac_sha256(
+        secret,
         blood_security.bytes_of("bloodstack-reference-app/audit-head/v1\n${seq}\n${hash}"),
     ))
-    "seq=${seq} hash=${hash} mac=${mac}"
 }
+
+fn audit_head_line(app: App, seq: u64, hash: str) -> str {
+    "seq=${seq} hash=${hash} mac=${audit_head_mac(app.secret, seq, hash)}"
+}
+
+// The current audit head as one signed line, for the operator to
+// pin in an external append-only system and pass back through
+// App.new_with_external_anchor at the next boot. Export after
+// audited events (or on a schedule); the pin only ever needs to
+// be the newest exported line, and boot accepts a local chain
+// ahead of it as long as the pinned seq still hashes the same.
+pub fn audit_anchor(app: App) -> str {
+    audit_head_line(app, app.audit_seq, app.audit_prev_hash)
+}
+
+// Verify an exported anchor line's MAC under the app secret, so
+// an operator (or a boot wrapper) can reject a forged or torn
+// pin before trusting its (seq, hash). The external store only
+// has to preserve the line; it never sees the secret.
+pub fn audit_anchor_valid(secret: Vec<u8>, line: str) -> bool {
+    let parts = line.split(" ")
+    if parts.len() != 3
+        || !parts[0].starts_with("seq=")
+        || !parts[1].starts_with("hash=")
+        || !parts[2].starts_with("mac=") {
+        return false
+    }
+    let seq_text = parts[0][4..parts[0].len()]
+    let seq = std.num.parse_u64(seq_text) ?? 0
+    let hash = parts[1][5..parts[1].len()]
+    if "${seq}" != seq_text || !is_hex64(hash) { return false }
+    if seq == 0 && hash != audit_genesis_hash() { return false }
+    let expect = "seq=${seq} hash=${hash} mac=${audit_head_mac(secret, seq, hash)}"
+    blood_security.constant_time_eq_str(expect, line)
+}
+
+fn state_anchor_mac(secret: Vec<u8>, seq: u64, hash: str, revoked_count: u64, revoked_hash: str, outbox_count: u64, outbox_hash: str, wal_count: u64, wal_hash: str) -> str {
+    blood_security.hex_encode(blood_security.hmac_sha256(
+        secret,
+        blood_security.bytes_of("bloodstack-reference-app/state-anchor/v3\n${seq}\n${hash}\n${revoked_count}\n${revoked_hash}\n${outbox_count}\n${outbox_hash}\n${wal_count}\n${wal_hash}"),
+    ))
+}
+
+// Complete lines of the queue WAL. The WAL is written by the
+// queue package, not the app, so its chain is computed from
+// the file at export/boot rather than maintained on append.
+// A missing or empty WAL is zero lines. A final segment with
+// no trailing newline is a torn record: export refuses it
+// (allow_torn false -- open the queue once, e.g. drain_jobs,
+// to truncate it, then export), while boot with a pin ignores
+// it when it sits after the pinned prefix, exactly the crash
+// window the queue itself recovers from. A blank complete
+// line is never a queue record and refuses either way.
+fn wal_lines(path: str, allow_torn: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lines = Vec.new<str>()
+    if !std.sys.Fs.exists(path)? { return lines }
+    let text = std.sys.Fs.read_text(path)?
+    if text.is_empty() { return lines }
+    let segments = text.split("\n")
+    let complete = if text.ends_with("\n") {
+        segments.len() - 1
+    } else if allow_torn {
+        segments.len() - 1
+    } else {
+        fail std.Malformed { at: text.len() }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= complete { break }
+        if segments[i].is_empty() { fail std.Malformed { at: 0 } }
+        lines.push(segments[i].clone())
+        i = i + 1
+    }
+    lines
+}
+
+// (count, chain hash) over the WAL's complete lines, plus the
+// hash at an externally pinned count when one is given.
+fn wal_chain(app: App, allow_torn: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let count: u64 = 0
+    let hash = audit_genesis_hash()
+    let pinned = audit_genesis_hash()
+    for line in wal_lines(app.queue_path, allow_torn)? {
+        hash = state_chain_hash(app.secret, "wal", hash, line)
+        count = count + 1
+        if count == app.external_wal_count { pinned = hash.clone() }
+    }
+    let out = Vec.new<str>()
+    out.push("${count}")
+    out.push(hash)
+    out.push(pinned)
+    out
+}
+
+// Boot check for the pinned WAL prefix: a WAL shorter than the
+// pin (rolled back or deleted -- a dispatched job lost while
+// its outbox row says D) or hashing differently at the pinned
+// count (record substituted, or the log compacted since the
+// export) refuses boot. Records appended since the export are
+// normal ahead state. No pin (0 + genesis) checks nothing;
+// the queue's own replay still owns torn-tail recovery.
+fn load_wal_pin(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if app.external_wal_count == 0 { return }
+    let chain = wal_chain(app, true)?
+    let count = std.num.parse_u64(chain[0]) ?? 0
+    if count < app.external_wal_count || !blood_security.constant_time_eq_str(chain[2], app.external_wal_hash) {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+// The full durable-state pin as one signed line: audit head
+// plus the .revoked, .outbox, and queue-WAL line-chain
+// prefixes. Export and store it where a local-file attacker
+// cannot rewrite it, then boot with
+// App.new_with_external_state_anchor_v3. This is the pin that
+// covers coordinated rollback of .revoked / .outbox / WAL,
+// which the audit-only anchor cannot see. Reading the WAL at
+// export is why this needs Fs and can fail: a torn final WAL
+// record refuses export instead of pinning a prefix the queue
+// is about to truncate away.
+pub fn state_anchor(app: App) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let wal = wal_chain(app, false)?
+    let wal_count = std.num.parse_u64(wal[0]) ?? 0
+    "v3 seq=${app.audit_seq} hash=${app.audit_prev_hash} revoked=${app.revoked_chain_count}:${app.revoked_chain_hash} outbox=${app.outbox_chain_count}:${app.outbox_chain_hash} wal=${wal_count}:${wal[1]} mac=${state_anchor_mac(app.secret, app.audit_seq, app.audit_prev_hash, app.revoked_chain_count, app.revoked_chain_hash, app.outbox_chain_count, app.outbox_chain_hash, wal_count, wal[1])}"
+}
+
+// Verify an exported state-anchor line's MAC and canonical
+// form under the app secret, before trusting its fields.
+// v2 lines (no WAL prefix) no longer verify: re-export.
+pub fn state_anchor_valid(secret: Vec<u8>, line: str) -> bool {
+    let parts = line.split(" ")
+    if parts.len() != 7 || parts[0] != "v3"
+        || !parts[1].starts_with("seq=")
+        || !parts[2].starts_with("hash=")
+        || !parts[3].starts_with("revoked=")
+        || !parts[4].starts_with("outbox=")
+        || !parts[5].starts_with("wal=")
+        || !parts[6].starts_with("mac=") {
+        return false
+    }
+    let seq_text = parts[1][4..parts[1].len()]
+    let seq = std.num.parse_u64(seq_text) ?? 0
+    let hash = parts[2][5..parts[2].len()]
+    let revoked = parts[3][8..parts[3].len()].clone().split(":")
+    let outbox = parts[4][7..parts[4].len()].clone().split(":")
+    let wal = parts[5][4..parts[5].len()].clone().split(":")
+    if revoked.len() != 2 || outbox.len() != 2 || wal.len() != 2 {
+        return false
+    }
+    let revoked_count = std.num.parse_u64(revoked[0]) ?? 0
+    let outbox_count = std.num.parse_u64(outbox[0]) ?? 0
+    let wal_count = std.num.parse_u64(wal[0]) ?? 0
+    if "${seq}" != seq_text || !is_hex64(hash)
+        || "${revoked_count}" != revoked[0] || !is_hex64(revoked[1])
+        || "${outbox_count}" != outbox[0] || !is_hex64(outbox[1])
+        || "${wal_count}" != wal[0] || !is_hex64(wal[1]) {
+        return false
+    }
+    if (seq == 0 && hash != audit_genesis_hash())
+        || (revoked_count == 0 && revoked[1] != audit_genesis_hash())
+        || (outbox_count == 0 && outbox[1] != audit_genesis_hash())
+        || (wal_count == 0 && wal[1] != audit_genesis_hash()) {
+        return false
+    }
+    let expect = "v3 seq=${seq} hash=${hash} revoked=${revoked_count}:${revoked[1]} outbox=${outbox_count}:${outbox[1]} wal=${wal_count}:${wal[1]} mac=${state_anchor_mac(secret, seq, hash, revoked_count, revoked[1], outbox_count, outbox[1], wal_count, wal[1])}"
+    blood_security.constant_time_eq_str(expect, line)
+}
+
 fn load_audit_chain(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Hash the replay passes at the externally pinned seq.
+    let pinned_hash = audit_genesis_hash()
     for line in read_state_lines(app.audit_path)? {
         let parts = line.split(" ")
         if parts.len() < 4
@@ -370,7 +909,7 @@ fn load_audit_chain(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, 
         let prev = parts[1][5..parts[1].len()]
         let hash = parts[2][5..parts[2].len()]
         if seq != app.audit_seq + 1 || "${seq}" != seq_text
-            || prev != app.audit_prev_hash
+            || !blood_security.constant_time_eq_str(prev, app.audit_prev_hash)
             || !is_hex64(prev) || !is_hex64(hash) {
             fail std.Malformed { at: 0 }
         }
@@ -385,6 +924,15 @@ fn load_audit_chain(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, 
         }
         app.audit_seq = seq
         app.audit_prev_hash = hash.clone()
+        if seq == app.external_anchor_seq { pinned_hash = hash.clone() }
+    }
+    // External pin check, before any local re-anchor write: a
+    // chain that ends before the pinned seq (both local files
+    // rolled back together) or hashes differently at that seq
+    // refuses boot, however consistent the local files look.
+    if app.audit_seq < app.external_anchor_seq
+        || !blood_security.constant_time_eq_str(pinned_hash, app.external_anchor_hash) {
+        fail std.Malformed { at: 0 }
     }
     // Anchor check: the audit file must reach the anchored head.
     let anchor_seq: u64 = 0
@@ -401,7 +949,7 @@ fn load_audit_chain(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, 
         let seq = std.num.parse_u64(seq_text) ?? 0
         let hash = parts[1][5..parts[1].len()]
         if seq <= anchor_seq || "${seq}" != seq_text || !is_hex64(hash)
-            || line != audit_head_line(app, seq, hash) {
+            || !blood_security.constant_time_eq_str(line, audit_head_line(app, seq, hash)) {
             fail std.Malformed { at: 0 }
         }
         anchor_seq = seq
@@ -414,7 +962,7 @@ fn load_audit_chain(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, 
         fail std.Malformed { at: 0 }
     }
     if anchor_seq == app.audit_seq {
-        if anchor_hash != app.audit_prev_hash {
+        if !blood_security.constant_time_eq_str(anchor_hash, app.audit_prev_hash) {
             fail std.Malformed { at: 0 }
         }
         return
@@ -493,10 +1041,29 @@ fn outbox_index(app: App, key: str) -> i64 {
 // "X <key>" (consumer applied the effect). Replay validates the
 // key against the recipient, so a tampered row refuses boot.
 fn load_outbox(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Hash the replay passes at the externally pinned count.
+    let pinned_hash = audit_genesis_hash()
     for line in read_state_lines(app.outbox_path)? {
+        app.outbox_chain_hash = state_chain_hash(app.secret, "outbox", app.outbox_chain_hash, line)
+        app.outbox_chain_count = app.outbox_chain_count + 1
+        if app.outbox_chain_count == app.external_outbox_count {
+            pinned_hash = app.outbox_chain_hash.clone()
+        }
         let parts = line.split(" ")
         if parts.len() == 4 && parts[0] == "P" && parts[2] == "welcome-mail" {
-            if !is_hex64(parts[1])
+            // The recipient must be a seeded account: login only
+            // ever writes rows for known users, so a row for a
+            // stranger is planted. Refusing it also bounds the
+            // outbox at the user count (duplicate keys are
+            // refused below), instead of letting a rewritten
+            // file grow boot memory and the relay queue without
+            // limit. Removing a user therefore requires
+            // archiving their outbox row first (fail closed).
+            let known = false
+            for u in app.users {
+                if u.email == parts[3] { known = true }
+            }
+            if !known || !is_hex64(parts[1])
                 || parts[1] != welcome_idempotency_key(parts[3])
                 || outbox_index(app, parts[1]) >= 0 {
                 fail std.Malformed { at: 0 }
@@ -532,6 +1099,12 @@ fn load_outbox(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.M
             fail std.Malformed { at: 0 }
         }
     }
+    // External pin: rolled-back / deleted / substituted outbox
+    // rows refuse boot; rows appended since the pin are normal.
+    if app.outbox_chain_count < app.external_outbox_count
+        || !blood_security.constant_time_eq_str(pinned_hash, app.external_outbox_hash) {
+        fail std.Malformed { at: 0 }
+    }
 }
 
 // Hand every undispatched outbox row to the durable queue, then
@@ -546,7 +1119,7 @@ fn relay_outbox(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.
             let entry = app.outbox[i].clone()
             let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
             let _ = q.enqueue("welcome-mail", welcome_payload(entry.email), 3, 0)?
-            append_durable(app.outbox_path, "D ${entry.key}")?
+            append_outbox_line(mut app, "D ${entry.key}")?
             app.outbox[i].dispatched = true
         }
         i = i + 1
@@ -560,7 +1133,7 @@ fn relay_outbox(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.
 fn ensure_welcome_mail(mut app: App, email: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let key = welcome_idempotency_key(email)
     if outbox_index(app, key) < 0 {
-        append_durable(app.outbox_path, "P ${key} welcome-mail ${email}")?
+        append_outbox_line(mut app, "P ${key} welcome-mail ${email}")?
         app.outbox.push(OutboxEntry {
             key: key,
             email: email.clone(),
@@ -581,17 +1154,48 @@ fn translator() -> bloodstack_i18n.Translator {
 fn engine() -> bloodstack_template.Engine {
     let e = bloodstack_template.Engine.new()
     e.add("base", "<!doctype html><html lang=\"{{ locale }}\"><head><title>{% block title %}Notes{% endblock %}</title></head><body>{% block content %}{% endblock %}</body></html>")
-    e.add("home", "{% extends \"base\" %}{% block title %}{{ title }}{% endblock %}{% block content %}<h1>{{ greeting }}</h1><p>{{ count_label }}</p><ul>{% for n in notes %}<li>{{ n.title }}</li>{% endfor %}</ul>{% if signed_in %}<form method=\"post\" action=\"/notes\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf }}\"><input name=\"title\"><button>{{ add_note }}</button></form><form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf_logout }}\"><button>Sign out</button></form>{% else %}<form method=\"post\" action=\"/login\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf }}\"><input name=\"email\"><input name=\"password\" type=\"password\"><button>{{ sign_in }}</button></form>{% endif %}{% endblock %}")
+    e.add("home", "{% extends \"base\" %}{% block title %}{{ title }}{% endblock %}{% block content %}<h1>{{ greeting }}</h1><p>{{ count_label }}</p><ul>{% for n in notes %}<li>{{ n.title }}</li>{% endfor %}</ul>{% if has_next %}<a href=\"/?cursor={{ next_cursor }}\">Next</a>{% endif %}{% if signed_in %}<form method=\"post\" action=\"/notes\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf }}\"><input name=\"title\"><button>{{ add_note }}</button></form><form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf_logout }}\"><button>Sign out</button></form><form method=\"post\" action=\"/logout-all\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf_logout_all }}\"><button>Sign out everywhere</button></form>{% else %}<form method=\"post\" action=\"/login\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf }}\"><input name=\"email\"><input name=\"password\" type=\"password\"><button>{{ sign_in }}</button></form>{% endif %}{% endblock %}")
     e
 }
 
+// Every response carries the full strict header set and an
+// explicit Content-Type: without one, a caller binding this to
+// a socket leaves sniffing to the browser despite nosniff.
+// Plain text is the default; only rendered pages are HTML.
 fn respond(status: i64, body: str) -> Response {
+    let headers = blood_security.security_headers_for("https")
+    headers.insert("Content-Type", "text/plain; charset=utf-8")
     Response {
         status: status,
         body: body.clone(),
-        headers: blood_security.security_headers(),
+        headers: headers,
         set_cookie: "",
     }
+}
+
+fn respond_html(status: i64, body: str) -> Response {
+    let r = respond(status, body)
+    r.headers.insert("Content-Type", "text/html; charset=utf-8")
+    r
+}
+
+// Internal failures are a fixed body: vendor error strings are
+// for server logs, not for the client (error leakage).
+fn respond_internal_error() -> Response {
+    respond(500, "internal error")
+}
+
+// Epoch carried in an authenticated session's signed data,
+// or None when absent/malformed (a pre-epoch session fails
+// closed). Canonical decimal only, exactly the shape login
+// writes; the rest of the data is not interpreted.
+fn session_epoch(data: str) -> Option<u64> {
+    if !data.starts_with("epoch=") { return .None }
+    let rest = data[6..data.len()].clone()
+    let text = rest.split(";")[0].clone()
+    let epoch = std.num.parse_u64(text) ?? 18446744073709551615
+    if "${epoch}" != text { return .None }
+    .Some(epoch)
 }
 
 fn session_of(app: App, req: Request) -> Option<bloodstack_auth.Session> {
@@ -604,8 +1208,26 @@ fn session_of(app: App, req: Request) -> Option<bloodstack_auth.Session> {
     match bloodstack_auth.verify_session(app.secret, SESSION_COOKIE_NAME, value, app.now) {
         // A revoked id is signed-out even though its signature and
         // expiry still verify: logout and login rotation kill the
-        // exact session they name, replay included.
-        .Ok(s) => if is_revoked(app, s.session_id) { .None } else { .Some(s) },
+        // exact session they name, replay included. An
+        // authenticated session must also carry its subject's
+        // current revocation epoch in its signed data
+        // ("epoch=<n>;name=..."): a sign-out-everywhere bump, a
+        // pre-epoch session, or a subject no longer seeded is
+        // signed-out, however valid the signature. Anonymous
+        // pre-login sessions carry no epoch and are exempt --
+        // they authenticate nothing.
+        .Ok(s) => if is_revoked(app, s.session_id) {
+            .None
+        } else if is_anon(s) {
+            .Some(s)
+        } else if known_subject(app, s.subject)
+            && (session_epoch(s.data) ?? 18446744073709551615)
+                == subject_epoch(app, s.subject)
+            && session_epoch(s.data) is .Some(_) {
+            .Some(s)
+        } else {
+            .None
+        },
         .Err(_) => .None,
     }
 }
@@ -622,24 +1244,168 @@ fn authed_session(app: App, req: Request) -> Option<bloodstack_auth.Session> {
     }
 }
 
-// CSRF tokens are bound to (session, action[, resource]), not to
-// the session alone: a token leaked from the note form cannot log
-// the victim out, a delete token for one note cannot delete
-// another, and the pre-login token cannot create notes. The
-// binding value fed to the vendor primitive is a domain-separated
-// hash of session id + action, so tokens for different actions
-// are cryptographically unrelated. Actions: "login",
-// "notes:create", "logout", "notes:delete:<id>".
-fn csrf_binding(session_id: str, action: str) -> str {
-    blood_security.sha256_hex("bloodstack-reference-app/csrf/v1\n${session_id}\n${action}")
+// CSRF tokens are bound to (session, action[, resource],
+// epoch), not to the session alone: a token leaked from the note
+// form cannot log the victim out, a delete token for one note
+// cannot delete another, and the pre-login token cannot create
+// notes. The binding value fed to the vendor primitive is a
+// domain-separated hash of session id + action + epoch, so
+// tokens for different actions are cryptographically unrelated.
+// Actions: "login", "notes:create", "logout", "logout-all",
+// "notes:delete:<id>".
+//
+// Per-form rotation: every render mints a fresh token under the
+// current epoch, and a successful use advances the epoch, so
+// the submitted token and every earlier copy of that form (a
+// second tab, a leaked page, a replayed POST) stop verifying.
+// A failed check does not rotate. Epoch state is per-process: a
+// token minted before a restart no longer verifies, and the
+// form must be re-rendered. At a pool's cap (MAX_CSRF_EPOCHS
+// authenticated, MAX_LOGIN_CSRF_EPOCHS pre-login; partitioned
+// so anonymous flooding cannot starve signed-in forms)
+// minting fails closed (500) rather than evicting an epoch,
+// which would resurrect its tokens.
+fn csrf_key(session_id: str, action: str) -> str {
+    blood_security.sha256_hex("bloodstack-reference-app/csrf-epoch/v1\n${session_id}\n${action}")
 }
 
-fn mint_csrf(app: App, session_id: str, action: str) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
-    bloodstack_auth.csrf_token_random(app.secret, csrf_binding(session_id, action), app.now, 3600)?
+fn csrf_binding(session_id: str, action: str, epoch: u64) -> str {
+    blood_security.sha256_hex("bloodstack-reference-app/csrf/v1\n${session_id}\n${action}\n${epoch}")
 }
 
-fn csrf_ok(app: App, session_id: str, action: str, token: str) -> bool {
-    bloodstack_auth.verify_csrf(app.secret, csrf_binding(session_id, action), token, app.now)
+// Pre-login forms get a shorter token/epoch life than
+// authenticated forms: anonymous epochs are attacker-mintable,
+// so a flooded login pool also drains sooner.
+fn csrf_ttl(action: str) -> i64 {
+    if action == "login" { 900 } else { 3600 }
+}
+
+fn prune_epoch_map(epochs: Map<str, CsrfEpoch>, now: i64) -> Map<str, CsrfEpoch> {
+    let kept = Map.new<str, CsrfEpoch>()
+    epochs.for_each({ k, v =>
+        if v.expires_at > now { kept.insert(k.clone(), v.clone()) }
+    })
+    kept
+}
+
+fn mint_csrf(mut app: App, session_id: str, action: str) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
+    // Partitioned pools: "login" epochs are minted for
+    // unauthenticated anonymous sessions and must never starve
+    // authenticated forms, nor the reverse (cap exhaustion).
+    let is_login = action == "login"
+    if is_login {
+        app.csrf_login_epochs = prune_epoch_map(app.csrf_login_epochs, app.now)
+    } else {
+        app.csrf_epochs = prune_epoch_map(app.csrf_epochs, app.now)
+    }
+    let key = csrf_key(session_id, action)
+    let existing = if is_login {
+        app.csrf_login_epochs.lookup(key)
+    } else {
+        app.csrf_epochs.lookup(key)
+    }
+    let pool_len = if is_login { app.csrf_login_epochs.len() } else { app.csrf_epochs.len() }
+    let cap = if is_login { MAX_LOGIN_CSRF_EPOCHS } else { MAX_CSRF_EPOCHS }
+    let epoch = match existing {
+        .Some(entry) => entry.epoch,
+        .None => {
+            if pool_len >= cap {
+                return .Err("csrf epoch capacity reached")
+            }
+            0
+        },
+    }
+    // Reserve/extend the entry before issuing: its expiry must
+    // outlive every token minted under this epoch.
+    let ttl = csrf_ttl(action)
+    let entry = CsrfEpoch { epoch: epoch, expires_at: app.now + ttl }
+    if is_login {
+        app.csrf_login_epochs.insert(key, entry)
+    } else {
+        app.csrf_epochs.insert(key, entry)
+    }
+    bloodstack_auth.csrf_token_random(app.secret, csrf_binding(session_id, action, epoch), app.now, ttl)?
+}
+
+// Verify and, on success only, rotate the epoch so this token
+// (and every earlier copy of the form) cannot be used again.
+fn csrf_consume(mut app: App, session_id: str, action: str, token: str) -> bool {
+    let is_login = action == "login"
+    if is_login {
+        app.csrf_login_epochs = prune_epoch_map(app.csrf_login_epochs, app.now)
+    } else {
+        app.csrf_epochs = prune_epoch_map(app.csrf_epochs, app.now)
+    }
+    let key = csrf_key(session_id, action)
+    let found = if is_login {
+        app.csrf_login_epochs.lookup(key)
+    } else {
+        app.csrf_epochs.lookup(key)
+    }
+    let entry = match found {
+        // No live entry: never minted by this process, pruned,
+        // or minted before a restart. Fail closed.
+        .Some(e) => e,
+        .None => return false,
+    }
+    if !bloodstack_auth.verify_csrf(app.secret, csrf_binding(session_id, action, entry.epoch), token, app.now) {
+        return false
+    }
+    if entry.epoch == 18446744073709551615 { return false }
+    let rotated = CsrfEpoch {
+        epoch: entry.epoch + 1,
+        expires_at: app.now + csrf_ttl(action),
+    }
+    if is_login {
+        app.csrf_login_epochs.insert(key, rotated)
+    } else {
+        app.csrf_epochs.insert(key, rotated)
+    }
+    true
+}
+
+// Signed pagination cursor: "v1.<last-note-id>.<hmac-hex>",
+// MACed over the owner, so a cursor cannot be edited to jump
+// around the list, borrowed by another owner, or replayed as a
+// guest. Id-based (not offset), so deletions between pages do
+// not skip or repeat notes.
+fn cursor_mac(app: App, owner: str, last_id: i64) -> str {
+    blood_security.hex_encode(blood_security.hmac_sha256(
+        app.secret,
+        blood_security.bytes_of("bloodstack-reference-app/cursor/v1\n${owner}\n${last_id}"),
+    ))
+}
+
+fn make_cursor(app: App, owner: str, last_id: i64) -> str {
+    "v1.${last_id}.${cursor_mac(app, owner, last_id)}"
+}
+
+// The cursor in the path, "" for the first page, or "!" for a
+// malformed query (anything but exactly ?cursor=<value>).
+fn cursor_of_path(path: str) -> str {
+    if path == "/" { return "" }
+    if path.starts_with("/?cursor=") {
+        let value = path[9..path.len()]
+        if value.is_empty() || value.contains("&") || value.contains("#") {
+            return "!"
+        }
+        return value.clone()
+    }
+    "!"
+}
+
+// Last id a cursor points past, or -1 when it does not verify
+// for this owner (tampered, borrowed, guest, malformed).
+fn cursor_last_id(app: App, owner: str, cursor: str) -> i64 {
+    if owner.is_empty() { return -1 }
+    let parts = cursor.split(".")
+    if parts.len() != 3 || parts[0] != "v1" { return -1 }
+    let last_id = std.num.parse_i64(parts[1]) ?? 0
+    if last_id <= 0 || "${last_id}" != parts[1] { return -1 }
+    if !blood_security.constant_time_eq_str(cursor_mac(app, owner, last_id), parts[2]) {
+        return -1
+    }
+    last_id
 }
 
 // Entropy is OS randomness (create_session_random /
@@ -652,15 +1418,31 @@ fn render_home(mut app: App, req: Request) -> Response needs { std.sys.Random } 
     available.push("en-US")
     available.push("id-ID")
     let locale = bloodstack_i18n.negotiate_accept_language(req.locale, available, "en-US")
+    // Validate the cursor before minting anything: a tampered
+    // or borrowed cursor is a plain 400 with no session issued.
+    let cursor = cursor_of_path(req.path)
+    let viewer_early = match authed_session(app, req) {
+        .Some(s) => s.subject.clone(),
+        .None => "",
+    }
+    let after_id: i64 = if cursor.is_empty() {
+        0
+    } else if cursor == "!" {
+        return respond(400, "invalid cursor")
+    } else {
+        let parsed = cursor_last_id(app, viewer_early, cursor)
+        if parsed < 0 { return respond(400, "invalid cursor") }
+        parsed
+    }
     let existing = session_of(app, req)
     let anon_cookie = match existing {
         .Some(_) => "",
         .None => match bloodstack_auth.create_session_random(app.secret, SESSION_COOKIE_NAME, "anon", "", app.now, 3600)? {
             .Ok(v) => match bloodstack_auth.session_cookie_header(SESSION_COOKIE_NAME, v, 3600) {
                 .Ok(h) => h,
-                .Err(msg) => return respond(500, "session error: ${msg}"),
+                .Err(_) => return respond_internal_error(),
             },
-            .Err(msg) => return respond(500, "session error: ${msg}"),
+            .Err(_) => return respond_internal_error(),
         },
     }
     let session: Option<bloodstack_auth.Session> = match existing {
@@ -674,28 +1456,50 @@ fn render_home(mut app: App, req: Request) -> Response needs { std.sys.Random } 
     // Ownership: a caller only ever sees their own notes. Guests
     // see none; another owner's notes are never listed or counted.
     let viewer = match authed { .Some(s) => s.subject.clone(), .None => "" }
+    // One bounded page of the viewer's own notes past the
+    // cursor; the count label is the owner's total, not the
+    // page size. Guests see none and are never counted.
     let items = Vec.new<bloodstack_template.Value>()
+    let total: u64 = 0
+    let last_shown: i64 = 0
+    let has_next = false
     for n in app.notes {
         if !viewer.is_empty() && n.owner == viewer {
-            let m = Map.new<str, bloodstack_template.Value>()
-            m.insert("title", bloodstack_template.text(n.title))
-            items.push(.Map(m))
+            total = total + 1
+            if n.id > after_id {
+                if items.len() < NOTES_PAGE_SIZE {
+                    let m = Map.new<str, bloodstack_template.Value>()
+                    m.insert("title", bloodstack_template.text(n.title))
+                    items.push(.Map(m))
+                    last_shown = n.id
+                } else {
+                    has_next = true
+                }
+            }
         }
     }
+    let next_cursor = if has_next { make_cursor(app, viewer, last_shown) } else { "" }
     // Primary form token: login for guests, note creation when
     // signed in. Logout gets its own separately bound token.
     let primary_action = if authed is .Some(_) { "notes:create" } else { "login" }
     let csrf = match session {
-        .Some(s) => match mint_csrf(app, s.session_id, primary_action)? {
+        .Some(s) => match mint_csrf(mut app, s.session_id, primary_action)? {
             .Ok(v) => v,
-            .Err(msg) => return respond(500, "csrf error: ${msg}"),
+            .Err(_) => return respond_internal_error(),
         },
-        .None => return respond(500, "session error: no session"),
+        .None => return respond_internal_error(),
     }
     let csrf_logout = match authed {
-        .Some(s) => match mint_csrf(app, s.session_id, "logout")? {
+        .Some(s) => match mint_csrf(mut app, s.session_id, "logout")? {
             .Ok(v) => v,
-            .Err(msg) => return respond(500, "csrf error: ${msg}"),
+            .Err(_) => return respond_internal_error(),
+        },
+        .None => "",
+    }
+    let csrf_logout_all = match authed {
+        .Some(s) => match mint_csrf(mut app, s.session_id, "logout-all")? {
+            .Ok(v) => v,
+            .Err(_) => return respond_internal_error(),
         },
         .None => "",
     }
@@ -703,23 +1507,53 @@ fn render_home(mut app: App, req: Request) -> Response needs { std.sys.Random } 
     c.insert("locale", bloodstack_template.text(locale))
     c.insert("title", bloodstack_template.text(t.translate(locale, "title")))
     c.insert("greeting", bloodstack_template.text(t.tr(locale, "greeting", p)))
-    c.insert("count_label", bloodstack_template.text(t.plural(locale, "notes", items.len().to_i64(), bloodstack_i18n.params())))
+    c.insert("count_label", bloodstack_template.text(t.plural(locale, "notes", total.to_i64(), bloodstack_i18n.params())))
     c.insert("notes", bloodstack_template.list(items))
     c.insert("signed_in", bloodstack_template.boolean(authed is .Some(_)))
     c.insert("csrf", bloodstack_template.text(csrf))
     c.insert("csrf_logout", bloodstack_template.text(csrf_logout))
+    c.insert("csrf_logout_all", bloodstack_template.text(csrf_logout_all))
+    c.insert("has_next", bloodstack_template.boolean(has_next))
+    c.insert("next_cursor", bloodstack_template.text(next_cursor))
     c.insert("add_note", bloodstack_template.text(t.translate(locale, "add_note")))
     c.insert("sign_in", bloodstack_template.text(t.translate(locale, "sign_in")))
     let r = match engine().render("home", c) {
-        .Ok(html) => respond(200, html),
-        .Err(msg) => respond(500, "render error: ${msg}"),
+        .Ok(html) => respond_html(200, html),
+        .Err(_) => respond_internal_error(),
     }
     if !anon_cookie.is_empty() { r.set_cookie = anon_cookie }
     r
 }
 
-fn login_bucket(email: str) -> str {
-    let hash = blood_security.sha256_hex(email)
+// Login limiter key. A known account gets its own exact
+// limiter, bounded by the user table and never evicted, so no
+// other account -- known or unknown -- can spend its allowance.
+// Unknown accounts share one of 1024 buckets keyed by HMAC
+// under the app secret: with the old public SHA-256 bucket an
+// attacker could grind offline for an unknown email colliding
+// with the victim (33 tries for ana@example.com) and lock the
+// victim out without ever naming her; a keyed bucket cannot be
+// ground offline, and unknown-account collisions now only
+// share an allowance among unknown accounts. The shared
+// buckets are still pollutable state a known account does
+// not have -- flooding distinct unknown accounts spends
+// every bucket, so a candidate unknown account is limited
+// on its first attempt while a known one is not -- which
+// is why a limited login must answer exactly like a wrong
+// password (see login): with a distinct 429 that first
+// attempt would enumerate the candidate. Direct attempts
+// on the victim's own address still spend her limiter -- that
+// is the lockout trade every per-account limiter makes, and
+// the refill (1 token / 10s) bounds it; an IP+account key at
+// the transport edge is the deployment complement (G1).
+fn login_limiter_key(app: App, email: str) -> str {
+    for u in app.users {
+        if u.email == email { return "acct:${email}" }
+    }
+    let hash = blood_security.hex_encode(blood_security.hmac_sha256(
+        app.secret,
+        blood_security.bytes_of("bloodstack-reference-app/login-bucket/v1\n${email}"),
+    ))
     let value: u64 = 0
     let i: u64 = 0
     loop {
@@ -729,7 +1563,42 @@ fn login_bucket(email: str) -> str {
         value = value * 16 + digit
         i = i + 1
     }
-    "b${value % 1024}"
+    "unknown:b${value % 1024}"
+}
+
+// Durable audit for unauthenticated login events, coalesced:
+// every failed/rate-limited attempt used to append+fsync two
+// files, so an unauthenticated caller could amplify disk writes
+// without bound (audit 2026-12-31), with an attacker-sized email
+// as the subject. Now: at most one durable record per
+// LOGIN_AUDIT_WINDOW_SECS per (kind, known account or unknown
+// bucket); repeats are counted in memory and reported in the
+// next window's record. Unknown/oversized subjects are recorded
+// as a short hash, never the raw attacker string. Authenticated
+// events (login_success, logout, notes) still audit every time.
+fn audit_login(mut app: App, kind: str, email: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    clamp_now(mut app)
+    let known = known_subject(app, email)
+    let subject = if known {
+        email.clone()
+    } else {
+        "unknown:${blood_security.sha256_hex(email)[0..16]}"
+    }
+    let key = "${kind}:${login_limiter_key(app, email)}"
+    let window_end = app.audit_login_windows.lookup(key) ?? 0
+    if app.now < window_end {
+        let n = app.audit_login_suppressed.lookup(key) ?? 0
+        app.audit_login_suppressed.insert(key, n + 1)
+        return
+    }
+    let suppressed = app.audit_login_suppressed.lookup(key) ?? 0
+    app.audit_login_windows.insert(key.clone(), app.now + LOGIN_AUDIT_WINDOW_SECS)
+    app.audit_login_suppressed.insert(key, 0)
+    if suppressed > 0 {
+        audit(mut app, kind, "${subject}#suppressed=${suppressed}")?
+    } else {
+        audit(mut app, kind, subject)?
+    }
 }
 
 fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
@@ -741,43 +1610,71 @@ fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Ran
         .Some(s) => s,
         .None => return respond(403, "csrf check failed"),
     }
-    if !csrf_ok(app, pre.session_id, "login", form_get(req, "csrf")) {
+    if !is_anon(pre) {
         return respond(403, "csrf check failed")
     }
-    let email = form_get(req, "email")
+    if !csrf_consume(mut app, pre.session_id, "login", form_get(req, "csrf")) {
+        return respond(403, "csrf check failed")
+    }
+    // Normalize before bucket, lookup, and audit alike, so
+    // case/whitespace variants are the same account everywhere
+    // and cannot mint a fresh rate-limit bucket per spelling.
+    let email = form_get(req, "email").trim().lower()
     let password = form_get(req, "password")
-    // Per-account rate limit (S20 §2.4) in a fixed set of 1024
-    // hash buckets. Keying the map by account and clearing the
-    // WHOLE map at 1024 entries let flooding distinct accounts
-    // reset an exhausted victim limiter and resume brute force.
-    // Buckets are never cleared or evicted: memory stays bounded
-    // and a victim bucket cannot be reset. The trade is
-    // collision sharing -- accounts in one bucket share an
-    // allowance (a denial-of-service nuisance, never a
-    // brute-force bypass). GLUE-GAP: transport-free Request
+    // Per-account rate limit (S20 §2.4), keyed by
+    // login_limiter_key: exact for known accounts, keyed-hash
+    // buckets for unknown ones. Entries are never cleared or
+    // evicted -- clearing the whole map at a cap let flooding
+    // distinct accounts reset an exhausted victim limiter --
+    // and the login path creates at most users + 1024 entries,
+    // so memory stays bounded. GLUE-GAP: transport-free Request
     // carries no client IP, so there is no IP+account key as a
     // deployment would use.
-    let bucket = login_bucket(email)
+    let bucket = login_limiter_key(app, email)
     let limiter = match app.login_limiters.lookup(bucket) {
         .Some(existing) => existing,
         .None => match blood_security.RateLimiter.new(5.0, 0.1, app.now.to_u64() * 1000) {
             .Ok(fresh) => fresh,
-            // Fail closed: no limiter, no login attempt.
-            .Err(_) => return respond(429, "too many attempts"),
+            // Fail closed: no limiter, no login attempt -- and
+            // indistinguishable from a wrong password, like
+            // every other login refusal below.
+            .Err(_) => {
+                if email.len() <= 254 && password.len() <= 1024 {
+                    let _ = blood_security.verify_password(password, dummy_password_hash())
+                }
+                return respond(401, "invalid credentials")
+            },
         },
     }
     let allowed = blood_security.RateLimiter.allow(mut limiter, app.now.to_u64() * 1000)
     app.login_limiters.insert(bucket, limiter)
     if !allowed {
-        audit(mut app, "login_rate_limited", email)?
-        return respond(429, "too many attempts")
+        audit_login(mut app, "login_rate_limited", email)?
+        // Uniform refusal, never a distinct 429: unknown
+        // accounts share pollutable buckets while known ones
+        // have exact limiters, so a distinguishable limited
+        // response enumerates accounts (flood every bucket,
+        // then a candidate unknown is limited on attempt one
+        // and a known account is not). Same status, same body,
+        // and the same dummy Argon2 cost as a wrong password;
+        // the audit kind above stays distinct server-side.
+        // Trade-off: a limited attempt still pays Argon2, so
+        // the limiter bounds guessing, not hash CPU -- rotating
+        // distinct unknown accounts already forced that cost,
+        // and a per-IP edge limit is the CPU complement (G1).
+        // Oversized credentials skip the dummy verify, exactly
+        // like the oversized refusal below.
+        if email.len() <= 254 && password.len() <= 1024 {
+            let _ = blood_security.verify_password(password, dummy_password_hash())
+        }
+        return respond(401, "invalid credentials")
     }
     // Oversized credentials are refused uniformly for known and
     // unknown accounts before any Argon2 work, so a huge password
     // cannot amplify hash cost and the refusal itself (same 401,
     // same body, same audit event) does not enumerate accounts.
     if email.len() > 254 || password.len() > 1024 {
-        audit(mut app, "login_failed", email)?
+        audit_login(mut app, "login_failed", email)?
         return respond(401, "invalid credentials")
     }
     let found: Option<User> = .None
@@ -791,12 +1688,12 @@ fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Ran
     let user = match found {
         .Some(u) => u,
         .None => {
-            audit(mut app, "login_failed", email)?
+            audit_login(mut app, "login_failed", email)?
             return respond(401, "invalid credentials")
         },
     }
     if !password_ok {
-        audit(mut app, "login_failed", email)?
+        audit_login(mut app, "login_failed", email)?
         return respond(401, "invalid credentials")
     }
     // Mint the authenticated session from OS randomness, kill the
@@ -804,11 +1701,11 @@ fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Ran
     // cookie + CSRF token then fails), write the welcome-mail
     // outbox row, and audit -- all before the cookie is issued.
     // Any durable step failing means no session is handed out.
-    let value = match bloodstack_auth.create_session_random(app.secret, SESSION_COOKIE_NAME, user.email, "name=${user.name}", app.now, 3600)? {
+    let value = match bloodstack_auth.create_session_random(app.secret, SESSION_COOKIE_NAME, user.email, "epoch=${subject_epoch(app, user.email)};name=${user.name}", app.now, 3600)? {
         .Ok(v) => v,
-        .Err(msg) => return respond(500, "session error: ${msg}"),
+        .Err(_) => return respond_internal_error(),
     }
-    if !revoke_session(mut app, pre.session_id, pre.expires_at)? {
+    if !revoke_session_for_subject(mut app, pre.session_id, pre.expires_at, user.email)? {
         return respond(503, "session revocation unavailable")
     }
     ensure_welcome_mail(mut app, user.email)?
@@ -817,21 +1714,121 @@ fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Ran
     r.headers.insert("Location", "/")
     r.set_cookie = match bloodstack_auth.session_cookie_header(SESSION_COOKIE_NAME, value, 3600) {
         .Ok(v) => v,
-        .Err(msg) => return respond(500, "session error: ${msg}"),
+        .Err(_) => return respond_internal_error(),
     }
     r
 }
 
-fn create_note(mut app: App, req: Request) -> Response {
+// SQL shape only, never parameter values: Query.debug inlines
+// params, and last_sql / notes_select_sql are caller-visible,
+// so titles and owner emails must not ride along in them.
+fn sql_shape(debug: str) -> str {
+    debug.split(" -- params:")[0].clone()
+}
+
+// Titles render in HTML list/detail pages, so ASCII controls
+// are not the only spoofing surface: C1 controls, bidi
+// embeddings/overrides/isolates and directional marks can
+// visually reorder a title, line/paragraph separators and
+// zero-width space hide content, and a title made only of
+// Unicode whitespace renders blank. All are refused (the set
+// mirrors blood_security.sanitize_log_field), except ZWNJ /
+// ZWJ (U+200C/U+200D), which legitimate Persian text and
+// emoji sequences need; they just do not count as visible.
+fn title_ok(title: str) -> bool {
+    if title.is_empty() || title.len() > MAX_TITLE_BYTES { return false }
+    let visible = false
+    let i: u64 = 0
+    loop {
+        if i >= title.len() { break }
+        let b = title.byte(i)
+        if b < 32 || b == 127 { return false }
+        if b == 194 && i + 1 < title.len() {
+            let c = title.byte(i + 1)
+            if c >= 128 && c <= 159 { return false }
+            if c == 160 { i = i + 2; continue }
+        }
+        if b == 225 && i + 2 < title.len()
+            && title.byte(i + 1) == 154 && title.byte(i + 2) == 128 {
+            i = i + 3
+            continue
+        }
+        if b == 226 && i + 2 < title.len() && title.byte(i + 1) == 128 {
+            let c = title.byte(i + 2)
+            if c == 139 || c == 142 || c == 143
+                || (c >= 168 && c <= 174) { return false }
+            if c <= 138 || c == 175 { i = i + 3; continue }
+            if c == 140 || c == 141 { i = i + 3; continue }
+        }
+        if b == 226 && i + 2 < title.len() && title.byte(i + 1) == 129 {
+            let c = title.byte(i + 2)
+            // Word joiner / invisible operators U+2060..U+2064,
+            // bidi isolates U+2066..U+2069, deprecated format
+            // controls U+206A..U+206F.
+            if (c >= 160 && c <= 164) || (c >= 166 && c <= 175) {
+                return false
+            }
+            if c == 159 { i = i + 3; continue }
+        }
+        if b == 226 && i + 2 < title.len()
+            && title.byte(i + 1) == 160 && title.byte(i + 2) == 128 {
+            // Braille blank U+2800 renders as empty space.
+            i = i + 3
+            continue
+        }
+        if b == 216 && i + 1 < title.len() && title.byte(i + 1) == 156 {
+            // Arabic letter mark U+061C, a directional mark.
+            return false
+        }
+        if b == 227 && i + 2 < title.len()
+            && title.byte(i + 1) == 128 && title.byte(i + 2) == 128 {
+            i = i + 3
+            continue
+        }
+        if b == 239 && i + 2 < title.len()
+            && title.byte(i + 1) == 187 && title.byte(i + 2) == 191 {
+            return false
+        }
+        if b != 32 { visible = true }
+        i = i + 1
+    }
+    visible
+}
+
+fn create_note(mut app: App, req: Request) -> Response needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let session = match authed_session(app, req) {
         .Some(s) => s,
         .None => return respond(401, "sign in required"),
     }
-    if !csrf_ok(app, session.session_id, "notes:create", form_get(req, "csrf")) {
+    let title = form_get(req, "title").trim()
+    if !title_ok(title) { return respond(422, "title is required") }
+    // Per-owner quota: one account cannot grow the in-memory
+    // store (and every render) without bound.
+    let owned: u64 = 0
+    let id_taken = false
+    for n in app.notes {
+        if n.owner == session.subject { owned = owned + 1 }
+        if n.id == app.next_note_id { id_taken = true }
+    }
+    if owned >= MAX_NOTES_PER_OWNER {
+        return respond(422, "note limit reached")
+    }
+    // Id space is fail-closed, checked before the audit write:
+    // an exhausted, non-positive, or already-taken next id must
+    // never trap on overflow, mint an unreachable id 0, or
+    // duplicate an existing note (delete would remove both).
+    if app.next_note_id <= 0
+        || app.next_note_id >= 9223372036854775807 || id_taken {
+        return respond(503, "note id space exhausted")
+    }
+    // Consume (rotate) only once the request will be acted on:
+    // a 422 above leaves the form token usable for the retry.
+    if !csrf_consume(mut app, session.session_id, "notes:create", form_get(req, "csrf")) {
         return respond(403, "csrf check failed")
     }
-    let title = form_get(req, "title")
-    if title.is_empty() { return respond(422, "title is required") }
+    // Audit before the mutation, fail closed like login: a
+    // note that cannot be audited is not created.
+    audit(mut app, "note_created", session.subject)?
     let id = app.next_note_id
     app.next_note_id = id + 1
     app.notes.push(Note { id: id, owner: session.subject.clone(), title: title.clone() })
@@ -841,8 +1838,8 @@ fn create_note(mut app: App, req: Request) -> Response {
         .set("title", bloodstack_orm.text(title))
         .build()
     app.last_sql = match built {
-        .Ok(q) => q.debug(),
-        .Err(msg) => "sql error: ${msg}",
+        .Ok(q) => sql_shape(q.debug()),
+        .Err(_) => "sql error",
     }
     let r = respond(303, "note added")
     r.headers.insert("Location", "/")
@@ -882,12 +1879,17 @@ fn parse_canonical_id(text: str) -> i64 {
 fn note_id_of(path: str) -> i64 {
     // Exact "/notes/<id>" only; "/notes/<id>/delete" is not a
     // detail route and parses to 0 here.
+    if path.len() < 7 { return 0 }
     parse_canonical_id(path[7..path.len()])
 }
 
 fn delete_id_of(path: str) -> i64 {
-    // Exact "/notes/<id>/delete" only.
-    if !path.ends_with("/delete") { return 0 }
+    // Exact "/notes/<id>/delete" only. The length floor matters:
+    // "/notes/delete" both starts with "/notes/" and ends with
+    // "/delete" (the same segment), and slicing [7..len-7] on
+    // it is an inverted range that trapped the process for any
+    // signed-in caller. It is a plain 404 now.
+    if path.len() < 15 || !path.ends_with("/delete") { return 0 }
     parse_canonical_id(path[7..path.len() - 7])
 }
 
@@ -901,9 +1903,9 @@ fn show_note(mut app: App, req: Request) -> Response needs { std.sys.Random } fa
         .None => return respond(404, "not found"),
     }
     // The delete form carries a token bound to this note id.
-    let csrf = match mint_csrf(app, session.session_id, "notes:delete:${note.id}")? {
+    let csrf = match mint_csrf(mut app, session.session_id, "notes:delete:${note.id}")? {
         .Ok(v) => v,
-        .Err(msg) => return respond(500, "csrf error: ${msg}"),
+        .Err(_) => return respond_internal_error(),
     }
     let e = bloodstack_template.Engine.new()
     e.add("note", "<!doctype html><html><body><h1>{{ title }}</h1><form method=\"post\" action=\"/notes/{{ id }}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf }}\"><button>Delete</button></form></body></html>")
@@ -912,25 +1914,26 @@ fn show_note(mut app: App, req: Request) -> Response needs { std.sys.Random } fa
     c.insert("id", bloodstack_template.text("${note.id}"))
     c.insert("csrf", bloodstack_template.text(csrf))
     match e.render("note", c) {
-        .Ok(html) => respond(200, html),
-        .Err(msg) => respond(500, "render error: ${msg}"),
+        .Ok(html) => respond_html(200, html),
+        .Err(_) => respond_internal_error(),
     }
 }
 
-fn delete_note(mut app: App, req: Request) -> Response {
+fn delete_note(mut app: App, req: Request) -> Response needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let session = match authed_session(app, req) {
         .Some(s) => s,
         .None => return respond(401, "sign in required"),
     }
     let id = delete_id_of(req.path)
     if id == 0 { return respond(404, "not found") }
-    if !csrf_ok(app, session.session_id, "notes:delete:${id}", form_get(req, "csrf")) {
+    if !csrf_consume(mut app, session.session_id, "notes:delete:${id}", form_get(req, "csrf")) {
         return respond(403, "csrf check failed")
     }
     match owned_note(app, session.subject, id) {
         .Some(_) => {},
         .None => return respond(404, "not found"),
     }
+    audit(mut app, "note_deleted", session.subject)?
     let kept = Vec.new<Note>()
     for n in app.notes {
         if n.id != id { kept.push(n.clone()) }
@@ -946,7 +1949,7 @@ fn logout(mut app: App, req: Request) -> Response needs { std.sys.Fs } fails { s
         .Some(s) => s,
         .None => return respond(401, "sign in required"),
     }
-    if !csrf_ok(app, session.session_id, "logout", form_get(req, "csrf")) {
+    if !csrf_consume(mut app, session.session_id, "logout", form_get(req, "csrf")) {
         return respond(403, "csrf check failed")
     }
     // Server-side revocation first, durably: the exact session id
@@ -954,7 +1957,7 @@ fn logout(mut app: App, req: Request) -> Response needs { std.sys.Fs } fails { s
     // after logout is signed-out, across restarts too. At the
     // revocation cap this fails closed (503, cookie not cleared)
     // instead of pretending the session died.
-    if !revoke_session(mut app, session.session_id, session.expires_at)? {
+    if !revoke_session_for_subject(mut app, session.session_id, session.expires_at, session.subject)? {
         return respond(503, "session revocation unavailable")
     }
     audit(mut app, "logout", session.subject)?
@@ -962,28 +1965,289 @@ fn logout(mut app: App, req: Request) -> Response needs { std.sys.Fs } fails { s
     r.headers.insert("Location", "/")
     r.set_cookie = match bloodstack_auth.clear_session_cookie_header(SESSION_COOKIE_NAME) {
         .Ok(v) => v,
-        .Err(msg) => return respond(500, "session error: ${msg}"),
+        .Err(_) => return respond_internal_error(),
     }
     r
 }
 
+// Sign out everywhere: bump the subject's revocation epoch,
+// so this session and every other session the subject holds
+// (other devices, copied cookies) stop verifying at once,
+// across restarts. The current session dies too -- that is
+// the point of the button; signing in again mints at the new
+// epoch. A token from the plain logout form cannot drive it
+// (separately bound CSRF action).
+fn logout_all(mut app: App, req: Request) -> Response needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let session = match authed_session(app, req) {
+        .Some(s) => s,
+        .None => return respond(401, "sign in required"),
+    }
+    if !csrf_consume(mut app, session.session_id, "logout-all", form_get(req, "csrf")) {
+        return respond(403, "csrf check failed")
+    }
+    if !revoke_subject_sessions(mut app, session.subject)? {
+        return respond(503, "session revocation unavailable")
+    }
+    let r = respond(303, "signed out everywhere")
+    r.headers.insert("Location", "/")
+    r.set_cookie = match bloodstack_auth.clear_session_cookie_header(SESSION_COOKIE_NAME) {
+        .Ok(v) => v,
+        .Err(_) => return respond_internal_error(),
+    }
+    r
+}
+
+// Span names are route templates, never the raw method/path:
+// raw values are attacker-controlled (log injection, trace
+// cardinality, note ids and probe paths in exported traces).
+fn route_label(req: Request) -> str {
+    if req.method == "GET" && req.path == "/healthz" { return "GET /healthz" }
+    if req.method == "GET" && (req.path == "/" || req.path.starts_with("/?cursor=")) {
+        return "GET /"
+    }
+    if req.method == "POST" && req.path == "/login" { return "POST /login" }
+    if req.method == "POST" && req.path == "/logout" { return "POST /logout" }
+    if req.method == "POST" && req.path == "/logout-all" { return "POST /logout-all" }
+    if req.method == "POST" && req.path == "/notes" { return "POST /notes" }
+    if req.method == "GET" && req.path.starts_with("/notes/") {
+        return "GET /notes/:id"
+    }
+    if req.method == "POST" && req.path.starts_with("/notes/")
+        && req.path.ends_with("/delete") {
+        return "POST /notes/:id/delete"
+    }
+    "unknown route"
+}
+
+fn known_method(method: str) -> str {
+    if method == "GET" || method == "POST" || method == "PUT"
+        || method == "PATCH" || method == "DELETE" || method == "HEAD"
+        || method == "OPTIONS" {
+        return method.clone()
+    }
+    "OTHER"
+}
+
+// Canonical dotted-quad tail of an IPv6 literal: four decimal
+// octets, no leading zeros (a browser serializes 192.0.2.1,
+// never 192.000.2.1, and 999 is not an octet at all).
+fn ipv4_tail_ok(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return false }
+        if part.len() > 1 && part.starts_with("0") { return false }
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            let b = part.byte(i)
+            if b < 48 || b > 57 { return false }
+            i = i + 1
+        }
+        if (std.num.parse_u64(part) ?? 256) > 255 { return false }
+    }
+    true
+}
+
+// A real IPv6 address inside the brackets, not just hex digits
+// and colons in some order: at most one "::" compression, each
+// group 1-4 hex digits, eight groups total (seven or fewer
+// explicit groups when "::" stands in for the rest), and a
+// dotted-quad tail only as the final group, counting as two.
+// "[1::2::3]", "[12345::]", "[1:2:3:4:5:6:7:8:9]" and
+// "[::ffff:999.1.1.1]" match a Host header byte for byte yet
+// are not addresses a browser serializes into Origin (r7).
+fn ipv6_inside_ok(inside: str) -> bool {
+    if inside.len() < 2 || inside.contains(":::")
+        || (inside.starts_with(":") && !inside.starts_with("::"))
+        || (inside.ends_with(":") && !inside.ends_with("::")) {
+        return false
+    }
+    let halves = inside.split("::")
+    if halves.len() > 2 { return false }
+    let groups: u64 = 0
+    for half in halves {
+        if half.is_empty() { continue }
+        for group in half.split(":") {
+            if group.contains(".") {
+                if !inside.ends_with(group.clone())
+                    || !ipv4_tail_ok(group.clone()) {
+                    return false
+                }
+                groups = groups + 2
+            } else {
+                if group.is_empty() || group.len() > 4 { return false }
+                let i: u64 = 0
+                loop {
+                    if i >= group.len() { break }
+                    let b = group.byte(i)
+                    let ok = (b >= 48 && b <= 57)
+                        || (b >= 97 && b <= 102)
+                    if !ok { return false }
+                    i = i + 1
+                }
+                groups = groups + 1
+            }
+        }
+    }
+    if halves.len() == 2 { groups <= 7 } else { groups == 8 }
+}
+
+// Canonical host[:port] as it may appear in an Origin value:
+// lowercase DNS name or bracketed IPv6 literal, optional
+// canonical port. Trailing dots, underscores, userinfo, and
+// whitespace are refused -- the adapter passes the headers
+// verbatim and anything non-canonical fails closed.
+fn origin_host_ok(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host != host.lower() { return false }
+    let name = host.clone()
+    if host.starts_with("[") {
+        // Bracketed IPv6 literal, optional :port after the ].
+        let close_opt = (try host.find("]")).ok()
+        if close_opt is .None { return false }
+        let close = close_opt ?? 0
+        if close <= 1 { return false }
+        let inside = host[1..close].clone()
+        let rest = host[close + 1..host.len()].clone()
+        if !rest.is_empty() {
+            if !rest.starts_with(":") || !origin_port_ok(rest[1..rest.len()]) {
+                return false
+            }
+        }
+        return ipv6_inside_ok(inside)
+    }
+    if host.contains(":") {
+        let parts = host.split(":")
+        if parts.len() != 2 || !origin_port_ok(parts[1]) { return false }
+        name = parts[0].clone()
+    }
+    if name.is_empty() || name.starts_with(".") || name.ends_with(".")
+        || name.starts_with("-") || name.ends_with("-")
+        || name.contains("..") || name.contains(".-")
+        || name.contains("-.") {
+        return false
+    }
+    // Each label 1-63 bytes: a longer label is not a DNS name
+    // a browser serializes, however well Origin matches Host.
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
+            || b == 45 || b == 46
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn origin_port_ok(text: str) -> bool {
+    if text.is_empty() || text.len() > 5 { return false }
+    if text.len() > 1 && text.starts_with("0") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return false }
+        i = i + 1
+    }
+    let port = std.num.parse_u64(text) ?? 0
+    port >= 1 && port <= 65535
+}
+
+// Browsers omit the default port from Origin but a Host header
+// may carry it; strip :443 from both sides before comparing.
+fn strip_default_port(host: str) -> str {
+    if host.ends_with(":443") {
+        host[0..host.len() - 4].clone()
+    } else {
+        host.clone()
+    }
+}
+
+// Origin + Fetch-Metadata check for state-changing requests, a
+// second CSRF layer behind the token and SameSite=Lax (which a
+// same-site sibling subdomain does not trip). Rules:
+// - Adapter supplied no metadata at all: deny. A browser POST
+//   always carries Origin, so total absence means the adapter
+//   dropped the headers; passing would silently remove this
+//   layer exactly when it was misconfigured. The availability
+//   trade is deliberate: a header-dropping adapter gets 403 on
+//   every state-changing request until it copies Origin+Host
+//   (or at least Sec-Fetch-Site) verbatim.
+// - Sec-Fetch-Site present: only the exact canonical token
+//   "same-origin" passes. The vendor decision trims and
+//   lowercases, so the app first requires one of the four
+//   tokens a browser actually sends, byte for byte: padded,
+//   uppercased, comma-joined (duplicate-header), or otherwise
+//   malformed values deny instead of being normalized into an
+//   Allow a real browser never produced.
+// - Origin/Host present: both must be present, and Origin must
+//   be exactly https://<host> in canonical serialized form
+//   (no path, userinfo, uppercase, trailing slash, or "null").
+// The check runs before routing and before any CSRF token is
+// consumed, so a cross-origin attempt neither acts nor burns
+// the victim form's token.
+fn origin_ok(req: Request) -> bool {
+    if !req.sec_fetch_site.is_empty()
+        && req.sec_fetch_site != "same-origin"
+        && req.sec_fetch_site != "same-site"
+        && req.sec_fetch_site != "cross-site"
+        && req.sec_fetch_site != "none" {
+        return false
+    }
+    if !req.sec_fetch_site.is_empty() {
+        let headers = Vec.new<str>()
+        headers.push("Sec-Fetch-Site: ${req.sec_fetch_site}")
+        match blood_security.fetch_metadata_decision(headers, req.method) {
+            .Allow => {},
+            _ => return false,
+        }
+    }
+    if req.origin.is_empty() && req.host.is_empty() {
+        // Sec-Fetch-Site alone is still a real layer (the exact
+        // same-origin token already passed the vendor decision
+        // above); no metadata at all fails closed.
+        return !req.sec_fetch_site.is_empty()
+    }
+    if req.origin.is_empty() || req.host.is_empty() { return false }
+    if !req.origin.starts_with("https://") { return false }
+    let origin_host = req.origin[8..req.origin.len()].clone()
+    if !origin_host_ok(origin_host) { return false }
+    let host = req.host.lower()
+    if !origin_host_ok(host) { return false }
+    strip_default_port(origin_host) == strip_default_port(host)
+}
+
 pub fn handle(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
-    let span = app.tracer.start_root("${req.method} ${req.path}", bloodstack_otel.kind_server(), 1700000000000000000)
-    span.set_str("http.request.method", req.method)
-    let r = if req.method == "GET" && req.path == "/healthz" {
+    clamp_now(mut app)
+    let span = app.tracer.start_root(route_label(req), bloodstack_otel.kind_server(), 1700000000000000000)
+    span.set_str("http.request.method", known_method(req.method))
+    let safe_method = req.method == "GET" || req.method == "HEAD"
+        || req.method == "OPTIONS"
+    let r = if !safe_method && !origin_ok(req) {
+        respond(403, "origin check failed")
+    } else if req.method == "GET" && req.path == "/healthz" {
         respond(200, "ok")
-    } else if req.method == "GET" && req.path == "/" {
+    } else if req.method == "GET"
+        && (req.path == "/" || req.path.starts_with("/?")) {
         render_home(mut app, req)?
     } else if req.method == "POST" && req.path == "/login" {
         login(mut app, req)?
     } else if req.method == "POST" && req.path == "/logout" {
         logout(mut app, req)?
+    } else if req.method == "POST" && req.path == "/logout-all" {
+        logout_all(mut app, req)?
     } else if req.method == "POST" && req.path == "/notes" {
-        create_note(mut app, req)
+        create_note(mut app, req)?
     } else if req.method == "GET" && req.path.starts_with("/notes/") {
         show_note(mut app, req)?
     } else if req.method == "POST" && req.path.starts_with("/notes/") && req.path.ends_with("/delete") {
-        delete_note(mut app, req)
+        delete_note(mut app, req)?
     } else {
         respond(404, "not found")
     }
@@ -1033,7 +2297,7 @@ pub fn drain_jobs(mut app: App, now_ms: u64) -> u64 needs { std.sys.Fs } fails {
             && parts[1] == welcome_idempotency_key(parts[2])
             && row_idx >= 0
         if !valid {
-            let _ = q.fail(job.id, now_ms, "invalid welcome-mail job")?
+            let _ = q.fail(job.id, job.lease_token, now_ms, "invalid welcome-mail job")?
             continue
         }
         let key = parts[1].clone()
@@ -1041,17 +2305,21 @@ pub fn drain_jobs(mut app: App, now_ms: u64) -> u64 needs { std.sys.Fs } fails {
         let idx = row_idx
         if app.outbox[idx.to_u64()].processed {
             // Duplicate delivery: effect already applied once.
-            let _ = q.ack(job.id)?
-            done = done + 1
+            // A stale lease (ack=false) is not counted done; the
+            // current holder/redelivery settles it.
+            if q.ack(job.id, job.lease_token, now_ms)? {
+                done = done + 1
+            }
             continue
         }
-        append_durable(app.outbox_path, "X ${key}")?
+        append_outbox_line(mut app, "X ${key}")?
         let entry_idx = outbox_index(app, key).to_u64()
         app.outbox[entry_idx].dispatched = true
         app.outbox[entry_idx].processed = true
         app.mail_log.push("mail to=${email} subject=Welcome")
-        let _ = q.ack(job.id)?
-        done = done + 1
+        if q.ack(job.id, job.lease_token, now_ms)? {
+            done = done + 1
+        }
     }
     done
 }
@@ -1067,7 +2335,7 @@ pub fn notes_select_sql(owner: str) -> str {
         .where_eq("owner", bloodstack_orm.text(owner))
         .build()
     match built {
-        .Ok(q) => q.debug(),
-        .Err(msg) => "sql error: ${msg}",
+        .Ok(q) => sql_shape(q.debug()),
+        .Err(_) => "sql error",
     }
 }

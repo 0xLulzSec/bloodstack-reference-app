@@ -10,18 +10,45 @@ pub fn severity_warn() -> u64 { 13 }
 pub fn severity_error() -> u64 { 17 }
 pub fn severity_fatal() -> u64 { 21 }
 
+// OTel ranges: 1-4 TRACE, 5-8 DEBUG, 9-12 INFO, 13-16 WARN,
+// 17-20 ERROR, 21-24 FATAL. Out of range is UNSPECIFIED, never
+// amplified to FATAL (differential r4: severity_name(999) was
+// "FATAL", so a hand-built record could forge a fatal alert).
 pub fn severity_name(n: u64) -> str {
-    if n >= 21 { "FATAL" }
-    else if n >= 17 { "ERROR" }
-    else if n >= 13 { "WARN" }
-    else if n >= 9 { "INFO" }
-    else if n >= 5 { "DEBUG" }
-    else if n >= 1 { "TRACE" }
+    if n >= 21 && n <= 24 { "FATAL" }
+    else if n >= 17 && n <= 20 { "ERROR" }
+    else if n >= 13 && n <= 16 { "WARN" }
+    else if n >= 9 && n <= 12 { "INFO" }
+    else if n >= 5 && n <= 8 { "DEBUG" }
+    else if n >= 1 && n <= 4 { "TRACE" }
     else { "UNSPECIFIED" }
 }
 
+pub fn valid_severity(n: u64) -> bool { n >= 1 && n <= 24 }
+
 pub fn parse_severity(s: str) -> Option<u64> {
-    let v = ascii_lower(s.trim())
+    // Normalise encoding first: "info" with a zero-width joiner or in
+    // fullwidth letters is still info, and a smuggled control cannot
+    // split the token into a different severity downstream.
+    let v = ascii_lower(normalize_text_encoding(s).trim())
+    // Numeric OTel severity (1..24) as text, e.g. from a config
+    // file; leading zeros are unambiguous ("017" is ERROR).
+    if v.len() >= 1 && v.len() <= 3 {
+        let n: u64 = 0
+        let numeric = true
+        let i: u64 = 0
+        loop {
+            if i >= v.len() { break }
+            let b = v.byte(i)
+            if b < 48 || b > 57 { numeric = false; break }
+            n = n * 10 + (b - 48).to_u64()
+            i = i + 1
+        }
+        if numeric {
+            if n >= 1 && n <= 24 { return .Some(n) }
+            return .None
+        }
+    }
     if v == "trace" { return .Some(severity_trace()) }
     if v == "debug" { return .Some(severity_debug()) }
     if v == "info" { return .Some(severity_info()) }
@@ -37,18 +64,24 @@ pub struct LogRecord {
     pub severity_number: u64
     pub body: str
     pub attrs: Vec<Attr>
+    pub dropped_attrs: u64
     pub trace_id: str
     pub span_id: str
     pub sampled: bool
+    // Caller allowlist entries copied from the Logger at emission.
+    pub allowed_keys: Vec<str>
 }
 
 pub struct Logger {
     pub resource: Resource
     pub scope: Scope
     pub min_severity: u64
+    // Caller allowlist entries for log record attributes.
+    pub allowed_keys: Vec<str>
     pub records: Vec<LogRecord>
     pub dropped: u64
     pub filtered: u64
+    pub invalid_dropped: u64
 }
 
 pub fn max_log_records() -> u64 { 4096 }
@@ -57,30 +90,87 @@ pub fn Logger.new(service_name: str, service_version: str, min_severity: u64) ->
     Logger {
         resource: Resource.new(service_name, service_version),
         scope: Scope { name: "bloodstack-otel", version: "0.1.0" },
-        min_severity: min_severity,
+        min_severity: if min_severity < 1 { 1 }
+            else if min_severity > 24 { 24 } else { min_severity },
+        allowed_keys: Vec.new<str>(),
         records: Vec.new<LogRecord>(),
         dropped: 0,
         filtered: 0,
+        invalid_dropped: 0,
     }
 }
 
-// Emits a record. Returns false when filtered by min_severity or when
-// the buffer is full (counted in dropped, never silently lost track).
+// Allowlist one extra log attribute key (exact) or prefix beyond
+// the built-in log list. False for invalid/sensitive entries.
+pub fn Logger.allow_attr_key(mut l: Logger, key: str) -> bool {
+    allowlist_add(mut l.allowed_keys, key)
+}
+pub fn Logger.allow_attr_prefix(mut l: Logger, prefix: str) -> bool {
+    allowlist_add_prefix(mut l.allowed_keys, prefix)
+}
+pub fn Logger.allow_resource_attr_key(mut l: Logger, key: str) -> bool {
+    l.resource.allow_attr_key(key)
+}
+pub fn Logger.allow_resource_attr_prefix(mut l: Logger, prefix: str) -> bool {
+    l.resource.allow_attr_prefix(prefix)
+}
+
+// Emits a record. Severity must be 1..24 (OTel range); body and
+// attributes are sanitised (credential patterns redacted, attribute
+// count capped with an honest dropped count). Returns false when
+// filtered, invalid, or dropped from a full buffer. When the buffer
+// is full, a record more severe than the least severe buffered one
+// evicts it (FATAL never loses to buffered INFO); every loss is
+// counted in dropped/filtered/invalid_dropped.
 pub fn Logger.log(mut l: Logger, severity: u64, body: str, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
-    if severity < l.min_severity {
+    if !valid_severity(severity) {
+        l.invalid_dropped = l.invalid_dropped + 1
+        return false
+    }
+    // Clamp at use too: min_severity is a pub field, and a mutated
+    // 999 must not silently filter every record (or 0 admit all
+    // severities below the documented floor).
+    let min_sev = if l.min_severity < 1 { 1 }
+        else if l.min_severity > 24 { 24 } else { l.min_severity }
+    if severity < min_sev {
         l.filtered = l.filtered + 1
         return false
     }
     if l.records.len() >= max_log_records() {
+        let evict = l.records.len()
+        let lowest: u64 = 25
+        let i: u64 = 0
+        loop {
+            if i >= l.records.len() { break }
+            if l.records[i].severity_number < lowest {
+                lowest = l.records[i].severity_number
+                evict = i
+            }
+            i = i + 1
+        }
+        if severity <= lowest {
+            l.dropped = l.dropped + 1
+            return false
+        }
+        let kept = Vec.new<LogRecord>()
+        let j: u64 = 0
+        loop {
+            if j >= l.records.len() { break }
+            if j != evict { kept.push(l.records[j].clone()) }
+            j = j + 1
+        }
+        l.records = kept
         l.dropped = l.dropped + 1
-        return false
     }
+    let clean = normalize_attrs_for(signal_log(), attrs, max_attrs_per_set(), l.allowed_keys)
     l.records.push(LogRecord {
         time_ns: time_ns, observed_ns: time_ns, severity_number: severity,
-        body: body.clone(), attrs: attrs.clone(),
+        body: sanitize_text(body), attrs: clean.attrs,
+        dropped_attrs: clean.dropped,
         trace_id: if ctx.is_valid() { ctx.trace_id.clone() } else { "" },
         span_id: if ctx.is_valid() { ctx.span_id.clone() } else { "" },
-        sampled: ctx.sampled,
+        sampled: ctx.sampled && ctx.is_valid(),
+        allowed_keys: l.allowed_keys.clone(),
     })
     true
 }
@@ -112,15 +202,92 @@ pub fn Logger.drain(mut l: Logger) -> Vec<LogRecord> {
     out
 }
 
+// Two-phase export: peek, POST, ack that many; requeue on failure.
+pub fn Logger.peek(mut l: Logger) -> Vec<LogRecord> { l.records.clone() }
+
+pub fn Logger.ack(mut l: Logger, count: u64) -> u64 {
+    let n = if count > l.records.len() { l.records.len() } else { count }
+    let rest = Vec.new<LogRecord>()
+    let i: u64 = 0
+    loop {
+        if i >= l.records.len() { break }
+        if i >= n { rest.push(l.records[i].clone()) }
+        i = i + 1
+    }
+    l.records = rest
+    n
+}
+
+pub fn Logger.requeue(mut l: Logger, records: Vec<LogRecord>) -> u64 {
+    let accepted: u64 = 0
+    for r in records {
+        // Hand-built records re-enter through the same severity gate
+        // as Logger.log; export clamping is the last line, not this.
+        if r.severity_number < 1 || r.severity_number > 24 {
+            l.invalid_dropped = l.invalid_dropped + 1
+        } else if l.records.len() >= max_log_records() {
+            l.dropped = l.dropped + 1
+        } else {
+            l.records.push(r.clone())
+            accepted = accepted + 1
+        }
+    }
+    accepted
+}
+
+fn is_reserved_log_key(key: str) -> bool {
+    // Separator variants count too (differential r4/r5): a downstream
+    // pipeline that normalises "severity-number" / "trace.id" /
+    // "severity/number" / "timestampNs" onto the canonical fields
+    // must not find a second, attacker-chosen value waiting there.
+    // Every non-alphanumeric is stripped, not just _ - . : "/" is a
+    // valid attribute-key character, so "severity/number" and
+    // "/body" reached log_json before r5 (and carried a forged
+    // value whenever a caller allowlist prefix/exact entry matched
+    // them). Canonical aliases other pipelines map onto the same
+    // fields (level/msg/message/timestamp/severityText/
+    // timeUnixNano/flags/attributes/resource/scope) are reserved
+    // too. This only drops the key from log_json; OTLP attributes
+    // are unaffected.
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        let b = key.byte(i)
+        if is_alnum_byte(b) { buf.push_byte(b) }
+        i = i + 1
+    }
+    let k = ascii_lower(buf.to_str() ?? key.clone())
+    k == "timestampns" || k == "timestamp" || k == "timens"
+        || k == "timeunixnano" || k == "observedns"
+        || k == "observedtimeunixnano" || k == "severity"
+        || k == "severitynumber" || k == "severitytext"
+        || k == "level" || k == "lvl" || k == "body" || k == "msg"
+        || k == "message" || k == "traceid" || k == "spanid"
+        || k == "flags" || k == "attributes" || k == "resource"
+        || k == "scope" || k == "droppedattributescount"
+        || k == "droppedattrs" || k == "proto"
+        || k == "constructor" || k == "prototype"
+        || k == "constructorprototype"
+}
+
 // One-line structured JSON for stdout/file log pipelines, with trace
 // correlation fields when present. Attributes are flattened as typed
 // JSON values (not the OTLP key/value wrapper).
 pub fn log_json(r: LogRecord) -> str {
-    let out = "{\"timestamp_ns\":${r.time_ns},\"severity\":${json_str(severity_name(r.severity_number))},\"severity_number\":${r.severity_number},\"body\":${json_str(r.body)}"
-    if !r.trace_id.is_empty() {
+    // Reserved keys in attributes are skipped so they cannot forge
+    // body/severity/trace fields; body/attrs sanitised again here.
+    // An out-of-range severity renders nothing (differential r4):
+    // clamping 999 to FATAL / 0 to TRACE forged a severity the
+    // record never had. Logger.log/requeue already refuse these.
+    if !valid_severity(r.severity_number) { return "" }
+    let sev = r.severity_number
+    let out = "{\"timestamp_ns\":${r.time_ns},\"severity\":${json_str(severity_name(sev))},\"severity_number\":${sev},\"body\":${json_str(sanitize_text(r.body))}"
+    if valid_trace_id(r.trace_id) && valid_span_id(r.span_id) {
         out.push(",\"trace_id\":${json_str(r.trace_id)},\"span_id\":${json_str(r.span_id)}")
     }
-    for a in r.attrs {
+    for a in normalize_attrs_for(signal_log(), r.attrs, max_attrs_per_set(), r.allowed_keys).attrs {
+        if is_reserved_log_key(a.key) { continue }
         out.push(",${json_str(a.key)}:")
         if a.kind == 1 { out.push("${a.i}") }
         else if a.kind == 2 { out.push(json_f64(a.f)) }

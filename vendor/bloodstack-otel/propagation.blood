@@ -3,6 +3,13 @@ namespace bloodstack_otel
 // W3C Trace Context (traceparent/tracestate) and W3C Baggage header
 // propagation. Headers are plain name/value pairs so any HTTP stack
 // can carry them; extraction is case-insensitive on the name.
+//
+// Security defaults: baggage keys must be RFC 7230 tokens, sensitive
+// keys (session/token/cookie/...) are dropped on parse and never
+// injected, total baggage size is capped, and extracted baggage is
+// NOT forwarded downstream until the caller allowlists each key with
+// propagated_allow_baggage. Baggage is only injected alongside a
+// valid span context unless explicitly requested.
 
 pub struct Header {
     pub name: str
@@ -25,23 +32,79 @@ pub fn ascii_lower(s: str) -> str {
     buf.to_str() ?? s.clone()
 }
 
+// Header names match case-insensitively but are NOT trimmed
+// (differential r4): "traceparent " with trailing whitespace is a
+// different header to intermediaries, so accepting it here is a
+// parser differential / smuggling surface.
 pub fn find_header(headers: Vec<Header>, name: str) -> Option<str> {
     let want = ascii_lower(name)
     for h in headers {
-        if ascii_lower(h.name.trim()) == want { return .Some(h.value.clone()) }
+        if ascii_lower(h.name) == want { return .Some(h.value.clone()) }
     }
     .None
 }
 
+fn find_all_headers(headers: Vec<Header>, name: str) -> Vec<str> {
+    let want = ascii_lower(name)
+    let out = Vec.new<str>()
+    for h in headers {
+        if ascii_lower(h.name) == want { out.push(h.value.clone()) }
+    }
+    out
+}
+
 // ---------- tracestate ----------
 
-// Basic W3C tracestate validation: comma-separated key=value members,
-// keys lowercase alnum plus _-*/@ starting with a letter or digit,
-// values printable ASCII without comma/equals, max 32 members.
+fn is_lower_alpha(b: u8) -> bool { b >= 97 && b <= 122 }
+fn is_digit_byte(b: u8) -> bool { b >= 48 && b <= 57 }
+
+// W3C tracestate key grammar:
+//   simple:       lcalpha 0*255( lcalpha / DIGIT / "_" / "-" / "*" / "/" )
+//   multi-tenant: (lcalpha / DIGIT) 0*240(...) "@" lcalpha 0*13(...)
+fn valid_tracestate_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256 { return false }
+    let at: u64 = key.len()
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        if key.byte(i) == 64 {
+            if at < key.len() { return false }
+            at = i
+        }
+        i = i + 1
+    }
+    if at < key.len() {
+        // tenant@system
+        if at == 0 || at > 241 { return false }
+        let sys_len = key.len() - at - 1
+        if sys_len == 0 || sys_len > 14 { return false }
+        if !(is_lower_alpha(key.byte(0)) || is_digit_byte(key.byte(0))) { return false }
+        if !is_lower_alpha(key.byte(at + 1)) { return false }
+    } else {
+        if !is_lower_alpha(key.byte(0)) { return false }
+    }
+    let j: u64 = 0
+    loop {
+        if j >= key.len() { break }
+        let b = key.byte(j)
+        let ok = is_lower_alpha(b) || is_digit_byte(b)
+            || b == 95 || b == 45 || b == 42 || b == 47 || b == 64
+        if !ok { return false }
+        j = j + 1
+    }
+    true
+}
+
+// Strict W3C tracestate validation: comma-separated key=value
+// members, grammar-checked keys, no duplicate keys, values in
+// 0x20-0x2B / 0x2D-0x3C / 0x3E-0x7E without trailing space,
+// max 32 members.
 pub fn valid_tracestate(s: str) -> bool {
     if s.trim().is_empty() { return true }
+    if s.len() > 4096 { return false }
     let members = s.split(",")
     if members.len() > 32 { return false }
+    let seen = Vec.new<str>()
     for m in members {
         let member = m.trim()
         if member.is_empty() { return false }
@@ -49,21 +112,17 @@ pub fn valid_tracestate(s: str) -> bool {
         if eq == 0 || eq >= member.len() { return false }
         let key = member[0..eq]
         let value = member[eq + 1..member.len()]
-        if key.len() > 256 || value.len() > 256 || value.is_empty() { return false }
-        let i: u64 = 0
-        loop {
-            if i >= key.len() { break }
-            let b = key.byte(i)
-            let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
-                || b == 95 || b == 45 || b == 42 || b == 47 || b == 64
-            if !ok { return false }
-            i = i + 1
-        }
+        if !valid_tracestate_key(key) { return false }
+        for k in seen { if k == key { return false } }
+        seen.push(key.clone())
+        if value.len() > 256 || value.is_empty() { return false }
         let j: u64 = 0
         loop {
             if j >= value.len() { break }
             let b = value.byte(j)
-            if b < 32 || b > 126 || b == 44 || b == 61 { return false }
+            let ok = (b >= 32 && b <= 43) || (b >= 45 && b <= 60)
+                || (b >= 62 && b <= 126)
+            if !ok { return false }
             j = j + 1
         }
         if value.byte(value.len() - 1) == 32 { return false }
@@ -77,6 +136,102 @@ pub struct BaggageEntry {
     pub key: str
     pub value: str
     pub properties: str
+}
+
+pub fn max_baggage_entries() -> u64 { 64 }
+pub fn max_baggage_bytes() -> u64 { 8192 }
+pub fn max_baggage_value_len() -> u64 { 1024 }
+
+// RFC 7230 token: the only legal baggage/property key shape. This is
+// what blocks CRLF/comma/semicolon header injection through keys.
+// A %XX escape is also refused (differential r4): "%" is a token
+// character, but a downstream parser that percent-decodes keys would
+// read "tenant%2cevil" / "x%0d%0aInjected" as a separator / CRLF
+// injection, the same decoder differential the sensitive-key check
+// already defends against.
+pub fn valid_baggage_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        let b = key.byte(i)
+        if b == 37 && i + 2 < key.len()
+            && is_hex_byte(key.byte(i + 1))
+            && is_hex_byte(key.byte(i + 2)) { return false }
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 33 || b == 35 || b == 36 || b == 37 || b == 38
+            || b == 39 || b == 42 || b == 43 || b == 45 || b == 46
+            || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Properties are `;key` / `;key=value` pairs with token keys and
+// baggage-octet values; anything else is dropped, never forwarded raw.
+fn clean_baggage_properties(props: str) -> str {
+    if props.trim().is_empty() { return "" }
+    // Collect first, dedup case-insensitively last-wins: ";ttl=1;TTL=2"
+    // must not forward both spellings for a downstream parser to pick.
+    let keys = Vec.new<str>()
+    let pieces = Vec.new<str>()
+    for part in props.split(";") {
+        let member = part.trim()
+        if member.is_empty() { continue }
+        let eq = (try member.find("=")).ok() ?? member.len()
+        let key = member[0..eq].trim()
+        if !valid_baggage_key(key) || is_sensitive_key(key) { continue }
+        let piece = ""
+        if eq < member.len() {
+            let value = member[eq + 1..member.len()].trim()
+            if value.is_empty() || value.len() > 256 { continue }
+            let bad = false
+            let i: u64 = 0
+            loop {
+                if i >= value.len() { break }
+                let b = value.byte(i)
+                if b <= 32 || b >= 127 || b == 34 || b == 44 || b == 59 || b == 92 {
+                    bad = true
+                    break
+                }
+                i = i + 1
+            }
+            if bad { continue }
+            // Percent-encode like a baggage value (differential r4):
+            // sanitize_text decodes some escapes (%3d -> =) and a raw
+            // %2c/%3b left in the piece would decode downstream into
+            // a comma/semicolon member injection. Encoding the %
+            // itself keeps one downstream decode harmless.
+            piece = "${key}=${baggage_pct_encode(sanitize_text(value))}"
+        } else {
+            piece = key.clone()
+        }
+        let next_keys = Vec.new<str>()
+        let next_pieces = Vec.new<str>()
+        let ki: u64 = 0
+        loop {
+            if ki >= keys.len() { break }
+            if ascii_lower(keys[ki]) != ascii_lower(key) {
+                next_keys.push(keys[ki].clone())
+                next_pieces.push(pieces[ki].clone())
+            }
+            ki = ki + 1
+        }
+        next_keys.push(key.clone())
+        next_pieces.push(piece)
+        keys = next_keys
+        pieces = next_pieces
+        if pieces.len() > 64 { break }
+    }
+    let out = ""
+    for piece in pieces {
+        if out.len() + piece.len() + 1 > 512 { break }
+        if !out.is_empty() { out.push(";") }
+        out.push(piece)
+    }
+    out
 }
 
 fn baggage_pct_encode(s: str) -> str {
@@ -118,12 +273,27 @@ pub fn is_hex_byte(b: u8) -> bool {
     (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
 }
 
-// Parses a baggage header. Malformed members are skipped, not fatal,
-// matching propagator behaviour in other OTel SDKs. Caps at 64 entries.
+// Parses a baggage header. Malformed members, invalid keys, and
+// sensitive keys (session/token/cookie/...) are skipped; input is
+// capped at max_baggage_bytes, entries at 64, values truncated.
+// Duplicate keys resolve last-wins.
+// Byte-cap without splitting a UTF-8 sequence (no truncation marker:
+// the result is still header text to be split on commas).
+fn cap_header_bytes(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let cut = max_len
+    loop {
+        if cut == 0 { break }
+        let b = s.byte(cut)
+        if b >= 128 && b <= 191 { cut = cut - 1 } else { break }
+    }
+    s[0..cut].clone()
+}
+
 pub fn parse_baggage(s: str) -> Vec<BaggageEntry> {
+    let input = cap_header_bytes(s, max_baggage_bytes())
     let out = Vec.new<BaggageEntry>()
-    for part in s.split(",") {
-        if out.len() >= 64 { break }
+    for part in input.split(",") {
         let member = part.trim()
         if member.is_empty() { continue }
         let semi = (try member.find(";")).ok() ?? member.len()
@@ -132,55 +302,133 @@ pub fn parse_baggage(s: str) -> Vec<BaggageEntry> {
         let eq = (try kv.find("=")).ok() ?? kv.len()
         if eq == 0 || eq >= kv.len() { continue }
         let key = kv[0..eq].trim()
-        if key.is_empty() { continue }
-        out.push(BaggageEntry {
+        if !valid_baggage_key(key) || is_sensitive_key(key) { continue }
+        let entry = BaggageEntry {
             key: key.clone(),
-            value: baggage_pct_decode(kv[eq + 1..kv.len()].trim()),
-            properties: props.clone(),
-        })
+            value: sanitize_text(truncate_str(baggage_pct_decode(kv[eq + 1..kv.len()].trim()), max_baggage_value_len())),
+            properties: clean_baggage_properties(props),
+        }
+        let next = baggage_upsert(out, entry)
+        out = next
+        if out.len() >= max_baggage_entries() { break }
     }
     out
 }
 
-pub fn format_baggage(entries: Vec<BaggageEntry>) -> str {
-    let out = ""
-    let i: u64 = 0
-    loop {
-        if i >= entries.len() { break }
-        if i > 0 { out.push(",") }
-        let e = entries[i]
-        out.push("${e.key}=${baggage_pct_encode(e.value)}")
-        if !e.properties.is_empty() { out.push(";${e.properties}") }
-        i = i + 1
-    }
-    out
-}
-
-pub fn baggage_get(entries: Vec<BaggageEntry>, key: str) -> Option<str> {
-    for e in entries { if e.key == key { return .Some(e.value.clone()) } }
-    .None
-}
-
-pub fn baggage_set(entries: Vec<BaggageEntry>, key: str, value: str) -> Vec<BaggageEntry> {
+fn baggage_upsert(entries: Vec<BaggageEntry>, entry: BaggageEntry) -> Vec<BaggageEntry> {
     let out = Vec.new<BaggageEntry>()
     let done = false
     for e in entries {
-        if e.key == key {
-            if !done {
-                out.push(BaggageEntry { key: key.clone(), value: value.clone(), properties: e.properties.clone() })
-                done = true
-            }
+        // Case-insensitive identity: "tenant" and "TENANT" are one
+        // entry (last wins, keeping the last spelling), so a case
+        // variant cannot smuggle a second value past a downstream
+        // case-insensitive consumer.
+        if ascii_lower(e.key) == ascii_lower(entry.key) {
+            if !done { out.push(entry.clone()); done = true }
         } else { out.push(e.clone()) }
     }
-    if !done {
-        out.push(BaggageEntry { key: key.clone(), value: value.clone(), properties: "" })
-    }
+    if !done && out.len() < max_baggage_entries() { out.push(entry.clone()) }
     out
+}
+
+pub struct BaggageFormat {
+    pub header: str
+    // Entries not emitted: invalid/sensitive keys, duplicates
+    // superseded by a later entry with the same key, entries past
+    // the 64-entry cap, and entries that would exceed the byte cap.
+    pub dropped: u64
+}
+
+// Formats entries for a header with an honest dropped count.
+// Invalid/sensitive keys are skipped, duplicate keys resolve
+// last-wins (matching parse_baggage), properties are re-validated,
+// and the total header is capped at max_baggage_bytes.
+pub fn format_baggage_counted(entries: Vec<BaggageEntry>) -> BaggageFormat {
+    // Last-wins dedup first, counting superseded duplicates.
+    let deduped = Vec.new<BaggageEntry>()
+    let dropped: u64 = 0
+    let seen: u64 = 0
+    for e in entries {
+        // Bound the dedup work: at most 1024 input entries are
+        // considered (the header itself caps at 64); the rest are
+        // counted dropped rather than scanned quadratically.
+        seen = seen + 1
+        if seen > 1024 { dropped = dropped + 1; continue }
+        let next = Vec.new<BaggageEntry>()
+        for d in deduped {
+            if ascii_lower(d.key) == ascii_lower(e.key) {
+                dropped = dropped + 1
+            } else { next.push(d.clone()) }
+        }
+        next.push(e.clone())
+        deduped = next
+    }
+    let out = ""
+    let count: u64 = 0
+    for e in deduped {
+        if count >= max_baggage_entries() { dropped = dropped + 1; continue }
+        if !valid_baggage_key(e.key) || is_sensitive_key(e.key) {
+            dropped = dropped + 1
+            continue
+        }
+        let piece = "${e.key}=${baggage_pct_encode(sanitize_text(truncate_str(e.value, max_baggage_value_len())))}"
+        let props = clean_baggage_properties(e.properties)
+        if !props.is_empty() { piece.push(";${props}") }
+        let sep: u64 = if out.is_empty() { 0 } else { 1 }
+        if out.len() + sep + piece.len() > max_baggage_bytes() {
+            dropped = dropped + 1
+            continue
+        }
+        if sep == 1 { out.push(",") }
+        out.push(piece)
+        count = count + 1
+    }
+    BaggageFormat { header: out, dropped: dropped }
+}
+
+// Formats entries for a header. Invalid/sensitive keys are skipped,
+// properties re-validated, and the total header is capped at
+// max_baggage_bytes (entries that would exceed it are dropped).
+// Use format_baggage_counted when the dropped count matters.
+pub fn format_baggage(entries: Vec<BaggageEntry>) -> str {
+    format_baggage_counted(entries).header
+}
+
+pub fn baggage_get(entries: Vec<BaggageEntry>, key: str) -> Option<str> {
+    // Case-insensitive, last wins — matching parse/format dedup, so
+    // a hand-built list with case variants reads as it would emit.
+    let found = Vec.new<str>()
+    for e in entries {
+        if ascii_lower(e.key) == ascii_lower(key) { found.push(e.value.clone()) }
+    }
+    if found.is_empty() { return .None }
+    .Some(found[found.len() - 1].clone())
+}
+
+// Sets a baggage entry. Invalid or sensitive keys are refused
+// (entries returned unchanged); values are truncated, entry count
+// capped. Existing properties for the key are kept (re-validated on
+// format).
+pub fn baggage_set(entries: Vec<BaggageEntry>, key: str, value: str) -> Vec<BaggageEntry> {
+    if !valid_baggage_key(key) || is_sensitive_key(key) {
+        return entries.clone()
+    }
+    let props = ""
+    for e in entries {
+        if ascii_lower(e.key) == ascii_lower(key) { props = e.properties.clone() }
+    }
+    baggage_upsert(entries, BaggageEntry {
+        key: key.clone(),
+        value: sanitize_text(truncate_str(value, max_baggage_value_len())),
+        properties: props,
+    })
 }
 
 pub fn baggage_remove(entries: Vec<BaggageEntry>, key: str) -> Vec<BaggageEntry> {
     let out = Vec.new<BaggageEntry>()
-    for e in entries { if e.key != key { out.push(e.clone()) } }
+    for e in entries {
+        if ascii_lower(e.key) != ascii_lower(key) { out.push(e.clone()) }
+    }
     out
 }
 
@@ -190,45 +438,158 @@ pub struct PropagatedContext {
     pub span: SpanContext
     pub has_span: bool
     pub baggage: Vec<BaggageEntry>
+    // Keys the caller explicitly allows to be forwarded downstream.
+    // Empty (the extract_all default) forwards no baggage at all.
+    pub allowed_baggage: Vec<str>
+}
+
+// Allowlist one baggage key for downstream injection. Returns false
+// for invalid/sensitive keys, which can never be forwarded.
+pub fn propagated_allow_baggage(mut p: PropagatedContext, key: str) -> bool {
+    if !valid_baggage_key(key) || is_sensitive_key(key) { return false }
+    // Exact-spelling dedup: the allowlist match is exact, so
+    // allowing "tenant" must not silently swallow a later
+    // explicit allow of "Tenant" (or vice versa).
+    for k in p.allowed_baggage {
+        if k == key { return true }
+    }
+    p.allowed_baggage.push(key.clone())
+    true
+}
+
+// Grammar-valid tracestate that also carries no credential/PII
+// pattern; anything else is dropped rather than forwarded.
+pub fn clean_tracestate(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() || !valid_tracestate(t) { return "" }
+    if sanitize_text(t) != t { return "" }
+    t.clone()
 }
 
 pub fn inject_context(ctx: SpanContext) -> Vec<Header> {
     let out = Vec.new<Header>()
     if ctx.is_valid() {
         out.push(header("traceparent", ctx.traceparent()))
-        if !ctx.tracestate.is_empty() && valid_tracestate(ctx.tracestate) {
-            out.push(header("tracestate", ctx.tracestate))
+        if !clean_tracestate(ctx.tracestate).is_empty() {
+            out.push(header("tracestate", clean_tracestate(ctx.tracestate)))
         }
     }
     out
 }
 
+fn allowed_baggage_entries(p: PropagatedContext) -> Vec<BaggageEntry> {
+    // Case-insensitive identity and last-wins dedup, matching
+    // parse/format/get/set/remove: a hand-built list must emit
+    // the last value for a key, not the first spelling it
+    // happens to meet ([TENANT=evil, tenant=acme] forwards
+    // acme). The allowlist match itself stays exact, by
+    // design: allowing "tenant" never forwards "TENANT".
+    let deduped = Vec.new<BaggageEntry>()
+    let seen: u64 = 0
+    for e in p.baggage {
+        seen = seen + 1
+        if seen > 1024 { continue }
+        let next = Vec.new<BaggageEntry>()
+        for d in deduped {
+            if ascii_lower(d.key) != ascii_lower(e.key) {
+                next.push(d.clone())
+            }
+        }
+        next.push(e.clone())
+        deduped = next
+    }
+    let out = Vec.new<BaggageEntry>()
+    for e in deduped {
+        for k in p.allowed_baggage {
+            if k == e.key {
+                out.push(e.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+// Injects trace context plus allowlisted baggage. Baggage rides only
+// with a valid span context, so it cannot leak across requests when
+// a PropagatedContext is reused without a span.
 pub fn inject_all(p: PropagatedContext) -> Vec<Header> {
     let out = inject_context(p.span)
-    if !p.baggage.is_empty() {
-        out.push(header("baggage", format_baggage(p.baggage)))
+    if p.span.is_valid() {
+        let allowed = allowed_baggage_entries(p)
+        if !allowed.is_empty() {
+            let formatted = format_baggage(allowed)
+            if !formatted.is_empty() {
+                out.push(header("baggage", formatted))
+            }
+        }
+    }
+    out
+}
+
+// Explicit baggage-only injection for callers that propagate baggage
+// without a span. Still allowlist- and sensitive-key-gated.
+pub fn inject_baggage(p: PropagatedContext) -> Vec<Header> {
+    let out = Vec.new<Header>()
+    let allowed = allowed_baggage_entries(p)
+    if !allowed.is_empty() {
+        let formatted = format_baggage(allowed)
+        if !formatted.is_empty() {
+            out.push(header("baggage", formatted))
+        }
     }
     out
 }
 
 pub fn extract_context(headers: Vec<Header>) -> Option<SpanContext> {
-    let tp = find_header(headers, "traceparent")
-    if tp is .None { return .None }
-    let parsed = parse_traceparent(tp ?? "")
+    let tps = find_all_headers(headers, "traceparent")
+    if tps.is_empty() { return .None }
+    // Conflicting duplicate traceparent headers are ambiguous
+    // (request-smuggling surface): reject the context outright.
+    // Identical duplicates are harmless and accepted, including the
+    // comma-combined form some intermediaries produce by folding
+    // repeated headers into one value (differential r4); a
+    // traceparent itself never contains a comma.
+    let values = Vec.new<str>()
+    for v in tps {
+        for piece in v.split(",") {
+            values.push(piece.trim().clone())
+        }
+    }
+    if values.is_empty() { return .None }
+    for v in values {
+        if v != values[0] { return .None }
+    }
+    let parsed = parse_traceparent(values[0])
     if parsed is .None { return .None }
     let ctx = parsed ?? SpanContext.invalid()
-    let ts = find_header(headers, "tracestate") ?? ""
-    if !ts.is_empty() && valid_tracestate(ts) { ctx.tracestate = ts.trim() }
+    // Tracestate may arrive split across several headers; combine
+    // in order and validate the whole (duplicate keys across the
+    // split still reject via the grammar check).
+    let tss = find_all_headers(headers, "tracestate")
+    if !tss.is_empty() {
+        ctx.tracestate = clean_tracestate(std.text.join(tss, ","))
+    }
     .Some(ctx)
 }
 
 pub fn extract_all(headers: Vec<Header>) -> PropagatedContext {
     let ctx = extract_context(headers)
-    let bag = find_header(headers, "baggage") ?? ""
+    // Multiple baggage headers combine per RFC 7230 list rules.
+    let bags = find_all_headers(headers, "baggage")
+    // Join only up to the parse cap so a flood of baggage headers
+    // cannot force an unbounded allocation before truncation.
+    let joined = ""
+    for bag in bags {
+        if joined.len() > max_baggage_bytes() { break }
+        if !joined.is_empty() { joined.push(",") }
+        joined.push(cap_header_bytes(bag, max_baggage_bytes() + 1))
+    }
     let has = ctx is .Some(_)
     PropagatedContext {
         span: (ctx ?? SpanContext.invalid()).clone(),
         has_span: has,
-        baggage: parse_baggage(bag),
+        baggage: parse_baggage(joined),
+        allowed_baggage: Vec.new<str>(),
     }
 }

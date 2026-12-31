@@ -158,7 +158,16 @@ pub fn wipe_bytes(mut v: Vec<u8>) {
         v[i] = 0
         i = i + 1
     }
-    let _ = v.len().black_box()
+    // Black-box a checksum of the contents, not just the length,
+    // so the zeroing stores cannot be dead-store eliminated.
+    let acc: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= v.len() { break }
+        acc = acc ^ v[j].to_u64()
+        j = j + 1
+    }
+    let _ = acc.black_box()
 }
 
 fn wipe_words32(mut v: Vec<u32>) {
@@ -168,7 +177,14 @@ fn wipe_words32(mut v: Vec<u32>) {
         v[i] = 0
         i = i + 1
     }
-    let _ = v.len().black_box()
+    let acc: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= v.len() { break }
+        acc = acc ^ v[j].to_u64()
+        j = j + 1
+    }
+    let _ = acc.black_box()
 }
 
 fn wipe_words64(mut v: Vec<u64>) {
@@ -178,7 +194,14 @@ fn wipe_words64(mut v: Vec<u64>) {
         v[i] = 0
         i = i + 1
     }
-    let _ = v.len().black_box()
+    let acc: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= v.len() { break }
+        acc = acc ^ v[j]
+        j = j + 1
+    }
+    let _ = acc.black_box()
 }
 
 // ---------- PBKDF2-HMAC-SHA256 (RFC 8018) ----------

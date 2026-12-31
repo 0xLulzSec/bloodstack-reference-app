@@ -614,6 +614,11 @@ pub struct WebAuthnCeremony {
     // package can verify; narrow it before storing the ceremony
     // to keep expensive or unwanted algs out.
     pub allowed_algs: Vec<i64>
+    // Account this ceremony was issued for, when the caller sets
+    // it before storing: registration options must name the same
+    // user id and the registration result carries it back, so a
+    // ceremony swapped between accounts is detected.
+    pub user_handle: Vec<u8>
 }
 
 // Builds the server-side ceremony record. Store it bound to the
@@ -658,7 +663,10 @@ pub fn webauthn_ceremony(purpose: str, challenge: Vec<u8>, rp_id: str, origins: 
         issued_at: now,
         expires_at: now + ttl_seconds,
         require_user_verification: require_user_verification,
-        allowed_algs: [-7, -8, -35, -36, -257, -258, -259],
+        // Default policy: ES256, EdDSA, RS256. ES384/ES512 and
+        // RS384/RS512 only when the caller widens allowed_algs.
+        allowed_algs: [-7, -8, -257],
+        user_handle: Vec.new<u8>(),
     })
 }
 
@@ -791,9 +799,22 @@ pub fn webauthn_registration_options_json(ceremony: WebAuthnCeremony, rp_name: s
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
+    if !ceremony.user_handle.is_empty()
+        && !constant_time_eq(ceremony.user_handle, user_id) {
+        return .Err("ceremony user does not match the options user")
+    }
     let uv = if ceremony.require_user_verification { "required" } else { "preferred" }
     let display = if user_display_name.is_empty() { user_name } else { user_display_name }
-    .Ok("{\"challenge\":\"${b64url_encode(ceremony.challenge)}\",\"rp\":{\"id\":\"${json_escape(ceremony.rp_id)}\",\"name\":\"${json_escape(rp_name)}\"},\"user\":{\"id\":\"${b64url_encode(user_id)}\",\"name\":\"${json_escape(user_name)}\",\"displayName\":\"${json_escape(display)}\"},\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-35},{\"type\":\"public-key\",\"alg\":-36},{\"type\":\"public-key\",\"alg\":-257},{\"type\":\"public-key\",\"alg\":-258},{\"type\":\"public-key\",\"alg\":-259}],\"timeout\":${timeout_ms},\"excludeCredentials\":${exclude},\"authenticatorSelection\":{\"residentKey\":\"preferred\",\"requireResidentKey\":false,\"userVerification\":\"${uv}\"},\"attestation\":\"${attestation}\"}")
+    let params = "["
+    let pi: u64 = 0
+    loop {
+        if pi >= ceremony.allowed_algs.len() { break }
+        if pi > 0 { params.push(",") }
+        params.push("{\"type\":\"public-key\",\"alg\":${ceremony.allowed_algs[pi]}}")
+        pi = pi + 1
+    }
+    params.push("]")
+    .Ok("{\"challenge\":\"${b64url_encode(ceremony.challenge)}\",\"rp\":{\"id\":\"${json_escape(ceremony.rp_id)}\",\"name\":\"${json_escape(rp_name)}\"},\"user\":{\"id\":\"${b64url_encode(user_id)}\",\"name\":\"${json_escape(user_name)}\",\"displayName\":\"${json_escape(display)}\"},\"pubKeyCredParams\":${params},\"timeout\":${timeout_ms},\"excludeCredentials\":${exclude},\"authenticatorSelection\":{\"residentKey\":\"preferred\",\"requireResidentKey\":false,\"userVerification\":\"${uv}\"},\"attestation\":\"${attestation}\"}")
 }
 
 pub fn webauthn_authentication_options_json(ceremony: WebAuthnCeremony, timeout_ms: i64, allow_credential_ids: Vec<Vec<u8>>) -> Result<str, str> {
@@ -861,10 +882,39 @@ pub fn parse_client_data(client_data_json: Vec<u8>) -> Result<ClientData, str> {
     }
     let binding_status = ""
     if keys.contains("tokenBinding") {
-        // Token binding is not verified by this package; a present
-        // tokenBinding member is refused rather than ignored, so a
-        // deployment that needs it cannot silently lose the check.
-        return .Err("client data: tokenBinding is refused")
+        // Token binding is not verified by this package. The
+        // explicit "not-supported" form is accepted and recorded
+        // (browsers send it when no binding exists); "supported"
+        // or "present" claim a binding this package cannot check,
+        // so they are refused rather than silently dropped.
+        let raw_r = json_field_raw(text, keys, "tokenBinding")
+        let raw = match raw_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err("client data: ${m}"),
+        }
+        let binding_json = raw ?? ""
+        e = json_object_error(binding_json, 1024)
+        if !e.is_empty() {
+            return .Err("client data: tokenBinding must be an object")
+        }
+        let binding_keys = json_keys(binding_json)
+        for member in binding_keys {
+            if member != "status" && member != "id" {
+                return .Err("client data: tokenBinding member is refused")
+            }
+        }
+        let status_r = req_str(binding_json, binding_keys, "status")
+        let status = match status_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err("client data: tokenBinding ${m}"),
+        }
+        if status != "not-supported" {
+            return .Err("client data: tokenBinding is not verified by this package")
+        }
+        if binding_keys.contains("id") {
+            return .Err("client data: tokenBinding not-supported must not carry an id")
+        }
+        binding_status = status
     }
     .Ok(ClientData {
         ceremony_type: ceremony_type,
@@ -905,6 +955,202 @@ priv fn check_client_data(ceremony: WebAuthnCeremony, client_data_json: Vec<u8>,
 
 // ---------- authenticatorData ----------
 
+// ---------- extension outputs ----------
+//
+// Authenticator extension outputs arrive as the CBOR map in
+// authenticatorData (ED flag); client extension outputs arrive
+// as the JSON object from getClientExtensionResults(). Both are
+// parsed into one typed shape: known extensions (credProps,
+// appid, largeBlob) are type-checked, unknown names are recorded
+// in names so caller policy can refuse them, and nothing is
+// silently dropped. An ED flag with an empty map is refused.
+
+pub struct WebAuthnExtensions {
+    pub names: Vec<str>
+    pub cred_props_present: bool
+    pub cred_props_rk: bool
+    pub appid_used: bool
+    pub large_blob_supported: bool
+    pub large_blob_written: bool
+    // The authenticator CBOR map verbatim; empty for client
+    // extension outputs parsed from JSON.
+    pub raw_cbor: Vec<u8>
+}
+
+priv fn webauthn_extensions_blank() -> WebAuthnExtensions {
+    WebAuthnExtensions {
+        names: Vec.new<str>(),
+        cred_props_present: false,
+        cred_props_rk: false,
+        appid_used: false,
+        large_blob_supported: false,
+        large_blob_written: false,
+        raw_cbor: Vec.new<u8>(),
+    }
+}
+
+priv fn extension_name_error(name: str) -> str {
+    if name.is_empty() || name.len() > 64 || has_space_or_control(name) {
+        return "extension name is malformed"
+    }
+    ""
+}
+
+// Client extension outputs (getClientExtensionResults JSON).
+pub fn parse_client_extension_outputs(json: str) -> Result<WebAuthnExtensions, str> {
+    let e = json_object_error(json, 16384)
+    if !e.is_empty() { return .Err("extension outputs: ${e}") }
+    let keys = json_keys(json)
+    if keys.len() > 16 { return .Err("too many extension outputs") }
+    let out = webauthn_extensions_blank()
+    for name in keys {
+        e = extension_name_error(name)
+        if !e.is_empty() { return .Err(e) }
+        out.names.push(name.clone())
+    }
+    if keys.contains("credProps") {
+        let raw_r = json_field_raw(json, keys, "credProps")
+        let raw = match raw_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let props_json = raw ?? ""
+        e = json_object_error(props_json, 1024)
+        if !e.is_empty() { return .Err("credProps must be an object") }
+        let props_keys = json_keys(props_json)
+        for member in props_keys {
+            if member != "rk" {
+                return .Err("credProps member is refused")
+            }
+        }
+        let rk_r = json_bool_field(props_json, props_keys, "rk")
+        let rk = match rk_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        out.cred_props_present = true
+        out.cred_props_rk = rk ?? false
+    }
+    if keys.contains("appid") {
+        let appid_r = json_bool_field(json, keys, "appid")
+        let appid = match appid_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        out.appid_used = appid ?? false
+    }
+    if keys.contains("largeBlob") {
+        let raw_r = json_field_raw(json, keys, "largeBlob")
+        let raw = match raw_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let blob_json = raw ?? ""
+        e = json_object_error(blob_json, 16384)
+        if !e.is_empty() { return .Err("largeBlob must be an object") }
+        let blob_keys = json_keys(blob_json)
+        for member in blob_keys {
+            if member != "supported" && member != "written"
+                && member != "blob" {
+                return .Err("largeBlob member is refused")
+            }
+        }
+        let supported_r = json_bool_field(blob_json, blob_keys, "supported")
+        let supported = match supported_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        out.large_blob_supported = supported ?? false
+        let written_r = json_bool_field(blob_json, blob_keys, "written")
+        let written = match written_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        out.large_blob_written = written ?? false
+        if blob_keys.contains("blob") {
+            let blob_r = req_str(blob_json, blob_keys, "blob")
+            let blob = match blob_r {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            if blob.len() > 8192 {
+                return .Err("largeBlob blob is too large")
+            }
+            let decoded_r = b64url_decode(blob)
+            match decoded_r {
+                .Ok(_) => {},
+                .Err(_) => return .Err("largeBlob blob is not strict base64url"),
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn extensions_from_cbor(map: CborValue, raw: Vec<u8>) -> Result<WebAuthnExtensions, str> {
+    if map.kind != "map" || map.keys.len() != map.items.len() {
+        return .Err("extension data must be a CBOR map")
+    }
+    if map.keys.is_empty() {
+        return .Err("extension data flag set with an empty extension map")
+    }
+    if map.keys.len() > 16 { return .Err("too many extensions") }
+    let out = webauthn_extensions_blank()
+    out.raw_cbor = raw.clone()
+    let i: u64 = 0
+    loop {
+        if i >= map.keys.len() { break }
+        let key = map.keys[i]
+        if key.kind != "text" {
+            return .Err("extension name must be text")
+        }
+        let e = extension_name_error(key.text_value)
+        if !e.is_empty() { return .Err(e) }
+        out.names.push(key.text_value.clone())
+        let value = map.items[i]
+        if key.text_value == "credProps" {
+            if value.kind != "map" {
+                return .Err("credProps extension must be a map")
+            }
+            let rk_r = cbor_map_get_text(value, "rk")
+            let rk = match rk_r {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            out.cred_props_present = true
+            if !(rk is .None) {
+                let rk_value = rk ?? cbor_blank("null")
+                if rk_value.kind != "bool" {
+                    return .Err("credProps rk must be a boolean")
+                }
+                out.cred_props_rk = rk_value.bool_value
+            }
+        } else if key.text_value == "appid" {
+            if value.kind != "bool" {
+                return .Err("appid extension must be a boolean")
+            }
+            out.appid_used = value.bool_value
+        } else if key.text_value == "largeBlob" {
+            if value.kind != "map" {
+                return .Err("largeBlob extension must be a map")
+            }
+            let supported_r = cbor_map_get_text(value, "supported")
+            let supported = match supported_r {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            if !(supported is .None) {
+                let supported_value = supported ?? cbor_blank("null")
+                if supported_value.kind != "bool" {
+                    return .Err("largeBlob supported must be a boolean")
+                }
+                out.large_blob_supported = supported_value.bool_value
+            }
+        }
+        i = i + 1
+    }
+    .Ok(out)
+}
+
 pub struct AuthenticatorData {
     pub rp_id_hash: Vec<u8>
     pub flags: u8
@@ -919,6 +1165,7 @@ pub struct AuthenticatorData {
     pub credential_id: Vec<u8>
     pub cose_key: CoseKey
     pub extensions_cbor: Vec<u8>
+    pub extensions: WebAuthnExtensions
     pub raw: Vec<u8>
 }
 
@@ -958,6 +1205,7 @@ pub fn parse_authenticator_data(data: Vec<u8>) -> Result<AuthenticatorData, str>
         credential_id: Vec.new<u8>(),
         cose_key: cose_blank(),
         extensions_cbor: Vec.new<u8>(),
+        extensions: webauthn_extensions_blank(),
         raw: data.clone(),
     }
     let pos: u64 = 37
@@ -998,13 +1246,15 @@ pub fn parse_authenticator_data(data: Vec<u8>) -> Result<AuthenticatorData, str>
             .Ok(v) => v,
             .Err(m) => return .Err(m),
         }
-        if ext.value.kind != "map" {
-            return .Err("extension data must be a CBOR map")
-        }
         if ext.next_pos != data.len() {
             return .Err("authenticator data has trailing bytes")
         }
         out.extensions_cbor = bytes_slice(data, pos, data.len())
+        let extensions_r = extensions_from_cbor(ext.value, out.extensions_cbor)
+        out.extensions = match extensions_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
         pos = data.len()
     }
     if pos != data.len() {
@@ -1100,6 +1350,9 @@ pub struct RegisteredCredential {
     pub attestation_verified: bool
     pub attestation_trust: str
     pub aaguid_authenticated: bool
+    pub user_handle: Vec<u8>
+    pub extensions: WebAuthnExtensions
+    pub token_binding_status: str
 }
 
 // Verifies an attestation response. allowed_attestation_formats is
@@ -1117,8 +1370,8 @@ pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json
         return .Err("attestation policy allows no formats")
     }
     let client_r = check_client_data(ceremony, client_data_json, "webauthn.create")
-    match client_r {
-        .Ok(_) => {},
+    let client_data = match client_r {
+        .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
     if attestation_object.is_empty() || attestation_object.len() > 262144 {
@@ -1256,6 +1509,9 @@ pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json
         attestation_verified: attestation_verified,
         attestation_trust: if attestation_verified { "self" } else { "none" },
         aaguid_authenticated: false,
+        user_handle: ceremony.user_handle.clone(),
+        extensions: auth.extensions,
+        token_binding_status: client_data.token_binding_status.clone(),
     })
 }
 
@@ -1295,7 +1551,15 @@ pub struct AuthenticationResult {
     pub backup_eligible: bool
     pub backup_state: bool
     pub backup_state_changed: bool
+    // True when a backup-eligible (synced) credential's counter
+    // did not advance: accepted only with user verification,
+    // reported for audit/step-up, and the stored counter is
+    // never moved backwards. Device-bound credentials still
+    // fail closed on a non-advancing counter.
+    pub counter_anomaly: bool
     pub user_handle: Vec<u8>
+    pub extensions: WebAuthnExtensions
+    pub token_binding_status: str
 }
 
 // Verifies an assertion. presented_user_handle may be empty (the
@@ -1329,6 +1593,22 @@ pub fn verify_webauthn_authentication(ceremony: WebAuthnCeremony, stored: Stored
     if presented_user_handle.len() > 64 {
         return .Err("presented user handle is too long")
     }
+    // A ceremony bound to a user (the allowCredentials /
+    // account-scoped flow) must name that same user: the stored
+    // credential and any presented handle are both checked
+    // against ceremony.user_handle, never silently ignored.
+    if ceremony.user_handle.len() > 64 {
+        return .Err("ceremony user handle is too long")
+    }
+    if !ceremony.user_handle.is_empty()
+        && !constant_time_eq(ceremony.user_handle, stored.user_handle) {
+        return .Err("ceremony user handle does not match the stored credential")
+    }
+    if !ceremony.user_handle.is_empty()
+        && !presented_user_handle.is_empty()
+        && !constant_time_eq(ceremony.user_handle, presented_user_handle) {
+        return .Err("ceremony user handle does not match the presented handle")
+    }
     if !presented_user_handle.is_empty() && !stored.user_handle.is_empty()
         && !constant_time_eq(presented_user_handle, stored.user_handle) {
         return .Err("presented user handle does not match the stored credential")
@@ -1337,8 +1617,8 @@ pub fn verify_webauthn_authentication(ceremony: WebAuthnCeremony, stored: Stored
         return .Err("presented user handle has no stored counterpart")
     }
     let client_r = check_client_data(ceremony, client_data_json, "webauthn.get")
-    match client_r {
-        .Ok(_) => {},
+    let client_data = match client_r {
+        .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
     let parsed_r = parse_authenticator_data(authenticator_data)
@@ -1371,17 +1651,25 @@ pub fn verify_webauthn_authentication(ceremony: WebAuthnCeremony, stored: Stored
     if !cose_verify(key, signed, signature) {
         return .Err("assertion signature does not verify")
     }
-    if (stored.sign_count > 0 || auth.sign_count > 0)
-        && auth.sign_count <= stored.sign_count {
-        return .Err("signature counter did not advance; possible cloned authenticator")
+    let counter_anomaly = false
+    let new_sign_count = auth.sign_count
+    if stored.sign_count > 0 && auth.sign_count <= stored.sign_count {
+        if !auth.backup_eligible || !auth.user_verified {
+            return .Err("signature counter did not advance; possible cloned authenticator")
+        }
+        counter_anomaly = true
+        new_sign_count = stored.sign_count
     }
     .Ok(AuthenticationResult {
         credential_id: stored.credential_id.clone(),
-        new_sign_count: auth.sign_count,
+        new_sign_count: new_sign_count,
         user_verified: auth.user_verified,
         backup_eligible: auth.backup_eligible,
         backup_state: auth.backup_state,
         backup_state_changed: auth.backup_state != stored.backup_state,
+        counter_anomaly: counter_anomaly,
         user_handle: stored.user_handle.clone(),
+        extensions: auth.extensions,
+        token_binding_status: client_data.token_binding_status.clone(),
     })
 }

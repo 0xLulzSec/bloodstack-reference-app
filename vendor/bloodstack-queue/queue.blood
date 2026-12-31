@@ -3,32 +3,105 @@ namespace bloodstack_queue
 // bloodstack-queue: a persistent job queue in pure Blood Lang.
 //
 // Persistence is an append-only write-ahead log (WAL) file: every state
-// change appends one tab-separated, checksummed record to the log (only
-// that record is written, then flushed) before the in-memory state
-// changes, and opening a queue replays the log to rebuild state. A torn
-// final record (a crash mid-write) fails its checksum on replay and is
-// truncated away along with anything after it, so the queue always
-// recovers to the last fully written record. Jobs that were leased but
-// never acked when the process stopped become ready again on reopen:
-// delivery is at-least-once.
+// change appends exactly one tab-separated, CRC-32C-checksummed record
+// (append mode, then a stable-storage flush by default) before the
+// in-memory state changes, and opening a queue replays the log to
+// rebuild state. A write/sync failure poisons the instance until it
+// is reopened, so nothing ever appends past an unreconciled tail.
+// Appends never rewrite the log; the only whole-file writes are
+// compaction and quarantine copies, both atomic replacements.
 //
-// Multiple Queue instances, in one process or several, may share one WAL
-// file. Every mutating operation takes an exclusive advisory file lock
-// (std.sys.Fs.lock_path on the WAL path) and, under that lock, refreshes
-// its in-memory state from the log if another writer changed it, so ids
-// are never duplicated, records are never lost or interleaved, and a job
-// leased by one writer is not leased again by another. The lock is held
-// only for the operation itself, never while a work() handler runs.
-// Inspection counts are a snapshot as of the last operation or reload().
-// Opening with the default options is the crash-recovery act: it makes
-// unacked leases ready again, which is right for a sole owner restarting
-// but would steal leases from live writers, so multi-writer setups open
-// with open_shared() (recover_leases: false) and call recover_leases()
-// explicitly once a lease holder is known to be gone.
+// Replay is strict and explicit. A torn final record (a crash
+// mid-append: bytes with no terminating newline at end of file) is
+// copied to `<path>.quarantine`, truncated from the WAL, and reported
+// through `quarantined_bytes()`; the queue then opens on the valid
+// prefix. A complete record that fails its checksum, is not valid
+// UTF-8, carries an out-of-range field, or describes an illegal state
+// transition is corruption, not a torn write: opening fails with
+// `std.Malformed` at the record offset, the bad suffix is copied to
+// `<path>.quarantine`, and the WAL itself is left untouched until the
+// operator calls `Queue.repair_quarantine(path)` to truncate it to the
+// valid prefix. Nothing is silently dropped either way.
 //
-// Time is explicit: callers pass `now_ms` (milliseconds, any epoch) to
-// enqueue/dequeue/fail/work, which keeps delayed jobs and retry backoff
-// deterministic and testable without a clock dependency.
+// Sole-owner lease recovery at open is itself persisted: one V
+// record per recovered lease is appended under the lock before open
+// returns, so every writer agrees the old token is fenced out and a
+// later refresh can never resurrect the recovered lease.
+//
+// Leases carry a deadline and a fencing token. `dequeue` stamps the
+// job with `lease_deadline_ms` and a strictly increasing
+// `lease_token`; `ack`, `fail` and `extend_lease` must present that
+// token before the deadline. Once the deadline passes the job may be
+// leased again under a new token, and the stale holder's token is
+// rejected from then on, so a slow or crashed worker cannot settle a
+// job another worker now owns. Delivery is at-least-once.
+//
+// Writers are serialized by an exclusive advisory file lock: every
+// mutating operation holds the lock for its whole
+// refresh-validate-append-flush sequence, so exactly one writer
+// appends at a time and ids/tokens are never duplicated. On top of
+// that, `Queue.open_exclusive` holds the lock for the queue's whole
+// lifetime (single-owner mode) until `close()` returns the plain queue; other library writers
+// block on a real filesystem, or fail where locks do not wait.
+//
+// Enqueue can carry an idempotency key (enqueue_idempotent): the
+// first write wins, a retry with the same key and the same
+// kind/payload/max_attempts returns the original job id and writes
+// no record, and reusing the key for a different job is rejected
+// with std.Malformed. Keys survive restart and compaction (a done
+// job's key is kept as a tombstone record) until the operator drops
+// a tombstone with forget_idempotency_key, so a producer that
+// crashes after appending but before seeing the id can safely retry.
+//
+// Time is explicit: callers pass `now_ms` (milliseconds, any epoch)
+// to enqueue/dequeue/ack/fail/work, which keeps delayed jobs, lease
+// deadlines and retry backoff deterministic and testable without a
+// clock dependency. Callers sharing one WAL must share one clock
+// epoch, or lease deadlines are meaningless across them. One guard
+// against a backward clock jump: `fail` computes its retry time
+// from the latest time the instance has seen, never from a rewound
+// reading, so a clock jump cannot make a retry instantly due in
+// the past. Other operations take the caller's reading as given
+// (fencing tokens, not the clock, protect settlement).
+//
+// Record format only moves forward. Generations: pre-0.4 tokenless
+// shapes with the legacy checksum, 0.4 token shapes with the legacy
+// checksum, token shapes with a plain CRC-32C, and the current
+// hash-chained CRC (each record's checksum covers the previous
+// record's checksum under a fixed magic domain string, so deleting,
+// reordering, editing or splicing records breaks the next link).
+// Replay accepts an older generation only before any newer one: a
+// legacy tokenless ack appended after a modern lease is corruption,
+// never a fencing bypass, and a plain-CRC record after chained
+// records is corruption. New writes are always chained; older logs
+// migrate by chaining onto their last checksum. The chain is a CRC,
+// not a MAC: it detects damage and non-recomputing edits, not a
+// writer who recomputes the whole chain.
+
+// Resource budgets: enqueue refuses a kind or payload above these
+// sizes with std.Malformed before anything is written to the WAL, so
+// one job cannot grow the log or memory without bound. Broker frame
+// and message caps live with the clients (client.blood).
+pub const MAX_JOB_KIND_BYTES: u64 = 1024
+pub const MAX_JOB_PAYLOAD_BYTES: u64 = 1048576
+pub const MAX_IDEMPOTENCY_KEY_BYTES: u64 = 512
+// Stored last_error cap: longer fail/nack errors are truncated to
+// this many bytes with a "...[truncated]" marker instead of being
+// rejected, so reporting a failure never fails because the message
+// was long.
+pub const MAX_JOB_ERROR_BYTES: u64 = 4096
+// Default WAL size cap at open/refresh: a larger file fails fast
+// with std.Malformed instead of forcing an unbounded read. Compact
+// long-lived queues, or raise max_wal_bytes in options.
+pub const MAX_WAL_BYTES: u64 = 1073741824
+// Delivery budget cap: a poison job dead-letters after at most this
+// many attempts, so max_attempts cannot wedge a queue forever.
+pub const MAX_JOB_ATTEMPTS: u64 = 1000
+// Lease duration cap (24h): dequeue_with_lease, extend_lease and
+// the configured lease_timeout_ms may not exceed it, so a holder
+// that dies cannot wedge a job under a near-infinite deadline.
+// Workers needing longer heartbeat before the deadline.
+pub const MAX_LEASE_TIMEOUT_MS: u64 = 86400000
 
 pub struct Job {
     pub id: u64
@@ -38,7 +111,27 @@ pub struct Job {
     pub max_attempts: u64
     pub run_at_ms: u64
     pub last_error: str
+    // Fencing token of the current lease; 0 when not leased. Present
+    // it to ack/fail/extend_lease. It is a fencing token, not a
+    // secret: anyone who can read the WAL can read it.
+    pub lease_token: u64
+    // The current lease is valid while now_ms < lease_deadline_ms;
+    // 0 when not leased.
+    pub lease_deadline_ms: u64
+    // Idempotency key the job was enqueued with; "" when none.
+    pub idempotency_key: str
     state: u64
+}
+
+// One retained idempotency key: the job it created and the request
+// fingerprint a retry must match. Entries outlive done jobs (as
+// compaction tombstones) until explicitly forgotten.
+struct IdemEntry {
+    key: str
+    id: u64
+    kind: str
+    payload: str
+    max_attempts: u64
 }
 
 @derive(Copy)
@@ -46,6 +139,41 @@ pub enum Outcome {
     Retrying
     DeadLettered
     Unknown
+    // The presented lease token is not the job's current token, or
+    // the lease deadline has passed. No record was written.
+    StaleLease
+    // The job exists but its state does not allow this transition
+    // (for example failing a job that is not leased).
+    IllegalTransition
+}
+
+// How the most recent replay found the WAL tail.
+@derive(Copy)
+pub enum TailStatus {
+    Clean
+    // Incomplete final record (crash mid-append): quarantined and
+    // truncated, queue opened on the valid prefix.
+    TornTail
+    // A complete record failed validation. Open/refresh fails with
+    // std.Malformed in this case, so a returned queue reports this
+    // only after a refresh that found and quarantined corruption.
+    Corrupt
+}
+
+// What the most recent replay (open or refresh) found. A corrupt
+// log fails open outright, so this report is how torn-tail recovery
+// and lease recovery stay visible instead of silent.
+@derive(Copy)
+pub struct RecoveryReport {
+    pub records_applied: u64
+    pub bytes_valid: u64
+    pub bytes_quarantined: u64
+    pub tail: TailStatus
+    // Byte offset of the first torn/corrupt record; meaningful only
+    // when tail is not Clean.
+    pub first_bad_offset: u64
+    // Leases returned to ready by sole-owner recovery at open.
+    pub leases_recovered: u64
 }
 
 @derive(Copy)
@@ -62,40 +190,96 @@ pub struct Queue {
     // against the file under the lock to detect other writers.
     log: str
     jobs: Vec<Job>
+    idem: Vec<IdemEntry>
     next_id: u64
+    next_token: u64
     base_backoff_ms: u64
     max_backoff_ms: u64
+    lease_timeout_ms: u64
     // Stamp of the WAL file as last seen, for a stat-only fast path
     // when nothing changed. Zero inode/mtime means "unknown, re-read".
     stamp_len: u64
     stamp_inode: u64
     stamp_modified_ns: i64
     stamp_changed_ns: i64
-    // True when in-memory state differs from replaying the log (leases
-    // recovered at open), which disables incremental refresh.
-    diverged: bool
+    // True only while replaying a legacy (pre-trailer) compaction
+    // prefix: an initial N header followed by S records. Cleared by
+    // the first operational record and at the end of replay, so an
+    // S record appended later is corruption, not a snapshot.
+    legacy_snapshot: bool
     // True to flush every record to stable storage before returning.
     durable: bool
+    // Bytes copied to `<path>.quarantine` by the most recent replay
+    // that found a torn or corrupt suffix; 0 when the log was clean.
+    quarantined: u64
+    // True only for the queue inside an ExclusiveQueue, whose owner
+    // holds the file lock for its whole lifetime; operations then
+    // skip the per-operation lock they would otherwise deadlock on.
+    exclusive_held: bool
+    max_wal_bytes: u64
+    // Snapshot trailer tracking during replay: records still owed
+    // by a compaction snapshot header, and whether its trailer is
+    // the next record owed. A snapshot that ends early is corrupt,
+    // never a silently smaller queue.
+    snapshot_pending: u64
+    snapshot_s: u64
+    snapshot_k: u64
+    snapshot_trailer: bool
+    snapshot_start: u64
+    apply_seen: u64
+    report_records: u64
+    report_bytes_valid: u64
+    report_tail: TailStatus
+    report_first_bad: u64
+    report_leases_recovered: u64
+    // True after a write/sync failure: the WAL tail may hold a
+    // partial or unacknowledged record, so every further operation
+    // fails until the queue is reopened and replay reconciles it.
+    poisoned: bool
+    // Concatenated S/K record bodies of the snapshot being replayed,
+    // for the trailer CRC check.
+    snapshot_body: str
+    // Newest record-format generation seen in the WAL (0 none,
+    // 1 pre-0.4 tokenless, 2 token shapes/legacy checksum,
+    // 3 plain CRC-32C, 4 hash-chained CRC) and the last record's
+    // checksum, which the next chained record covers. Replay
+    // rejects any record from an older generation than seen_gen.
+    seen_gen: u64
+    chain_prev: u64
+    // Latest now_ms this instance has seen; fail() never computes
+    // a retry time from an earlier (rewound) reading.
+    clock_high_water: u64
 }
 
 pub struct QueueOptions {
     pub base_backoff_ms: u64
     pub max_backoff_ms: u64
-    // Flush every record to stable storage before the operation returns.
+    // Flush every record to stable storage before the operation
+    // returns. On by default; turning it off trades power-loss
+    // durability for speed and is not recommended.
     pub durable: bool
     // Make unacked leases ready again at open (sole-owner restart).
     // Turn off when other writers may hold leases: use open_shared().
     pub recover_leases: bool
+    // How long a lease stays valid: dequeue stamps the job with
+    // deadline now_ms + lease_timeout_ms. 0 selects the 30s default.
+    pub lease_timeout_ms: u64
+    // WAL size cap in bytes at open/refresh and for appends;
+    // 0 disables the cap. Default MAX_WAL_BYTES.
+    pub max_wal_bytes: u64
 }
 
-// Default options: 1s backoff doubling to a 60s cap, operating-system
-// flushing, lease recovery at open.
+// Default options: 1s backoff doubling to a 60s cap, a stable-storage
+// flush after every record, 30s leases, lease recovery at open,
+// per-operation locking.
 pub fn queue_options() -> QueueOptions {
     QueueOptions {
         base_backoff_ms: 1000,
         max_backoff_ms: 60000,
-        durable: false,
+        durable: true,
         recover_leases: true,
+        lease_timeout_ms: 30000,
+        max_wal_bytes: MAX_WAL_BYTES,
     }
 }
 
@@ -103,6 +287,19 @@ const READY: u64 = 0
 const LEASED: u64 = 1
 const DONE: u64 = 2
 const DEAD: u64 = 3
+
+// Replay outcomes for apply_raw/replay.
+const REPLAY_OK: u64 = 0
+const REPLAY_TORN: u64 = 1
+const REPLAY_CORRUPT: u64 = 2
+
+// "ready", "leased", "done" or "dead" for a job's current state.
+pub fn Job.state_name(job: Job) -> str {
+    if job.state == READY { "ready" }
+    else if job.state == LEASED { "leased" }
+    else if job.state == DONE { "done" }
+    else { "dead" }
+}
 
 // ---------- backoff ----------
 
@@ -113,49 +310,178 @@ pub fn backoff_ms(base_ms: u64, max_ms: u64, attempt: u64) -> u64 {
     let i: u64 = 1
     loop {
         if i >= attempt || delay >= max_ms { break }
-        delay = delay * 2
+        if delay > max_ms / 2 { delay = max_ms } else { delay = delay * 2 }
         i = i + 1
     }
     if delay > max_ms { max_ms } else { delay }
 }
 
+fn saturating_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
 // ---------- log encoding ----------
 
+// Percent-escape the field separator, the record terminator, the
+// escape character itself, and every other C0 control byte and DEL,
+// so a WAL line is always printable text plus its tab separators: a
+// payload, kind, key or error carrying ESC, NUL or other controls
+// cannot inject a record, forge a field, or spoof a terminal when
+// the WAL or quarantine file is inspected. Bytes at or above 0x80
+// pass through, so UTF-8 text is stored as itself.
 fn escape(s: str) -> str {
+    let hex = "0123456789ABCDEF"
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
-        if b == 37 { buf.push_str("%25") }
-        else if b == 9 { buf.push_str("%09") }
-        else if b == 10 { buf.push_str("%0A") }
-        else if b == 13 { buf.push_str("%0D") }
-        else { buf.push_byte(b) }
+        if b == 37 || b < 32 || b == 127 {
+            buf.push_byte(37)
+            buf.push_byte(hex.byte((b / 16).to_u64()))
+            buf.push_byte(hex.byte((b % 16).to_u64()))
+        } else { buf.push_byte(b) }
         i = i + 1
     }
     buf.to_str() ?? s.clone()
 }
 
-fn unescape(s: str) -> str {
+// Strict inverse of escape: a `%` must start the canonical uppercase
+// code for `%`, a C0 control or DEL -- exactly the codes escape()
+// emits. An encoding of a printable byte (%41 for "A"), a lowercase
+// code, or a truncated code means the record was not written by
+// this library. Raw control bytes are still accepted, so WALs
+// written before controls were escaped replay and migrate on the
+// next append or compaction.
+fn unescape(s: str) -> Option<str> {
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
-        if s.byte(i) == 37 && i + 2 < s.len() {
-            let code = s[i + 1..i + 3]
-            if code == "25" { buf.push_byte(37); i = i + 3; continue }
-            if code == "09" { buf.push_byte(9); i = i + 3; continue }
-            if code == "0A" { buf.push_byte(10); i = i + 3; continue }
-            if code == "0D" { buf.push_byte(13); i = i + 3; continue }
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return .None }
+            let hi = hex_value(s.byte(i + 1))
+            let lo = hex_value(s.byte(i + 2))
+            if hi is .None || lo is .None { return .None }
+            let b = (hi ?? 0) * 16 + (lo ?? 0)
+            if b != 37 && b >= 32 && b != 127 { return .None }
+            buf.push_byte(b)
+            i = i + 3
+            continue
         }
         buf.push_byte(s.byte(i))
         i = i + 1
     }
-    buf.to_str() ?? s.clone()
+    match try buf.to_str() {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
 }
 
-fn checksum(s: str) -> u64 {
+// Canonical uppercase hex digit value; lowercase is not writer output.
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) }
+    else if b >= 65 && b <= 70 { .Some(b - 55) }
+    else { .None }
+}
+
+// Identifier hygiene for job kinds and idempotency keys. Both are
+// compared byte-exactly (no Unicode normalization), so a decomposed
+// (NFD) spelling would silently be a different kind or key from its
+// composed (NFC) twin -- a duplicate job, or a handler that never
+// matches. New kinds and keys therefore reject combining marks,
+// zero-width and bidirectional controls, C1 controls, and C0
+// controls other than tab/newline/carriage-return: the producer
+// gets a loud Malformed and sends the composed, printable spelling
+// instead. Replay still accepts older records carrying them, and a
+// producer retry of a legacy key deduplicates before this check.
+fn identifier_ok(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 128 {
+            if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+                return false
+            }
+            i = i + 1
+            continue
+        }
+        // Decode one UTF-8 codepoint; str is always valid UTF-8.
+        let width: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }
+        let cp: u64 = if width == 2 { (b - 192).to_u64() }
+            else if width == 3 { (b - 224).to_u64() }
+            else { (b - 240).to_u64() }
+        let j: u64 = 1
+        loop {
+            if j >= width || i + j >= s.len() { break }
+            cp = cp * 64 + (s.byte(i + j) - 128).to_u64()
+            j = j + 1
+        }
+        if (cp >= 128 && cp <= 159)
+            || (cp >= 768 && cp <= 879)
+            || (cp >= 6832 && cp <= 6911)
+            || (cp >= 7616 && cp <= 7679)
+            || (cp >= 8400 && cp <= 8447)
+            || (cp >= 65056 && cp <= 65071)
+            || (cp >= 8203 && cp <= 8207)
+            || (cp >= 8234 && cp <= 8238)
+            || (cp >= 8288 && cp <= 8292)
+            || cp == 65279 || cp == 1564 || cp == 6158 || cp == 173 {
+            return false
+        }
+        i = i + width
+    }
+    true
+}
+
+// A run_at at u64::MAX could never be leased or settled (dequeue
+// refuses now_ms at MAX): live writers reject or cap it one tick
+// earlier. Replay clamps a legacy or crafted MAX the same way
+// instead of bricking the log, so the job stays due at the end of
+// representable time and compaction writes the clamped value.
+fn clamp_run_at(v: u64) -> u64 {
+    if v >= std.u64.MAX { std.u64.MAX - 1 } else { v }
+}
+
+// A lease deadline at u64::MAX can never be acked/failed before
+// (now_ms < deadline is unsatisfiable at the end of time) and replay
+// rejects it, so a live writer that saturates now+timeout to MAX
+// would corrupt its own WAL: the next reopen quarantines the lease
+// record it just wrote. Cap deadlines one tick earlier, like run_at.
+fn clamp_deadline(v: u64) -> u64 {
+    if v >= std.u64.MAX { std.u64.MAX - 1 } else { v }
+}
+
+// CRC-32C (Castagnoli, reflected polynomial 0x82F63B78, init and
+// final xor 0xFFFFFFFF): detects torn writes and bit corruption in a
+// record. It is not a MAC: anyone who can write the WAL can write a
+// record with a valid CRC. Vector: crc32c("123456789") = 0xE3069283.
+fn crc32c(s: str) -> u64 {
+    let crc: u64 = 4294967295
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        crc = crc ^ s.byte(i).to_u64()
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 { break }
+            if crc % 2 == 1 {
+                crc = (crc >> 1) ^ 2197175160
+            } else {
+                crc = crc >> 1
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    crc ^ 4294967295
+}
+
+// Legacy pre-CRC record checksum (djb2 mod 1e9+7), accepted on
+// replay so WALs written by older versions still open. New records
+// are never written with it.
+fn legacy_checksum(s: str) -> u64 {
     let h: u64 = 5381
     let i: u64 = 0
     loop {
@@ -168,167 +494,485 @@ fn checksum(s: str) -> u64 {
 
 fn record(fields: Vec<str>) -> str {
     let body = std.text.join(fields, "\t")
-    "${body}\t#${checksum(body)}\n"
+    "${body}\t#c${crc32c(body)}\n"
 }
 
-// Returns the record fields, or None when the line is torn/corrupt.
-fn parse_record(line: str) -> Option<Vec<str>> {
+// Hash-chain link: the checksum a chained record carries covers the
+// previous record's checksum and this record's body, under a fixed
+// magic domain string that also identifies the format. The record
+// shape is unchanged (body + `#c<value>`), so pre-chain logs replay
+// as the chain's prefix and migration needs no rewrite; a reader
+// that predates the chain fails closed on the first chained record
+// instead of misreading it.
+fn chain_crc(prev: u64, body: str) -> u64 {
+    crc32c("bloodstack-queue/wal/v1\t${prev}\t${body}")
+}
+
+fn chained_record(fields: Vec<str>, prev: u64) -> (str, u64) {
+    let body = std.text.join(fields, "\t")
+    let crc = chain_crc(prev, body)
+    ("${body}\t#c${crc}\n", crc)
+}
+
+// Strict unsigned parse: digits only, no sign, no empty string, no
+// overflow. Anything else is a corrupt record, never a silent 0.
+fn parse_num(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    // Canonical form only: writers never emit leading zeros, so
+    // "01" is a hand-edited or torn field, not the number 1.
+    if s.len() > 1 && s.byte(0) == 48 { return .None }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        i = i + 1
+    }
+    let value: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= s.len() { break }
+        let digit = (s.byte(j) - 48).to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return .None }
+        value = value * 10 + digit
+        j = j + 1
+    }
+    .Some(value)
+}
+
+// Returns the record fields, its checksum value, and the checksum
+// class (1 legacy, 2 plain CRC-32C, 3 hash-chained CRC), or None
+// when the line is corrupt or its checksum generation has already
+// been superseded in this log (seen_gen): a legacy checksum after a
+// CRC record, or a plain CRC after chained records, is a downgrade.
+fn parse_record(line: str, chain_prev: u64, seen_gen: u64) -> Option<(Vec<str>, u64, u64)> {
     let parts = line.split("\t")
     if parts.len() < 2 { return .None }
     let tag = parts[parts.len() - 1]
     if !tag.starts_with("#") { return .None }
-    let want = std.num.parse_u64(tag[1..tag.len()]) ?? 18446744073709551615
     let fields = parts.slice(0, parts.len() - 1)
-    if checksum(std.text.join(fields, "\t")) != want { return .None }
-    .Some(fields)
-}
-
-fn num(s: str) -> u64 {
-    std.num.parse_u64(s) ?? 0
+    let body = std.text.join(fields, "\t")
+    if tag.starts_with("#c") {
+        let want = parse_num(tag[2..tag.len()])
+        if want is .None || (want ?? 0) > 4294967295 { return .None }
+        let value = want ?? 0
+        if chain_crc(chain_prev, body) == value {
+            return .Some((fields, value, 3))
+        }
+        if seen_gen < 4 && crc32c(body) == value {
+            return .Some((fields, value, 2))
+        }
+        return .None
+    }
+    if seen_gen >= 3 { return .None }
+    let want = parse_num(tag[1..tag.len()])
+    if want is .None { return .None }
+    if legacy_checksum(body) != (want ?? 0) { return .None }
+    .Some((fields, want ?? 0, 1))
 }
 
 // ---------- queue lifecycle ----------
 
-// Open (or create) the queue stored in the WAL file at `path`, replaying
-// the log. An empty path gives a volatile in-memory queue.
-// Default backoff: 1s base, doubling, capped at 60s.
+// Open (or create) the queue stored in the WAL file at `path`,
+// replaying the log. An empty path gives a volatile in-memory queue.
+// Default backoff: 1s base, doubling, capped at 60s. Every record is
+// flushed to stable storage before its operation returns. This is
+// the sole-owner restart path: unacked leases become ready again, so
+// do not use it while other writers may hold leases.
 pub fn Queue.open(path: str) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     Queue.open_with(path, 1000, 60000)?
 }
 
 pub fn Queue.open_with(path: str, base_backoff_ms: u64, max_backoff_ms: u64) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    Queue.open_full(path, QueueOptions {
-        base_backoff_ms: base_backoff_ms,
-        max_backoff_ms: max_backoff_ms,
-        durable: false,
-        recover_leases: true,
-    })?
+    let options = queue_options()
+    options.base_backoff_ms = base_backoff_ms
+    options.max_backoff_ms = max_backoff_ms
+    Queue.open_full(path, options)?
 }
 
 // Open for sharing one WAL file between writers: unacked leases are
-// left leased, so a starting writer never steals work from a live one.
-// If a writer dies holding leases, call recover_leases() to release
-// them once it is known to be gone.
+// left leased under their deadline and fencing token, so a starting
+// writer never steals work from a live one. Expired leases become
+// leasable again on their own; recover_expired_leases() releases
+// them explicitly.
 pub fn Queue.open_shared(path: str) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let options = queue_options()
     options.recover_leases = false
     Queue.open_full(path, options)?
 }
 
+// Open in single-owner mode: the WAL file lock is held for the
+// queue's whole lifetime, so no other library writer can open or
+// mutate the WAL until close() (or process exit) releases it. On a
+// real filesystem a contending writer blocks; where locks do not
+// wait, it fails with an IoError instead. Unacked leases are
+// recovered like Queue.open, since the previous owner is gone or
+// still holding the lock.
+pub fn Queue.open_exclusive(path: str) -> ExclusiveQueue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Queue.open_exclusive_with_options(path, queue_options())?
+}
+
+pub fn Queue.open_exclusive_with_options(path: str, options: QueueOptions) -> ExclusiveQueue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if path.is_empty() { fail std.Malformed { at: 0 } }
+    if options.base_backoff_ms > options.max_backoff_ms
+        || options.lease_timeout_ms > MAX_LEASE_TIMEOUT_MS {
+        fail std.Malformed { at: 0 }
+    }
+    let q = Queue.blank(path, options)
+    q.exclusive_held = true
+    let lock = std.sys.Fs.lock_path(path)?
+    let _opened = try { q.open_body(options)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.Lock.release(move lock)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            std.sys.Fs.Lock.release(move lock)
+            fail std.Malformed { at: at }
+        },
+    }
+    ExclusiveQueue { q: q, lock: lock }
+}
+
 pub fn Queue.open_with_options(path: str, options: QueueOptions) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     Queue.open_full(path, options)?
 }
 
-// Open with a stable-storage flush after every record: an operation
-// that returns has its record on disk, at the cost of one flush per
-// operation. The default open is process-crash safe but leaves flushing
-// to the operating system, so a power loss can drop recent records
-// (a torn tail is still detected and truncated on recovery).
+// Kept for compatibility: flushing every record to stable storage is
+// now the default for every open path.
 pub fn Queue.open_durable(path: str) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let options = queue_options()
-    options.durable = true
-    Queue.open_full(path, options)?
+    Queue.open(path)?
 }
 
 pub fn Queue.open_with_durable(path: str, base_backoff_ms: u64, max_backoff_ms: u64) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    Queue.open_full(path, QueueOptions {
-        base_backoff_ms: base_backoff_ms,
-        max_backoff_ms: max_backoff_ms,
-        durable: true,
-        recover_leases: true,
-    })?
+    Queue.open_with(path, base_backoff_ms, max_backoff_ms)?
 }
 
-priv fn Queue.open_full(path: str, options: QueueOptions) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let q = Queue {
+// True only for a queue inside an ExclusiveQueue (see below).
+pub fn Queue.is_exclusive(q: Queue) -> bool {
+    q.exclusive_held
+}
+
+// True after a WAL write/sync failure poisoned this instance: all
+// further operations fail with std.Malformed until the queue is
+// reopened. Inspection counts remain readable.
+pub fn Queue.is_poisoned(q: Queue) -> bool {
+    q.poisoned
+}
+
+// Bytes copied to the quarantine file by the most recent replay that
+// found a torn or corrupt suffix (at open, or during a refresh).
+// Zero means the log replayed clean.
+pub fn Queue.quarantined_bytes(q: Queue) -> u64 {
+    q.quarantined
+}
+
+// The most recent replay's report: records applied, valid prefix
+// length, quarantined bytes, tail classification, and leases
+// recovered at open. See RecoveryReport.
+pub fn Queue.recovery_report(q: Queue) -> RecoveryReport {
+    RecoveryReport {
+        records_applied: q.report_records,
+        bytes_valid: q.report_bytes_valid,
+        bytes_quarantined: q.quarantined,
+        tail: q.report_tail,
+        first_bad_offset: q.report_first_bad,
+        leases_recovered: q.report_leases_recovered,
+    }
+}
+
+// Where torn/corrupt WAL suffixes are preserved for inspection.
+pub fn quarantine_path(path: str) -> str {
+    "${path}.quarantine"
+}
+
+// Operator repair for a WAL whose replay failed as corrupt: under
+// the file lock, copy the invalid suffix to `<path>.quarantine`
+// (atomic, flushed), truncate the WAL to its valid prefix (flushed),
+// and return how many bytes were quarantined. Returns 0 when the log
+// already replays clean. Jobs described only by quarantined records
+// are not recovered; inspect the quarantine file before discarding
+// it. A torn final record does not need this: open handles it.
+pub fn Queue.repair_quarantine(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if path.is_empty() { fail std.Malformed { at: 0 } }
+    let lock = std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let raw = std.sys.Fs.read(path)?
+    let probe = Queue.blank(path, queue_options())
+    let (valid_len, _valid_text, status) = probe.replay(raw)
+    if status == REPLAY_OK { return 0 }
+    let kept = quarantine_suffix(path, raw, valid_len)?
+    truncate_wal(path, valid_len)?
+    kept
+}
+
+priv fn Queue.blank(path: str, options: QueueOptions) -> Queue {
+    Queue {
         path: path.clone(),
         log: "",
         jobs: Vec.new<Job>(),
+        idem: Vec.new<IdemEntry>(),
         next_id: 1,
+        next_token: 1,
         base_backoff_ms: options.base_backoff_ms,
         max_backoff_ms: options.max_backoff_ms,
+        lease_timeout_ms: if options.lease_timeout_ms == 0 { 30000 } else { options.lease_timeout_ms },
         stamp_len: 0,
         stamp_inode: 0,
         stamp_modified_ns: 0,
         stamp_changed_ns: 0,
-        diverged: false,
+        legacy_snapshot: false,
         durable: options.durable,
+        quarantined: 0,
+        exclusive_held: false,
+        max_wal_bytes: options.max_wal_bytes,
+        snapshot_pending: 0,
+        snapshot_s: 0,
+        snapshot_k: 0,
+        snapshot_trailer: false,
+        snapshot_start: 0,
+        apply_seen: 0,
+        report_records: 0,
+        report_bytes_valid: 0,
+        report_tail: .Clean,
+        report_first_bad: 0,
+        report_leases_recovered: 0,
+        poisoned: false,
+        snapshot_body: "",
+        seen_gen: 0,
+        chain_prev: 0,
+        clock_high_water: 0,
     }
+}
+
+priv fn Queue.open_full(path: str, options: QueueOptions) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if options.base_backoff_ms > options.max_backoff_ms
+        || options.lease_timeout_ms > MAX_LEASE_TIMEOUT_MS {
+        fail std.Malformed { at: 0 }
+    }
+    let q = Queue.blank(path, options)
     if path.is_empty() { return q }
     let lock = std.sys.Fs.lock_path(path)?
-    defer std.sys.Fs.Lock.release(move lock)
-    if std.sys.Fs.exists(path)? {
-        let raw = std.sys.Fs.read(path)?
-        let (valid_len, valid_text) = q.replay(raw)
-        if valid_len < raw.len() {
-            // Drop the torn/corrupt tail from the file itself, so later
-            // appends are not stranded behind an unreadable record.
-            truncate_wal(path, valid_len, options.durable)?
+    let _opened = try { q.open_body(options)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.Lock.release(move lock)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            std.sys.Fs.Lock.release(move lock)
+            fail std.Malformed { at: at }
+        },
+    }
+    std.sys.Fs.Lock.release(move lock)
+    q
+}
+
+// Replay under the lock acquired by open_full.
+priv fn Queue.open_body(mut q: Queue, options: QueueOptions) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(q.path)? {
+        let st = std.sys.Fs.stat(q.path)?
+        if q.max_wal_bytes > 0 && st.len > q.max_wal_bytes {
+            fail std.Malformed { at: q.max_wal_bytes }
+        }
+        let raw = std.sys.Fs.read(q.path)?
+        let (valid_len, valid_text, status) = q.replay(raw)
+        if status == REPLAY_CORRUPT {
+            // Preserve the bad suffix, leave the WAL untouched, and
+            // refuse to open on a log that does not validate.
+            q.quarantined = quarantine_suffix(q.path, raw, valid_len)?
+            fail std.Malformed { at: valid_len }
+        }
+        if status == REPLAY_TORN {
+            // Crash mid-append: preserve the torn bytes, truncate
+            // them from the WAL so later appends stay readable, and
+            // report the count through quarantined_bytes().
+            q.quarantined = quarantine_suffix(q.path, raw, valid_len)?
+            truncate_wal(q.path, valid_len)?
         }
         q.log = valid_text
         q.refresh_stamp()
     }
     if options.recover_leases {
-        // Crash recovery: a lease that was never acked is delivered again.
-        let recovered = Vec.new<Job>()
+        // Crash recovery: a lease that was never acked is delivered
+        // again. The recovery is persisted as one V record per
+        // lease, appended under the lock open already holds, before
+        // open returns: the old fencing token is fenced out in the
+        // log itself, so shared writers see the job ready, the stale
+        // holder cannot settle it through any instance, and a later
+        // refresh replaying the log cannot resurrect the lease.
+        // The append bypasses the WAL size cap (like quarantine and
+        // truncation repair writes): refusing recovery because the
+        // log is at its cap would brick the queue, and compaction
+        // remains the remedy for size. run_at_ms is preserved, so a
+        // recovered job is due exactly as it was before its lease.
+        let leased = Vec.new<Job>()
         for j in q.jobs {
-            let job = j.clone()
-            if job.state == LEASED { job.state = READY; q.diverged = true }
-            recovered.push(job)
+            if j.state == LEASED { leased.push(j.clone()) }
         }
-        q.jobs = recovered
+        for job in leased {
+            q.append_locked_uncapped(
+                ["V", "${job.id}", "${job.lease_token}",
+                 "${job.run_at_ms}"])?
+            let _ = q.mutate(job.id, READY, 0, 0, false,
+                job.run_at_ms, true, "", false, false)
+            q.report_leases_recovered = q.report_leases_recovered + 1
+        }
     }
-    q
 }
 
-// Replay raw WAL bytes into jobs/next_id from scratch. Returns the byte
-// length and text of the valid prefix. Replay stops at the first record
-// that is incomplete (no trailing newline), not valid UTF-8, fails its
-// checksum, or does not apply; everything from there on is a torn tail.
-priv fn Queue.replay(mut q: Queue, raw: Vec<u8>) -> (u64, str) {
+// Replay raw WAL bytes into jobs/next_id/next_token from scratch.
+// Returns the byte length and text of the valid prefix plus a status:
+// REPLAY_OK, REPLAY_TORN (incomplete final record) or REPLAY_CORRUPT
+// (a complete record that does not validate).
+priv fn Queue.replay(mut q: Queue, raw: Vec<u8>) -> (u64, str, u64) {
     q.jobs = Vec.new<Job>()
+    q.idem = Vec.new<IdemEntry>()
+    q.snapshot_pending = 0
+    q.snapshot_s = 0
+    q.snapshot_k = 0
+    q.snapshot_trailer = false
+    q.snapshot_start = 0
+    q.snapshot_body = ""
+    q.legacy_snapshot = false
+    q.apply_seen = 0
+    q.seen_gen = 0
+    q.chain_prev = 0
     q.next_id = 1
-    let offset = q.apply_raw(raw, 0)
+    q.next_token = 1
+    let (offset, status, applied) = q.apply_raw(raw, 0)
+    // The legacy snapshot prefix is a property of the file being
+    // replayed from scratch, not live state: an S record appended
+    // after open must not extend it.
+    q.legacy_snapshot = false
+    q.report_records = applied
+    q.report_bytes_valid = offset
+    q.report_tail = if status == REPLAY_OK { .Clean }
+        else if status == REPLAY_TORN { .TornTail } else { .Corrupt }
+    q.report_first_bad = if status == REPLAY_OK { 0 } else { offset }
     let valid_text = match try std.bytes.to_str(raw.slice(0, offset)) {
         .Ok(text) => text,
         .Err(_) => "",
     }
-    (offset, valid_text)
+    (offset, valid_text, status)
 }
 
-// Apply records from raw starting at byte offset `start`, stopping at
-// the first incomplete or corrupt record. Returns the offset just past
-// the last valid record.
-priv fn Queue.apply_raw(mut q: Queue, raw: Vec<u8>, start: u64) -> u64 {
+// Apply records from raw starting at byte offset `start`. Stops at
+// the first torn or corrupt record and reports which it was; records
+// before it stay applied.
+priv fn Queue.apply_raw(mut q: Queue, raw: Vec<u8>, start: u64) -> (u64, u64, u64) {
     let offset = start
+    let applied: u64 = 0
     loop {
         if offset >= raw.len() { break }
-        // Find the end of this line.
         let end = offset
         loop {
             if end >= raw.len() || raw[end] == 10 { break }
             end = end + 1
         }
-        if end >= raw.len() { break }  // no newline: torn final record
+        // A compaction snapshot is atomic at replay: damage anywhere
+        // inside it (torn, corrupt, or an illegal record) quarantines
+        // the whole snapshot from its header, so one repair leaves a
+        // WAL that opens, never a partial snapshot that fails again
+        // or, worse, opens as a silently smaller queue.
+        let in_snapshot = q.snapshot_pending > 0 || q.snapshot_trailer
+        let bad_offset = if in_snapshot { q.snapshot_start } else { offset }
+        if end >= raw.len() {
+            // No newline before end of file: a torn final record.
+            // Inside a snapshot that is a truncated snapshot, which
+            // is corruption, not a crash-mid-append torn tail.
+            if in_snapshot {
+                return (q.snapshot_start, REPLAY_CORRUPT, applied)
+            }
+            return (offset, REPLAY_TORN, applied)
+        }
         let line = match try std.bytes.to_str(raw.slice(offset, end)) {
             .Ok(text) => text,
-            .Err(_) => break,
+            .Err(_) => return (bad_offset, REPLAY_CORRUPT, applied),
         }
-        if !line.is_empty() {
-            let fields = parse_record(line)
-            if fields is .None { break }
-            if !q.apply(fields ?? Vec.new<str>()) { break }
+        if line.is_empty() {
+            return (bad_offset, REPLAY_CORRUPT, applied)
         }
+        let fields = parse_record(line, q.chain_prev, q.seen_gen)
+        if fields is .None {
+            return (bad_offset, REPLAY_CORRUPT, applied)
+        }
+        let (parsed, checksum, checksum_class) = fields
+            ?? (Vec.new<str>(), 0, 0)
+        // Format monotonicity: tokenless pre-0.4 shapes exist only
+        // with the legacy checksum and only before any token-shape
+        // record, so an old writer (or a forged legacy ack) cannot
+        // settle a modern lease; current-generation shapes never
+        // carry the legacy checksum.
+        let op0 = if parsed.is_empty() { "" } else { parsed[0] }
+        let legacy_shape = (op0 == "L" && parsed.len() == 2)
+            || (op0 == "A" && parsed.len() == 2)
+            || (op0 == "F" && parsed.len() == 4)
+            || (op0 == "D" && parsed.len() == 3)
+            || (op0 == "V" && parsed.len() == 3)
+            || (op0 == "S" && parsed.len() == 9)
+            || (op0 == "N" && parsed.len() == 2)
+        let current_shape = (op0 == "E" && parsed.len() == 7)
+            || op0 == "K" || op0 == "G" || op0 == "P" || op0 == "T"
+            || (op0 == "N" && parsed.len() == 4)
+            || (op0 == "S" && parsed.len() == 12)
+        if legacy_shape && (checksum_class != 1 || q.seen_gen >= 2) {
+            return (bad_offset, REPLAY_CORRUPT, applied)
+        }
+        if current_shape && checksum_class == 1 {
+            return (bad_offset, REPLAY_CORRUPT, applied)
+        }
+        if parsed.len() == 4 && parsed[0] == "N" {
+            q.snapshot_start = offset
+        }
+        if !q.apply(parsed) {
+            return (bad_offset, REPLAY_CORRUPT, applied)
+        }
+        let token_shape = (op0 == "L" && parsed.len() == 4)
+            || (op0 == "A" && parsed.len() == 3)
+            || (op0 == "F" && parsed.len() == 5)
+            || (op0 == "D" && parsed.len() == 4)
+            || (op0 == "V" && parsed.len() == 4)
+            || op0 == "X"
+            || (op0 == "S" && parsed.len() == 11)
+            || (op0 == "N" && parsed.len() == 3)
+        if checksum_class == 3 {
+            q.seen_gen = 4
+        } else if checksum_class == 2 {
+            if q.seen_gen < 3 { q.seen_gen = 3 }
+        } else if token_shape {
+            if q.seen_gen < 2 { q.seen_gen = 2 }
+        } else if q.seen_gen < 1 {
+            q.seen_gen = 1
+        }
+        q.chain_prev = checksum
+        applied = applied + 1
+        q.apply_seen = q.apply_seen + 1
         offset = end + 1
     }
-    offset
+    if q.snapshot_pending > 0 || q.snapshot_trailer {
+        // A compaction snapshot that ends before its trailer is a
+        // truncated snapshot, not a smaller queue: corrupt, with
+        // the whole snapshot as the quarantined suffix.
+        return (q.snapshot_start, REPLAY_CORRUPT, applied)
+    }
+    (offset, REPLAY_OK, applied)
 }
 
-fn truncate_wal(path: str, len: u64, durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+// Copy raw[offset..] to `<path>.quarantine` as an atomic, flushed
+// replacement, and return its length. The previous quarantine copy
+// is replaced; it is an inspection aid, not an archive.
+fn quarantine_suffix(path: str, raw: Vec<u8>, offset: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if offset >= raw.len() { return 0 }
+    let suffix = raw.slice(offset, raw.len())
+    std.sys.Fs.write_durable(quarantine_path(path), suffix, std.os.SyncMode.Stable)?
+    raw.len() - offset
+}
+
+fn truncate_wal(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.truncate(fd, len)?
-    if durable { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
 }
 
 // Record the WAL file's stamp as last seen. Any failure leaves the
@@ -351,15 +995,25 @@ priv fn Queue.refresh_stamp(mut q: Queue) needs { std.sys.Fs } {
 }
 
 // Bring in-memory state up to date with the WAL file. The caller must
-// hold the file lock. Unlike open(), this does not recover leases: a
-// job leased by another live writer stays leased.
-priv fn Queue.refresh_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
+// hold the file lock (per-operation or single-owner). Unlike open(),
+// this does not recover leases: a job leased by another live writer
+// stays leased under its token and deadline.
+//
+// A torn or corrupt suffix found here is quarantined and reported as
+// a Malformed failure instead of being absorbed quietly: a torn tail
+// is also truncated, so retrying the operation proceeds on the valid
+// prefix; a corrupt suffix leaves the WAL untouched for
+// repair_quarantine(), and operations keep failing until then.
+priv fn Queue.refresh_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if q.path.is_empty() { return }
     if !std.sys.Fs.exists(q.path)? {
         if q.log.is_empty() { return }
         fail std.sys.IoError { kind: .NotFound, path: q.path.clone() }
     }
     let st = std.sys.Fs.stat(q.path)?
+    if q.max_wal_bytes > 0 && st.len > q.max_wal_bytes {
+        fail std.Malformed { at: q.max_wal_bytes }
+    }
     let stamp_known = q.stamp_inode != 0 || q.stamp_modified_ns != 0
     if stamp_known && st.len == q.stamp_len && st.inode == q.stamp_inode
         && st.modified.ns == q.stamp_modified_ns
@@ -377,154 +1031,719 @@ priv fn Queue.refresh_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.
             return
         }
         // Fast path: other writers only appended. Apply just the new
-        // suffix records instead of replaying the whole log. A torn or
-        // corrupt suffix falls through to a full rebuild, which also
-        // truncates the tail.
-        if !q.diverged && text.len() > q.log.len() && text.starts_with(q.log) {
-            let end = q.apply_raw(raw, q.log.len())
-            if end == raw.len() {
+        // suffix records instead of replaying the whole log, restoring
+        // the prior state if the suffix does not validate, so a retry
+        // never applies the same record twice.
+        if text.len() > q.log.len() && text.starts_with(q.log) {
+            let saved_jobs = Vec.new<Job>()
+            for j in q.jobs { saved_jobs.push(j.clone()) }
+            let saved_idem = Vec.new<IdemEntry>()
+            for e in q.idem { saved_idem.push(e.clone()) }
+            let saved_next_id = q.next_id
+            let saved_next_token = q.next_token
+            let saved_snapshot_pending = q.snapshot_pending
+            let saved_snapshot_s = q.snapshot_s
+            let saved_snapshot_k = q.snapshot_k
+            let saved_snapshot_body = q.snapshot_body.clone()
+            let saved_snapshot_trailer = q.snapshot_trailer
+            let saved_snapshot_start = q.snapshot_start
+            let saved_legacy_snapshot = q.legacy_snapshot
+            let saved_apply_seen = q.apply_seen
+            let saved_seen_gen = q.seen_gen
+            let saved_chain_prev = q.chain_prev
+            let (end, status, applied) = q.apply_raw(raw, q.log.len())
+            if status == REPLAY_OK && end == raw.len() {
                 q.log = text
+                q.report_records = q.report_records + applied
+                q.report_bytes_valid = end
+                q.report_tail = .Clean
+                q.report_first_bad = 0
                 q.refresh_stamp()
                 return
             }
+            q.snapshot_pending = saved_snapshot_pending
+            q.snapshot_s = saved_snapshot_s
+            q.snapshot_k = saved_snapshot_k
+            q.snapshot_body = saved_snapshot_body
+            q.snapshot_trailer = saved_snapshot_trailer
+            q.snapshot_start = saved_snapshot_start
+            q.legacy_snapshot = saved_legacy_snapshot
+            q.apply_seen = saved_apply_seen
+            q.seen_gen = saved_seen_gen
+            q.chain_prev = saved_chain_prev
+            q.jobs = saved_jobs
+            q.idem = saved_idem
+            q.next_id = saved_next_id
+            q.next_token = saved_next_token
         }
     }
-    let (valid_len, valid_text) = q.replay(raw)
-    if valid_len < raw.len() {
-        truncate_wal(q.path, valid_len, q.durable)?
-    }
+    let (valid_len, valid_text, status) = q.replay(raw)
     q.log = valid_text
-    q.diverged = false
+    if status != REPLAY_OK {
+        q.quarantined = quarantine_suffix(q.path, raw, valid_len)?
+        if status == REPLAY_TORN {
+            truncate_wal(q.path, valid_len)?
+            q.refresh_stamp()
+        }
+        fail std.Malformed { at: valid_len }
+    }
     q.refresh_stamp()
+}
+
+// Acquire the per-operation lock (unless in-memory or single-owner)
+// and refresh under it. The returned lock must be passed to end().
+// Exactly one writer runs this sequence at a time: that is the
+// single-writer guarantee every mutation below relies on.
+priv fn Queue.begin(mut q: Queue) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if q.poisoned {
+        // A previous write/sync failed: the tail may be partial or
+        // hold a record this instance never applied. Appending past
+        // it could turn a torn tail into mid-log corruption, so the
+        // only way forward is reopening (replay quarantines or
+        // applies the tail, then operations resume).
+        fail std.Malformed { at: 0 }
+    }
+    if q.path.is_empty() { return .None }
+    if q.exclusive_held {
+        let _refreshed = try { q.refresh_locked()? } catch {
+            std.sys.IoError { kind, path } => {
+                q.poisoned = true
+                fail std.sys.IoError { kind: kind, path: path }
+            },
+            std.Malformed { at } => {
+                fail std.Malformed { at: at }
+            },
+        }
+        return .None
+    }
+    let lock = std.sys.Fs.lock_path(q.path)?
+    let _refreshed = try { q.refresh_locked()? } catch {
+        std.sys.IoError { kind, path } => {
+            q.poisoned = true
+            std.sys.Fs.Lock.release(move lock)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            std.sys.Fs.Lock.release(move lock)
+            fail std.Malformed { at: at }
+        },
+    }
+    .Some(move lock)
+}
+
+priv fn Queue.end(move held: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move held {
+        .Some(lock) => std.sys.Fs.Lock.release(move lock),
+        .None => {},
+    }
 }
 
 // Refresh this instance's snapshot from the WAL file, picking up jobs
 // enqueued, leased, acked or compacted by other writers. Mutating
 // operations already do this under the lock; call reload() before
 // trusting the inspection counts in a multi-writer setup.
-pub fn Queue.reload(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if q.path.is_empty() { return }
-    let lock = std.sys.Fs.lock_path(q.path)?
-    defer std.sys.Fs.Lock.release(move lock)
-    q.refresh_locked()?
+pub fn Queue.reload(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let held = q.begin()?
+    Queue.end(move held)
 }
 
-// Release every outstanding lease back to ready, due at `now_ms`, and
-// return how many were recovered. This is the multi-writer crash
-// recovery path: call it when a lease holder is known to be gone (or
-// its leases have outlived a caller-chosen timeout), never while the
-// holder may still be working, or the job will be delivered twice.
-// Attempts and last_error are preserved, so a repeatedly crashing job
-// still dead-letters through fail().
-pub fn Queue.recover_leases(mut q: Queue, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !q.path.is_empty() {
-        let lock = std.sys.Fs.lock_path(q.path)?
-        defer std.sys.Fs.Lock.release(move lock)
-        q.refresh_locked()?
-        return q.recover_leases_locked(now_ms)?
+// Release every lease whose deadline has passed (deadline <= now_ms)
+// back to ready, due at `now_ms`, clearing its fencing token, and
+// return how many were recovered. Live leases are never touched, so
+// this is safe to call while other writers work. Attempts and
+// last_error are preserved; a job whose attempt budget is already
+// exhausted is dead-lettered by the next dequeue instead of being
+// delivered again. Dequeue also re-leases expired jobs on its own,
+// so this call is for making recovery visible in counts and the log.
+pub fn Queue.recover_expired_leases(mut q: Queue, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let now_ms = q.observe_now(now_ms)
+    let held = q.begin()?
+    let result = try { q.recover_expired_locked(now_ms)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
     }
-    q.recover_leases_locked(now_ms)?
+    Queue.end(move held)
+    result
 }
 
-priv fn Queue.recover_leases_locked(mut q: Queue, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let leased = Vec.new<u64>()
+// Previous name for recover_expired_leases. It no longer releases
+// live leases: only leases past their deadline are recovered.
+pub fn Queue.recover_leases(mut q: Queue, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q.recover_expired_leases(now_ms)?
+}
+
+priv fn Queue.recover_expired_locked(mut q: Queue, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let expired = Vec.new<Job>()
     for j in q.jobs {
-        if j.state == LEASED { leased.push(j.id) }
+        if j.state == LEASED && j.lease_deadline_ms <= now_ms {
+            expired.push(j.clone())
+        }
     }
-    for id in leased {
-        q.append_locked(["V", "${id}", "${now_ms}"])?
-        let _ = q.mutate(id, READY, false, now_ms, "", false)
+    for job in expired {
+        q.append_locked(["V", "${job.id}", "${job.lease_token}", "${now_ms}"])?
+        let _ = q.mutate(job.id, READY, 0, 0, false, now_ms, true, "", false, false)
     }
-    leased.len()
+    expired.len()
 }
 
+// ---------- replay: state transition validation ----------
+//
+// Every record is checked against the current state before it
+// applies. Illegal transitions make the record corrupt:
+//   E  create a READY job; id must be fresh, max_attempts >= 1
+//   L  READY -> LEASED, or LEASED -> LEASED superseding an expired
+//      or crash-voided lease; fresh fencing token, deadline set
+//   A  LEASED -> DONE, token must match the current lease
+//   F  LEASED -> READY (retry), token must match
+//   D  LEASED -> DEAD with matching token, or READY -> DEAD with
+//      token 0 (attempt budget exhausted before redelivery)
+//   V  LEASED -> READY (expired-lease recovery), token must match
+//   X  LEASED -> LEASED, token matches, deadline moves forward
+//   R  DEAD -> READY, attempts reset
+//   K  idempotency tombstone for a done job dropped by compaction
+//   G  forget an idempotency tombstone (job done or already dropped)
+//   P  purge a dead-lettered job permanently
+//   T  compaction snapshot trailer: S/K counts and counters must
+//      match the snapshot header (N with a 4th field), so a
+//      truncated snapshot is corrupt, never a smaller queue
+//   N  compaction header: id/token counters never move backward
+//   S  compaction snapshot of a live (non-done) job
+// Record shapes without token/deadline fields are the pre-0.4 log
+// format and still replay, with the same state checks; a legacy
+// lease gets a fresh token and no deadline. New writes always use
+// the token-carrying shapes.
 priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
     if f.is_empty() { return false }
     let op = f[0]
-    if op == "N" && f.len() == 2 {
-        q.next_id = num(f[1])
+    // Inside a compaction snapshot only S/K records may appear,
+    // then exactly its T trailer; anything else means the snapshot
+    // was truncated or interleaved with operational records.
+    if q.snapshot_pending > 0 && op != "S" && op != "K" { return false }
+    if q.snapshot_trailer && op != "T" { return false }
+    let in_snapshot = q.snapshot_pending > 0
+    // The legacy snapshot prefix ends at the first record that is
+    // not part of it; S records after that are forged, not snapshot.
+    if op != "S" && op != "N" { q.legacy_snapshot = false }
+    if op == "N" && (f.len() == 2 || f.len() == 3 || f.len() == 4) {
+        // A counter/snapshot header is only ever the first record:
+        // compaction replaces the whole file, it never appends one.
+        // Mid-log, it could only skip ids or tokens forward.
+        if q.apply_seen > 0 { return false }
+        let next_id = parse_num(f[1])
+        if next_id is .None { return false }
+        let next_id_v = next_id ?? 0
+        if next_id_v < 1 || next_id_v < q.next_id { return false }
+        for j in q.jobs {
+            if j.id >= next_id_v { return false }
+        }
+        if f.len() >= 3 {
+            let next_token = parse_num(f[2])
+            if next_token is .None { return false }
+            let next_token_v = next_token ?? 0
+            if next_token_v < 1 || next_token_v < q.next_token { return false }
+            q.next_token = next_token_v
+        }
+        if f.len() == 4 {
+            // Snapshot header: only as the first record of the log,
+            // declaring how many S/K records its trailer must close.
+            let expected = parse_num(f[3])
+            if expected is .None { return false }
+            if q.apply_seen > 0 || !q.jobs.is_empty()
+                || !q.idem.is_empty() {
+                return false
+            }
+            q.snapshot_pending = expected ?? 0
+            q.snapshot_s = 0
+            q.snapshot_k = 0
+            q.snapshot_body = ""
+            q.snapshot_trailer = q.snapshot_pending == 0
+        } else {
+            // Pre-trailer compaction header: the S records that
+            // follow are its snapshot prefix.
+            q.legacy_snapshot = true
+        }
+        q.next_id = next_id_v
         return true
     }
-    if op == "E" && f.len() == 6 {
-        let id = num(f[1])
+    if op == "T" && (f.len() == 5 || f.len() == 6) {
+        if !q.snapshot_trailer { return false }
+        let s_count = parse_num(f[1])
+        let k_count = parse_num(f[2])
+        let next_id = parse_num(f[3])
+        let next_token = parse_num(f[4])
+        if s_count is .None || k_count is .None
+            || next_id is .None || next_token is .None { return false }
+        if (s_count ?? 0) != q.snapshot_s || (k_count ?? 0) != q.snapshot_k
+            || (next_id ?? 0) != q.next_id
+            || (next_token ?? 0) != q.next_token { return false }
+        if f.len() == 6 {
+            // CRC over every S/K record body in the snapshot: a
+            // snapshot whose records were swapped, reordered or
+            // edited (even with per-record CRCs recomputed) fails.
+            let snap_crc = parse_num(f[5])
+            if snap_crc is .None
+                || crc32c(q.snapshot_body) != (snap_crc ?? 0) {
+                return false
+            }
+        }
+        q.snapshot_trailer = false
+        q.snapshot_body = ""
+        return true
+    }
+    if op == "E" && (f.len() == 6 || f.len() == 7) {
+        let id = parse_num(f[1])
+        let kind = unescape(f[2])
+        let payload = unescape(f[3])
+        let max_attempts = parse_num(f[4])
+        let run_at = parse_num(f[5])
+        if id is .None || kind is .None || payload is .None
+            || max_attempts is .None || run_at is .None { return false }
+        let id_v = id ?? 0
+        // Ids are issued sequentially: a gap means records are
+        // missing (head truncation) or the record was forged.
+        if id_v != q.next_id || id_v >= std.u64.MAX || (kind ?? "").is_empty()
+            || (kind ?? "").len() > MAX_JOB_KIND_BYTES
+            || (payload ?? "").len() > MAX_JOB_PAYLOAD_BYTES
+            || (max_attempts ?? 0) < 1
+            || (max_attempts ?? 0) > MAX_JOB_ATTEMPTS { return false }
+        let key: str = ""
+        if f.len() == 7 {
+            let parsed_key = unescape(f[6])
+            if parsed_key is .None { return false }
+            key = parsed_key ?? ""
+            // A keyed enqueue is written once; a second record with
+            // the same key means the log was not written by a writer
+            // that deduplicates, so it is corruption, not a retry.
+            if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+                || q.find_idem(key) is .Some(_) { return false }
+        }
         q.jobs.push(Job {
-            id: id,
-            kind: unescape(f[2]),
-            payload: unescape(f[3]),
+            id: id_v,
+            kind: (kind ?? "").clone(),
+            payload: (payload ?? "").clone(),
             attempts: 0,
-            max_attempts: num(f[4]),
-            run_at_ms: num(f[5]),
+            max_attempts: max_attempts ?? 0,
+            run_at_ms: clamp_run_at(run_at ?? 0),
             last_error: "",
+            lease_token: 0,
+            lease_deadline_ms: 0,
+            idempotency_key: key.clone(),
             state: READY,
         })
-        if id >= q.next_id { q.next_id = id + 1 }
+        if !key.is_empty() {
+            q.idem.push(IdemEntry {
+                key: key.clone(), id: id_v, kind: (kind ?? "").clone(),
+                payload: (payload ?? "").clone(),
+                max_attempts: max_attempts ?? 0,
+            })
+        }
+        q.next_id = id_v + 1
         return true
     }
-    if op == "S" && f.len() == 9 {
-        let id = num(f[1])
+    if op == "S" && (f.len() == 9 || f.len() == 11 || f.len() == 12) {
+        // Snapshot records exist only inside a declared snapshot or
+        // a legacy snapshot prefix; the 12-field keyed shape is new
+        // enough to require the declared snapshot. Elsewhere an S
+        // could forge a job or resurrect a fenced-out token.
+        if !in_snapshot && !q.legacy_snapshot { return false }
+        if f.len() == 12 && !in_snapshot { return false }
+        let id = parse_num(f[1])
+        let kind = unescape(f[2])
+        let payload = unescape(f[3])
+        let attempts = parse_num(f[4])
+        let max_attempts = parse_num(f[5])
+        let run_at = parse_num(f[6])
+        let last_error = unescape(f[7])
+        let state = parse_num(f[8])
+        if id is .None || kind is .None || payload is .None
+            || attempts is .None || max_attempts is .None
+            || run_at is .None || last_error is .None
+            || state is .None { return false }
+        let id_v = id ?? 0
+        let state_v = state ?? 0
+        if id_v < 1 || id_v >= q.next_id || (kind ?? "").is_empty()
+            || (kind ?? "").len() > MAX_JOB_KIND_BYTES
+            || (payload ?? "").len() > MAX_JOB_PAYLOAD_BYTES
+            || (max_attempts ?? 0) < 1
+            || (max_attempts ?? 0) > MAX_JOB_ATTEMPTS
+            || (attempts ?? 0) > (max_attempts ?? 0)
+            || state_v == DONE || state_v > DEAD { return false }
+        if q.find(id_v) is .Some(_) { return false }
+        let token: u64 = 0
+        let deadline: u64 = 0
+        let key: str = ""
+        if f.len() == 12 {
+            let parsed_key = unescape(f[11])
+            if parsed_key is .None { return false }
+            key = parsed_key ?? ""
+            if key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+                || (!key.is_empty() && q.find_idem(key) is .Some(_)) {
+                return false
+            }
+        }
+        if f.len() >= 11 {
+            let parsed_token = parse_num(f[9])
+            let parsed_deadline = parse_num(f[10])
+            if parsed_token is .None || parsed_deadline is .None {
+                return false
+            }
+            token = parsed_token ?? 0
+            deadline = parsed_deadline ?? 0
+            if state_v == LEASED {
+                // A deadline at u64::MAX could never expire or be
+                // heartbeated past: no live writer writes one.
+                if token < 1 || deadline < 1
+                    || deadline >= std.u64.MAX { return false }
+            } else if token != 0 || deadline != 0 { return false }
+            // The header counter is one past the last issued token;
+            // a snapshot lease at or past it was never issued.
+            if token >= q.next_token { return false }
+        } else if state_v == LEASED {
+            // Legacy snapshot of a leased job: fresh token, no
+            // deadline known, so it expires only via recovery.
+            token = q.next_token
+            q.next_token = token + 1
+            deadline = std.u64.MAX - 1
+        }
         q.jobs.push(Job {
-            id: id,
-            kind: unescape(f[2]),
-            payload: unescape(f[3]),
-            attempts: num(f[4]),
-            max_attempts: num(f[5]),
-            run_at_ms: num(f[6]),
-            last_error: unescape(f[7]),
-            state: num(f[8]),
+            id: id_v,
+            kind: (kind ?? "").clone(),
+            payload: (payload ?? "").clone(),
+            attempts: attempts ?? 0,
+            max_attempts: max_attempts ?? 0,
+            run_at_ms: clamp_run_at(run_at ?? 0),
+            // Normalize like a live fail: a legacy or crafted
+            // snapshot error over MAX_JOB_ERROR_BYTES is truncated
+            // (empty stays empty: never failed), so compaction can
+            // never write a snapshot its own replay would reject.
+            last_error: if (last_error ?? "").is_empty() { "" }
+                else { stored_error(last_error ?? "") },
+            lease_token: token,
+            lease_deadline_ms: deadline,
+            idempotency_key: key.clone(),
+            state: state_v,
         })
-        if id >= q.next_id { q.next_id = id + 1 }
+        if !key.is_empty() {
+            q.idem.push(IdemEntry {
+                key: key.clone(), id: id_v, kind: (kind ?? "").clone(),
+                payload: (payload ?? "").clone(),
+                max_attempts: max_attempts ?? 0,
+            })
+        }
+        if q.snapshot_pending > 0 {
+            q.snapshot_body.push(std.text.join(f, "\t"))
+            q.snapshot_body.push("\n")
+            q.snapshot_pending = q.snapshot_pending - 1
+            q.snapshot_s = q.snapshot_s + 1
+            if q.snapshot_pending == 0 { q.snapshot_trailer = true }
+        }
         return true
     }
-    if op == "L" && f.len() == 2 {
-        return q.mutate(num(f[1]), LEASED, true, 0, "", false)
+    if op == "L" && (f.len() == 2 || f.len() == 4) {
+        let id = parse_num(f[1])
+        if id is .None { return false }
+        let job = q.find(id ?? 0)
+        if job is .None { return false }
+        // A lease record may supersede a previous lease: live
+        // writers only do that after the old deadline passes, or
+        // after sole-owner crash recovery voids the old lease, and
+        // replay cannot tell those apart from the record alone.
+        // What replay does enforce is the fencing token: it must be
+        // fresh, so the superseded holder is fenced out for good.
+        let prior_state = (job ?? q.jobs[0].clone()).state
+        if prior_state != READY && prior_state != LEASED { return false }
+        // A lease is a delivery: it may not start once the attempt
+        // budget is exhausted (that path dead-letters instead).
+        let leased_job = job ?? q.jobs[0].clone()
+        if leased_job.attempts >= leased_job.max_attempts { return false }
+        let token: u64 = 0
+        let deadline: u64 = 0
+        if f.len() == 4 {
+            let parsed_token = parse_num(f[2])
+            let parsed_deadline = parse_num(f[3])
+            if parsed_token is .None || parsed_deadline is .None {
+                return false
+            }
+            token = parsed_token ?? 0
+            deadline = parsed_deadline ?? 0
+            // Fencing tokens are issued sequentially and never
+            // reused; a replayed old token or a gap (missing lease
+            // records) is corruption.
+            if token != q.next_token || deadline < 1
+                || deadline >= std.u64.MAX { return false }
+        } else {
+            token = q.next_token
+            deadline = std.u64.MAX - 1
+        }
+        if token == std.u64.MAX { return false }
+        q.next_token = token + 1
+        return q.mutate(id ?? 0, LEASED, token, deadline, true, 0, false, "", false, false)
     }
-    if op == "A" && f.len() == 2 {
-        return q.mutate(num(f[1]), DONE, false, 0, "", false)
+    if op == "A" && (f.len() == 2 || f.len() == 3) {
+        let id = parse_num(f[1])
+        if id is .None { return false }
+        let job = q.find(id ?? 0)
+        if job is .None { return false }
+        let current = job ?? q.jobs[0].clone()
+        if current.state != LEASED { return false }
+        if f.len() == 3 {
+            let token = parse_num(f[2])
+            if token is .None || (token ?? 0) != current.lease_token {
+                return false
+            }
+        }
+        return q.mutate(id ?? 0, DONE, 0, 0, false, 0, false, "", false, false)
     }
-    if op == "F" && f.len() == 4 {
-        return q.mutate(num(f[1]), READY, false, num(f[2]), unescape(f[3]), true)
+    if op == "F" && (f.len() == 4 || f.len() == 5) {
+        let id = parse_num(f[1])
+        if id is .None { return false }
+        let job = q.find(id ?? 0)
+        if job is .None { return false }
+        let current = job ?? q.jobs[0].clone()
+        if current.state != LEASED { return false }
+        if current.attempts >= current.max_attempts { return false }
+        let run_at: u64 = 0
+        let error: str = ""
+        if f.len() == 5 {
+            let token = parse_num(f[2])
+            let parsed_run = parse_num(f[3])
+            let parsed_error = unescape(f[4])
+            if token is .None || (token ?? 0) != current.lease_token
+                || parsed_run is .None || parsed_error is .None {
+                return false
+            }
+            run_at = parsed_run ?? 0
+            error = parsed_error ?? ""
+        } else {
+            let parsed_run = parse_num(f[2])
+            let parsed_error = unescape(f[3])
+            if parsed_run is .None || parsed_error is .None { return false }
+            run_at = parsed_run ?? 0
+            error = parsed_error ?? ""
+        }
+        return q.mutate(id ?? 0, READY, 0, 0, false, clamp_run_at(run_at), true, stored_error(error), true, false)
     }
-    if op == "D" && f.len() == 3 {
-        return q.mutate(num(f[1]), DEAD, false, 0, unescape(f[2]), true)
+    if op == "D" && (f.len() == 3 || f.len() == 4) {
+        let id = parse_num(f[1])
+        if id is .None { return false }
+        let job = q.find(id ?? 0)
+        if job is .None { return false }
+        let current = job ?? q.jobs[0].clone()
+        let error: str = ""
+        if f.len() == 4 {
+            let token = parse_num(f[2])
+            let parsed_error = unescape(f[3])
+            if token is .None || parsed_error is .None { return false }
+            let token_v = token ?? 0
+            let leased_match = current.state == LEASED
+                && token_v == current.lease_token && token_v != 0
+            let ready_guard = current.state == READY && token_v == 0
+            if !leased_match && !ready_guard { return false }
+            error = parsed_error ?? ""
+        } else {
+            if current.state != LEASED && current.state != READY {
+                return false
+            }
+            let parsed_error = unescape(f[2])
+            if parsed_error is .None { return false }
+            error = parsed_error ?? ""
+        }
+        return q.mutate(id ?? 0, DEAD, 0, 0, false, 0, false, stored_error(error), true, false)
     }
-    if op == "V" && f.len() == 3 {
-        // Lease recovery: back to ready, attempts and error preserved.
-        return q.mutate(num(f[1]), READY, false, num(f[2]), "", false)
+    if op == "V" && (f.len() == 3 || f.len() == 4) {
+        let id = parse_num(f[1])
+        if id is .None { return false }
+        let job = q.find(id ?? 0)
+        if job is .None { return false }
+        let current = job ?? q.jobs[0].clone()
+        if current.state != LEASED { return false }
+        let run_at: u64 = 0
+        if f.len() == 4 {
+            let token = parse_num(f[2])
+            let parsed_run = parse_num(f[3])
+            if token is .None || (token ?? 0) != current.lease_token
+                || parsed_run is .None { return false }
+            run_at = parsed_run ?? 0
+        } else {
+            let parsed_run = parse_num(f[2])
+            if parsed_run is .None { return false }
+            run_at = parsed_run ?? 0
+        }
+        return q.mutate(id ?? 0, READY, 0, 0, false, clamp_run_at(run_at), true, "", false, false)
+    }
+    if op == "X" && f.len() == 4 {
+        let id = parse_num(f[1])
+        let token = parse_num(f[2])
+        let deadline = parse_num(f[3])
+        if id is .None || token is .None || deadline is .None {
+            return false
+        }
+        let job = q.find(id ?? 0)
+        if job is .None { return false }
+        let current = job ?? q.jobs[0].clone()
+        if current.state != LEASED
+            || (token ?? 0) != current.lease_token
+            || (deadline ?? 0) <= current.lease_deadline_ms
+            || (deadline ?? 0) >= std.u64.MAX
+            || (deadline ?? 0) - current.lease_deadline_ms
+                > MAX_LEASE_TIMEOUT_MS {
+            return false
+        }
+        return q.mutate(id ?? 0, LEASED, current.lease_token, deadline ?? 0, false, 0, false, "", false, false)
     }
     if op == "R" && f.len() == 3 {
-        let ok = q.mutate(num(f[1]), READY, false, num(f[2]), "", true)
-        if ok { q.reset_attempts(num(f[1])) }
-        return ok
+        let id = parse_num(f[1])
+        let run_at = parse_num(f[2])
+        if id is .None || run_at is .None { return false }
+        let job = q.find(id ?? 0)
+        if job is .None { return false }
+        if (job ?? q.jobs[0].clone()).state != DEAD { return false }
+        return q.mutate(id ?? 0, READY, 0, 0, false, clamp_run_at(run_at ?? 0), true, "", false, true)
+    }
+    if op == "K" && f.len() == 6 {
+        if !in_snapshot { return false }
+        // Compaction tombstone: the job is done and dropped, but its
+        // key still deduplicates producer retries.
+        let id = parse_num(f[1])
+        let key = unescape(f[2])
+        let kind = unescape(f[3])
+        let payload = unescape(f[4])
+        let max_attempts = parse_num(f[5])
+        if id is .None || key is .None || kind is .None
+            || payload is .None || max_attempts is .None { return false }
+        let id_v = id ?? 0
+        if id_v < 1 || id_v >= q.next_id
+            || (key ?? "").is_empty()
+            || (key ?? "").len() > MAX_IDEMPOTENCY_KEY_BYTES
+            || (kind ?? "").is_empty()
+            || (kind ?? "").len() > MAX_JOB_KIND_BYTES
+            || (payload ?? "").len() > MAX_JOB_PAYLOAD_BYTES
+            || (max_attempts ?? 0) < 1
+            || (max_attempts ?? 0) > MAX_JOB_ATTEMPTS
+            || q.find(id_v) is .Some(_)
+            || q.find_idem(key ?? "") is .Some(_) { return false }
+        q.idem.push(IdemEntry {
+            key: (key ?? "").clone(), id: id_v, kind: (kind ?? "").clone(),
+            payload: (payload ?? "").clone(),
+            max_attempts: max_attempts ?? 0,
+        })
+        if q.snapshot_pending > 0 {
+            q.snapshot_body.push(std.text.join(f, "\t"))
+            q.snapshot_body.push("\n")
+            q.snapshot_pending = q.snapshot_pending - 1
+            q.snapshot_k = q.snapshot_k + 1
+            if q.snapshot_pending == 0 { q.snapshot_trailer = true }
+        }
+        return true
+    }
+    if op == "G" && f.len() == 2 {
+        let key = unescape(f[1])
+        if key is .None { return false }
+        let entry = q.find_idem(key ?? "")
+        if entry is .None { return false }
+        let entry_id = (entry ?? q.idem[0].clone()).id
+        let job = q.find(entry_id)
+        if job is .Some(_)
+            && (job ?? q.jobs[0].clone()).state != DONE
+            && (job ?? q.jobs[0].clone()).state != DEAD {
+            return false
+        }
+        let kept = Vec.new<IdemEntry>()
+        for e in q.idem {
+            if e.key != (key ?? "") { kept.push(e.clone()) }
+        }
+        q.idem = kept
+        // The forgotten job no longer carries the key: if the key
+        // is reused and the old (dead) job later requeued, two live
+        // jobs must never carry the same key into a snapshot.
+        q.clear_job_key(entry_id)
+        return true
+    }
+    if op == "P" && f.len() == 2 {
+        let id = parse_num(f[1])
+        if id is .None { return false }
+        let job = q.find(id ?? 0)
+        if job is .None { return false }
+        if (job ?? q.jobs[0].clone()).state != DEAD { return false }
+        let kept_jobs = Vec.new<Job>()
+        for j in q.jobs {
+            if j.id != (id ?? 0) { kept_jobs.push(j.clone()) }
+        }
+        q.jobs = kept_jobs
+        return true
     }
     false
 }
 
-priv fn Queue.mutate(mut q: Queue, id: u64, state: u64, bump_attempt: bool, run_at_ms: u64, error: str, set_error: bool) -> bool {
+// A key is a tombstone when its job is done or already dropped.
+priv fn Queue.idem_is_tombstone(q: Queue, entry: IdemEntry) -> bool {
+    let job = q.find(entry.id)
+    if job is .None { return true }
+    (job ?? q.jobs[0].clone()).state == DONE
+}
+
+priv fn Queue.find_idem(q: Queue, key: str) -> Option<IdemEntry> {
+    for e in q.idem {
+        if e.key == key { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn Queue.clear_job_key(mut q: Queue, id: u64) {
+    let out = Vec.new<Job>()
+    for j in q.jobs {
+        let job = j.clone()
+        if job.id == id { job.idempotency_key = "" }
+        out.push(job)
+    }
+    q.jobs = out
+}
+
+// Record a clock reading and return it unchanged. u64::MAX is
+// never stored, so one absurd reading cannot wedge the instance
+// clock at the end of time.
+priv fn Queue.observe_now(mut q: Queue, now_ms: u64) -> u64 {
+    if now_ms < std.u64.MAX && now_ms > q.clock_high_water {
+        q.clock_high_water = now_ms
+    }
+    now_ms
+}
+
+// The time fail() schedules a retry from: never earlier than the
+// latest reading this instance has seen, so a backward clock jump
+// cannot make the retry instantly due in the rewound past.
+priv fn Queue.fail_now(mut q: Queue, now_ms: u64) -> u64 {
+    let _ = q.observe_now(now_ms)
+    if now_ms >= std.u64.MAX { return std.u64.MAX }
+    if q.clock_high_water > now_ms { q.clock_high_water } else { now_ms }
+}
+
+// Apply an already-validated transition in memory.
+priv fn Queue.mutate(mut q: Queue, id: u64, state: u64, token: u64, deadline: u64, bump_attempt: bool, run_at_ms: u64, set_run_at: bool, error: str, set_error: bool, reset_attempts: bool) -> bool {
     let out = Vec.new<Job>()
     let found = false
     for j in q.jobs {
         let job = j.clone()
-        if job.id == id {
+        if job.id == id && !found {
             found = true
             job.state = state
+            job.lease_token = token
+            job.lease_deadline_ms = deadline
             if bump_attempt { job.attempts = job.attempts + 1 }
-            if state == READY { job.run_at_ms = run_at_ms }
+            if reset_attempts { job.attempts = 0 }
+            if set_run_at { job.run_at_ms = run_at_ms }
             if set_error { job.last_error = error.clone() }
         }
         out.push(job)
     }
     q.jobs = out
     found
-}
-
-priv fn Queue.reset_attempts(mut q: Queue, id: u64) {
-    let out = Vec.new<Job>()
-    for j in q.jobs {
-        let job = j.clone()
-        if job.id == id { job.attempts = 0 }
-        out.push(job)
-    }
-    q.jobs = out
 }
 
 priv fn Queue.find(q: Queue, id: u64) -> Option<Job> {
@@ -534,161 +1753,601 @@ priv fn Queue.find(q: Queue, id: u64) -> Option<Job> {
     .None
 }
 
-// Append one record to the WAL before applying it in memory, so a failed
-// write leaves the in-memory queue unchanged. Only the new record is
-// written (append mode, then a stable flush), never the whole log; the
-// caller must hold the file lock and have refreshed first. If the write
-// or flush fails part-way, a torn tail may remain in the file: the next
-// refresh truncates it, and a record that did reach the file is picked
+// Append one record to the WAL before applying it in memory, so a
+// failed write leaves the in-memory queue unchanged. Only the new
+// record is written (append mode, then a stable-storage flush unless
+// durability was explicitly turned off), never the whole log; the
+// caller must hold the file lock and have refreshed first. If the
+// write or flush fails part-way, a torn tail may remain in the file:
+// the next refresh quarantines and truncates it and reports the
+// failure, and a complete record that did reach the file is picked
 // up by that refresh even though this operation reported an error.
-priv fn Queue.append_locked(mut q: Queue, fields: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let line = record(fields)
+priv fn Queue.append_locked(mut q: Queue, fields: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q.append_locked_capped(fields, true)?
+}
+
+// Recovery appends at open bypass the size cap; see open_body.
+priv fn Queue.append_locked_uncapped(mut q: Queue, fields: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q.append_locked_capped(fields, false)?
+}
+
+priv fn Queue.append_locked_capped(mut q: Queue, fields: Vec<str>, enforce_cap: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (line, crc) = chained_record(fields, q.chain_prev)
+    if enforce_cap && q.max_wal_bytes > 0 && q.log.len() + line.len() > q.max_wal_bytes {
+        // Refuse before writing: the operator compacts (or raises
+        // the cap) instead of the WAL growing past its bound.
+        fail std.Malformed { at: q.max_wal_bytes }
+    }
     if !q.path.is_empty() {
-        let fd = std.sys.Fs.open(q.path, std.sys.OpenHow.Append)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
-        if q.durable { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+        let _written = try {
+            let fd = std.sys.Fs.open(q.path, std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+            if q.durable { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                // The record may be partial, complete-but-unsynced,
+                // or absent; this instance cannot tell. Poison it:
+                // reopening replays/quarantines the tail honestly.
+                q.poisoned = true
+                fail std.sys.IoError { kind: kind, path: path }
+            },
+        }
     }
     q.log.push(line)
+    q.chain_prev = crc
+    q.seen_gen = 4
     if !q.path.is_empty() { q.refresh_stamp() }
 }
 
 // ---------- producer / consumer API ----------
 
 // Enqueue a job due immediately at `now_ms`. Returns the job id.
-pub fn Queue.enqueue(mut q: Queue, kind: str, payload: str, max_attempts: u64, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    if q.path.is_empty() { return q.enqueue_locked(kind, payload, max_attempts, now_ms)? }
-    let lock = std.sys.Fs.lock_path(q.path)?
-    defer std.sys.Fs.Lock.release(move lock)
-    q.refresh_locked()?
-    q.enqueue_locked(kind, payload, max_attempts, now_ms)?
+// An empty kind or max_attempts of 0 is rejected with Malformed and
+// writes nothing.
+pub fn Queue.enqueue(mut q: Queue, kind: str, payload: str, max_attempts: u64, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let now_ms = q.observe_now(now_ms)
+    q.enqueue_at(kind, payload, max_attempts, now_ms)?
 }
 
-priv fn Queue.enqueue_locked(mut q: Queue, kind: str, payload: str, max_attempts: u64, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    q.enqueue_at_locked(kind, payload, max_attempts, now_ms)?
+// Enqueue a job due at `run_at_ms` (a delayed job when that is in
+// the future). Returns the job id.
+pub fn Queue.enqueue_at(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let held = q.begin()?
+    let result = try { q.enqueue_at_locked(kind, payload, max_attempts, run_at_ms)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
 }
 
-// Enqueue a job due at `run_at_ms` (a delayed job when that is in the future).
-pub fn Queue.enqueue_at(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    if q.path.is_empty() { return q.enqueue_at_locked(kind, payload, max_attempts, run_at_ms)? }
-    let lock = std.sys.Fs.lock_path(q.path)?
-    defer std.sys.Fs.Lock.release(move lock)
-    q.refresh_locked()?
-    q.enqueue_at_locked(kind, payload, max_attempts, run_at_ms)?
+priv fn Queue.enqueue_at_locked(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q.enqueue_keyed_locked(kind, payload, max_attempts, run_at_ms, "")?
 }
 
-priv fn Queue.enqueue_at_locked(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Queue.enqueue_keyed_locked(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if q.next_id >= std.u64.MAX { fail std.Malformed { at: 0 } }
+    if kind.is_empty() || kind.len() > MAX_JOB_KIND_BYTES
+        || payload.len() > MAX_JOB_PAYLOAD_BYTES
+        || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || max_attempts == 0 || max_attempts > MAX_JOB_ATTEMPTS
+        || run_at_ms >= std.u64.MAX {
+        fail std.Malformed { at: 0 }
+    }
+    if !key.is_empty() {
+        let existing = q.find_idem(key)
+        if existing is .Some(_) {
+            let entry = existing ?? q.idem[0].clone()
+            // Same key, same job: a producer retry. Return the
+            // original id and write nothing, whatever state the job
+            // is in now; the first write's schedule stands. Same key,
+            // different job: a producer bug, rejected loudly instead
+            // of silently returning an unrelated job.
+            if entry.kind == kind && entry.payload == payload
+                && entry.max_attempts == max_attempts {
+                return entry.id
+            }
+            fail std.Malformed { at: 0 }
+        }
+    }
+    // New kinds and keys must be printable, composed identifiers
+    // (see identifier_ok). The check sits after the dedupe lookup
+    // above, so a producer retrying a legacy key that predates it
+    // still returns the original id instead of failing.
+    if !identifier_ok(kind) || !identifier_ok(key) {
+        fail std.Malformed { at: 0 }
+    }
+    if q.next_id == std.u64.MAX { fail std.Malformed { at: 0 } }
     let id = q.next_id
-    let tries = if max_attempts == 0 { 1 } else { max_attempts }
-    q.append_locked(["E", "${id}", escape(kind), escape(payload), "${tries}", "${run_at_ms}"])?
+    if key.is_empty() {
+        q.append_locked(["E", "${id}", escape(kind), escape(payload), "${max_attempts}", "${run_at_ms}"])?
+    } else {
+        q.append_locked(["E", "${id}", escape(kind), escape(payload), "${max_attempts}", "${run_at_ms}", escape(key)])?
+    }
     q.jobs.push(Job {
         id: id,
         kind: kind.clone(),
         payload: payload.clone(),
         attempts: 0,
-        max_attempts: tries,
+        max_attempts: max_attempts,
         run_at_ms: run_at_ms,
         last_error: "",
+        lease_token: 0,
+        lease_deadline_ms: 0,
+        idempotency_key: key.clone(),
         state: READY,
     })
+    if !key.is_empty() {
+        q.idem.push(IdemEntry {
+            key: key.clone(), id: id, kind: kind.clone(),
+            payload: payload.clone(), max_attempts: max_attempts,
+        })
+    }
     q.next_id = id + 1
     id
 }
 
-// Lease the oldest due job (FIFO among jobs due at `now_ms`), counting
-// this delivery as an attempt. Returns None when nothing is due.
-pub fn Queue.dequeue(mut q: Queue, now_ms: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if q.path.is_empty() { return q.dequeue_locked(now_ms)? }
-    let lock = std.sys.Fs.lock_path(q.path)?
-    defer std.sys.Fs.Lock.release(move lock)
-    q.refresh_locked()?
-    q.dequeue_locked(now_ms)?
+// Enqueue with an idempotency key, due immediately at `now_ms`.
+// The first call creates the job; a retry with the same key and the
+// same kind/payload/max_attempts returns the original id and writes
+// no record, even after the job completed, the queue reopened, or
+// the WAL compacted. Reusing the key for a different kind, payload
+// or max_attempts, an empty key, or a key over
+// MAX_IDEMPOTENCY_KEY_BYTES is rejected with std.Malformed and
+// writes nothing. The schedule of the first write stands: a retry
+// does not move run_at_ms.
+pub fn Queue.enqueue_idempotent(mut q: Queue, kind: str, payload: str, max_attempts: u64, now_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let now_ms = q.observe_now(now_ms)
+    q.enqueue_at_idempotent(kind, payload, max_attempts, now_ms, key)?
 }
 
-priv fn Queue.dequeue_locked(mut q: Queue, now_ms: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let best = 0
-    let found = false
-    let i: u64 = 0
+pub fn Queue.enqueue_at_idempotent(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if key.is_empty() { fail std.Malformed { at: 0 } }
+    let held = q.begin()?
+    let result = try { q.enqueue_keyed_locked(kind, payload, max_attempts, run_at_ms, key)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+// The job id a retained idempotency key created, as of the last
+// operation or reload(); None when the key is unknown or forgotten.
+pub fn Queue.idempotent_job_id(q: Queue, key: str) -> Option<u64> {
+    let entry = q.find_idem(key)
+    if entry is .None { return .None }
+    .Some((entry ?? q.idem[0].clone()).id)
+}
+
+// Drop a retained idempotency key so it can be reused for a new job.
+// Only a terminal job's key can be forgotten: the job must be done,
+// dead-lettered, or already dropped by compaction. Forgetting a
+// live (ready/leased) job's key, or an unknown
+// key, is false and writes no record. This is the retention bound:
+// keys are kept until forgotten, so producers that mint unbounded
+// keys should forget them once retries are no longer possible.
+pub fn Queue.forget_idempotency_key(mut q: Queue, key: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let held = q.begin()?
+    let result = try { q.forget_idem_locked(key)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+priv fn Queue.forget_idem_locked(mut q: Queue, key: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entry = q.find_idem(key)
+    if entry is .None { return false }
+    let entry_id = (entry ?? q.idem[0].clone()).id
+    let job = q.find(entry_id)
+    if job is .Some(_)
+        && (job ?? q.jobs[0].clone()).state != DONE
+        && (job ?? q.jobs[0].clone()).state != DEAD {
+        return false
+    }
+    q.append_locked(["G", escape(key)])?
+    let kept = Vec.new<IdemEntry>()
+    for e in q.idem {
+        if e.key != key { kept.push(e.clone()) }
+    }
+    q.idem = kept
+    q.clear_job_key(entry_id)
+    true
+}
+
+// Lease the longest-due job at `now_ms` (earliest due time first --
+// run_at_ms for ready jobs, the passed deadline for expired leases --
+// then non-retries before retries, then lowest id; counting leases
+// whose deadline has passed as due again), counting this
+// delivery as an attempt. The returned job carries the fencing token
+// and deadline for this lease. Returns None when nothing is due. A
+// due job whose attempt budget is already exhausted (its last lease
+// expired or was recovered) is dead-lettered instead of delivered.
+pub fn Queue.dequeue(mut q: Queue, now_ms: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q.dequeue_with_lease(now_ms, 0)?
+}
+
+// dequeue with a per-lease timeout: the deadline is
+// now_ms + lease_timeout_ms. A timeout of 0 uses the queue default.
+pub fn Queue.dequeue_with_lease(mut q: Queue, now_ms: u64, lease_timeout_ms: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if lease_timeout_ms > MAX_LEASE_TIMEOUT_MS {
+        fail std.Malformed { at: 0 }
+    }
+    let now_ms = q.observe_now(now_ms)
+    if now_ms >= std.u64.MAX { fail std.Malformed { at: 0 } }
+    let held = q.begin()?
+    let result = try { q.dequeue_locked(now_ms, lease_timeout_ms, Vec.new<u64>())? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+priv fn Queue.dequeue_locked(mut q: Queue, now_ms: u64, lease_timeout_ms: u64, exclude: Vec<u64>) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let timeout = if lease_timeout_ms == 0 { q.lease_timeout_ms } else { lease_timeout_ms }
     loop {
-        if i >= q.jobs.len() { break }
-        let j = q.jobs[i]
-        if j.state == READY && j.run_at_ms <= now_ms {
-            if !found || j.id < q.jobs[best].id {
+        let best = 0
+        let found = false
+        let i: u64 = 0
+        loop {
+            if i >= q.jobs.len() { break }
+            let j = q.jobs[i]
+            let due = (j.state == READY && j.run_at_ms <= now_ms)
+                || (j.state == LEASED && j.lease_deadline_ms <= now_ms)
+            let excluded = false
+            for x in exclude {
+                if x == j.id { excluded = true }
+            }
+            // Longest-due first, then non-retries before retries,
+            // then id: a zero-backoff retry (due again at the fail
+            // instant) never starves a waiting never-delivered job,
+            // and a retry's fixed due time means a stream of new
+            // jobs cannot starve it either. A recovered or expired
+            // lease is not a retry and keeps its place by due time.
+            let due_since = if j.state == READY { j.run_at_ms }
+                else { j.lease_deadline_ms }
+            let is_retry = j.state == READY && j.attempts > 0
+                && !j.last_error.is_empty()
+            let best_job = q.jobs[best]
+            let best_since = if best_job.state == READY {
+                best_job.run_at_ms
+            } else { best_job.lease_deadline_ms }
+            let best_retry = best_job.state == READY
+                && best_job.attempts > 0
+                && !best_job.last_error.is_empty()
+            if due && !excluded && (!found || due_since < best_since
+                || (due_since == best_since
+                    && ((best_retry && !is_retry)
+                        || (best_retry == is_retry
+                            && j.id < best_job.id)))) {
                 best = i
                 found = true
             }
+            i = i + 1
+        }
+        if !found { return .None }
+        let candidate = q.jobs[best].clone()
+        if candidate.attempts >= candidate.max_attempts {
+            let token_field = if candidate.state == LEASED { candidate.lease_token } else { 0 }
+            q.append_locked(["D", "${candidate.id}", "${token_field}", escape("attempt budget exhausted before redelivery")])?
+            let _ = q.mutate(candidate.id, DEAD, 0, 0, false, 0, false, "attempt budget exhausted before redelivery", true, false)
+            continue
+        }
+        if q.next_token == std.u64.MAX { fail std.Malformed { at: 0 } }
+        let token = q.next_token
+        let deadline = clamp_deadline(saturating_add(now_ms, timeout))
+        q.append_locked(["L", "${candidate.id}", "${token}", "${deadline}"])?
+        q.next_token = token + 1
+        let _ = q.mutate(candidate.id, LEASED, token, deadline, true, 0, false, "", false, false)
+        return q.find(candidate.id)
+    }
+}
+
+// Acknowledge successful completion of the lease identified by
+// `lease_token`, at time `now_ms`. True only when the job is leased
+// under exactly that token and now_ms is before its deadline; a
+// stale token, an expired lease, an unknown id, or a job in any
+// other state is rejected with false and writes no record.
+pub fn Queue.ack(mut q: Queue, id: u64, lease_token: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let now_ms = q.observe_now(now_ms)
+    let held = q.begin()?
+    let result = try { q.ack_locked(id, lease_token, now_ms)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+priv fn Queue.ack_locked(mut q: Queue, id: u64, lease_token: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found = q.find(id)
+    if found is .None { return false }
+    let job = found ?? q.jobs[0].clone()
+    if job.state != LEASED || lease_token == 0
+        || lease_token != job.lease_token
+        || now_ms >= job.lease_deadline_ms {
+        return false
+    }
+    q.append_locked(["A", "${id}", "${lease_token}"])?
+    q.mutate(id, DONE, 0, 0, false, 0, false, "", false, false)
+}
+
+// Report a failed delivery of the lease identified by
+// `lease_token`. The job is retried after exponential backoff until
+// its attempts reach max_attempts, then it moves to the dead-letter
+// set with `error` recorded. A stale token or passed deadline
+// returns .StaleLease, a job that is not leased returns
+// .IllegalTransition, and an unknown id returns .Unknown; all three
+// write no record.
+pub fn Queue.fail(mut q: Queue, id: u64, lease_token: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Staleness is judged at the presented clock (like ack): if the
+    // clock jumped past the deadline and back, the fencing token
+    // still proves this holder owns the lease, and rejecting the
+    // fail as .StaleLease would strand the job in LEASED until the
+    // clock re-reaches the deadline. Only the retry schedule uses
+    // the high-water mark, so a rewound clock cannot make the retry
+    // instantly due in the past.
+    let presented_ms = now_ms
+    let now_ms = q.fail_now(now_ms)
+    let held = q.begin()?
+    let result = try { q.fail_locked(id, lease_token, presented_ms, now_ms, error)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+// The error text actually stored for a failure: empty becomes an
+// explicit marker (distinguishable from "never failed"), and text
+// over MAX_JOB_ERROR_BYTES is truncated on a UTF-8 boundary with a
+// marker, never rejected.
+fn stored_error(error: str) -> str {
+    // Diagnostic text is displayed to operators (dead letters,
+    // logs): strip terminal-spoofing controls other than tab,
+    // newline and carriage return before storing, on the live
+    // path and when replay normalizes a legacy or crafted record.
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= error.len() { break }
+        let b = error.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+            buf.push_byte(63)
+        } else {
+            buf.push_byte(b)
         }
         i = i + 1
     }
-    if !found { return .None }
-    let id = q.jobs[best].id
-    q.append_locked(["L", "${id}"])?
-    let _ = q.mutate(id, LEASED, true, 0, "", false)
-    q.find(id)
+    let clean = buf.to_str() ?? error.clone()
+    if clean.is_empty() { return "(no error message)" }
+    if clean.len() <= MAX_JOB_ERROR_BYTES { return clean }
+    let marker = "...[truncated]"
+    let cut = MAX_JOB_ERROR_BYTES - marker.len()
+    loop {
+        if cut == 0 { break }
+        let b = clean.byte(cut)
+        if b < 128 || b >= 192 { break }
+        cut = cut - 1
+    }
+    "${clean[0..cut]}${marker}"
 }
 
-// Acknowledge successful completion. False when the id is unknown or the
-// job was already acked.
-pub fn Queue.ack(mut q: Queue, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if q.path.is_empty() { return q.ack_locked(id)? }
-    let lock = std.sys.Fs.lock_path(q.path)?
-    defer std.sys.Fs.Lock.release(move lock)
-    q.refresh_locked()?
-    q.ack_locked(id)?
-}
-
-priv fn Queue.ack_locked(mut q: Queue, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let job = q.find(id)
-    if job is .None { return false }
-    if (job ?? q.jobs[0].clone()).state == DONE { return false }
-    q.append_locked(["A", "${id}"])?
-    q.mutate(id, DONE, false, 0, "", false)
-}
-
-// Report a failed delivery. The job is retried after exponential backoff
-// until its attempts reach max_attempts, then it moves to the dead-letter
-// set with `error` recorded.
-pub fn Queue.fail(mut q: Queue, id: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
-    if q.path.is_empty() { return q.fail_locked(id, now_ms, error)? }
-    let lock = std.sys.Fs.lock_path(q.path)?
-    defer std.sys.Fs.Lock.release(move lock)
-    q.refresh_locked()?
-    q.fail_locked(id, now_ms, error)?
-}
-
-priv fn Queue.fail_locked(mut q: Queue, id: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Queue.fail_locked(mut q: Queue, id: u64, lease_token: u64, presented_ms: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let error = stored_error(error)
     let found = q.find(id)
     if found is .None { return .Unknown }
     let job = found ?? q.jobs[0].clone()
-    if job.state == DONE || job.state == DEAD { return .Unknown }
+    if job.state != LEASED { return .IllegalTransition }
+    if lease_token == 0 || lease_token != job.lease_token
+        || presented_ms >= job.lease_deadline_ms {
+        return .StaleLease
+    }
     if job.attempts >= job.max_attempts {
-        q.append_locked(["D", "${id}", escape(error)])?
-        let _ = q.mutate(id, DEAD, false, 0, error, true)
+        q.append_locked(["D", "${id}", "${lease_token}", escape(error)])?
+        let _ = q.mutate(id, DEAD, 0, 0, false, 0, false, error, true, false)
         return .DeadLettered
     }
-    let run_at = now_ms + backoff_ms(q.base_backoff_ms, q.max_backoff_ms, job.attempts)
-    q.append_locked(["F", "${id}", "${run_at}", escape(error)])?
-    let _ = q.mutate(id, READY, false, run_at, error, true)
+    let run_at = saturating_add(now_ms, backoff_ms(q.base_backoff_ms, q.max_backoff_ms, job.attempts))
+    // A retry scheduled at u64::MAX could never be settled; cap it
+    // one tick earlier, where a lease can still be acked.
+    let run_at = if run_at >= std.u64.MAX { std.u64.MAX - 1 } else { run_at }
+    q.append_locked(["F", "${id}", "${lease_token}", "${run_at}", escape(error)])?
+    let _ = q.mutate(id, READY, 0, 0, false, run_at, true, error, true, false)
     .Retrying
 }
 
-// Move a dead-lettered job back to ready with its attempt count reset.
-pub fn Queue.requeue_dead(mut q: Queue, id: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if q.path.is_empty() { return q.requeue_dead_locked(id, now_ms)? }
-    let lock = std.sys.Fs.lock_path(q.path)?
-    defer std.sys.Fs.Lock.release(move lock)
-    q.refresh_locked()?
-    q.requeue_dead_locked(id, now_ms)?
+// Extend the current lease to now_ms + extend_ms. True only for the
+// current token before its deadline, and only when the new deadline
+// is later than the old one; anything else writes no record.
+pub fn Queue.extend_lease(mut q: Queue, id: u64, lease_token: u64, now_ms: u64, extend_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if extend_ms > MAX_LEASE_TIMEOUT_MS { return false }
+    let now_ms = q.observe_now(now_ms)
+    let held = q.begin()?
+    let result = try { q.extend_lease_locked(id, lease_token, now_ms, extend_ms)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
 }
 
-priv fn Queue.requeue_dead_locked(mut q: Queue, id: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Queue.extend_lease_locked(mut q: Queue, id: u64, lease_token: u64, now_ms: u64, extend_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found = q.find(id)
+    if found is .None { return false }
+    let job = found ?? q.jobs[0].clone()
+    let deadline = clamp_deadline(saturating_add(now_ms, extend_ms))
+    if job.state != LEASED || lease_token == 0
+        || lease_token != job.lease_token
+        || now_ms >= job.lease_deadline_ms
+        || deadline <= job.lease_deadline_ms {
+        return false
+    }
+    q.append_locked(["X", "${id}", "${lease_token}", "${deadline}"])?
+    q.mutate(id, LEASED, lease_token, deadline, false, 0, false, "", false, false)
+}
+
+// Heartbeat: extend the current lease by the queue's configured
+// lease timeout from `now_ms` (deadline becomes now_ms +
+// lease_timeout_ms). This is extend_lease with the configured
+// timeout, for workers that periodically prove they are still
+// alive. True only for the current token before its deadline, and
+// only when that moves the deadline forward; a heartbeat after the
+// deadline, or with a stale token, is false and writes no record --
+// the lease is lost and the job may already belong to another
+// worker. Call it well before lease_deadline_ms, not at it.
+pub fn Queue.heartbeat(mut q: Queue, id: u64, lease_token: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q.extend_lease(id, lease_token, now_ms, q.lease_timeout_ms)?
+}
+
+// Nack: negative acknowledgement of the lease identified by
+// `lease_token`. Exactly fail(): the job is retried after
+// exponential backoff, or dead-lettered once its attempts reach
+// max_attempts, with `error` recorded either way. A stale token or
+// passed deadline returns .StaleLease and writes no record, so a
+// worker that lost its lease cannot nack another worker's delivery.
+pub fn Queue.nack(mut q: Queue, id: u64, lease_token: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q.fail(id, lease_token, now_ms, error)?
+}
+
+// Move a dead-lettered job back to ready with its attempt count
+// reset and last_error preserved. False, writing nothing, for any
+// other state or unknown id.
+pub fn Queue.requeue_dead(mut q: Queue, id: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let now_ms = q.observe_now(now_ms)
+    if now_ms >= std.u64.MAX { return false }
+    let held = q.begin()?
+    let result = try { q.requeue_dead_locked(id, now_ms)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+priv fn Queue.requeue_dead_locked(mut q: Queue, id: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let found = q.find(id)
     if found is .None { return false }
     if (found ?? q.jobs[0].clone()).state != DEAD { return false }
     q.append_locked(["R", "${id}", "${now_ms}"])?
-    let ok = q.mutate(id, READY, false, now_ms, "", true)
-    q.reset_attempts(id)
-    ok
+    // last_error is preserved: the failure history is exactly what
+    // an operator requeueing the job needs to keep seeing.
+    q.mutate(id, READY, 0, 0, false, now_ms, true, "", false, true)
+}
+
+// Permanently remove a dead-lettered job, writing a purge record
+// so the removal itself is durable and auditable in the log. False,
+// writing nothing, for any other state or unknown id. A retained
+// idempotency key for the job stays as a tombstone until forgotten.
+pub fn Queue.purge_dead(mut q: Queue, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let held = q.begin()?
+    let result = try { q.purge_dead_locked(id)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+priv fn Queue.purge_dead_locked(mut q: Queue, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found = q.find(id)
+    if found is .None { return false }
+    if (found ?? q.jobs[0].clone()).state != DEAD { return false }
+    q.append_locked(["P", "${id}"])?
+    let kept = Vec.new<Job>()
+    for j in q.jobs {
+        if j.id != id { kept.push(j.clone()) }
+    }
+    q.jobs = kept
+    true
+}
+
+// Purge every dead-lettered job; returns how many were removed.
+// Each purge is its own durable record, so a crash mid-purge leaves
+// a prefix purged and the rest still dead-lettered.
+pub fn Queue.purge_all_dead(mut q: Queue) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let held = q.begin()?
+    let result = try { q.purge_all_dead_locked()? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+priv fn Queue.purge_all_dead_locked(mut q: Queue) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dead_ids = Vec.new<u64>()
+    for j in q.jobs {
+        if j.state == DEAD { dead_ids.push(j.id) }
+    }
+    for id in dead_ids {
+        let _ = q.purge_dead_locked(id)?
+    }
+    dead_ids.len()
 }
 
 // ---------- inspection ----------
@@ -712,7 +2371,9 @@ pub fn Queue.pending_count(q: Queue) -> u64 {
 pub fn Queue.due_count(q: Queue, now_ms: u64) -> u64 {
     let n: u64 = 0
     for j in q.jobs {
-        if j.state == READY && j.run_at_ms <= now_ms { n = n + 1 }
+        let due = (j.state == READY && j.run_at_ms <= now_ms)
+            || (j.state == LEASED && j.lease_deadline_ms <= now_ms)
+        if due { n = n + 1 }
     }
     n
 }
@@ -727,23 +2388,49 @@ pub fn Queue.leased_count(q: Queue) -> u64 {
 
 // ---------- worker loop ----------
 
-// Drain up to `max_jobs` due jobs through `handler`. The handler returns
-// "" on success (the job is acked) or an error message (the job is failed
-// and retried / dead-lettered per its attempt budget).
-pub fn Queue.work(mut q: Queue, now_ms: u64, max_jobs: u64, handler: (Job) -> str) -> Stats needs { std.sys.Fs } fails { std.sys.IoError } {
+// Drain up to `max_jobs` due jobs through `handler`, leasing each
+// with the queue's lease timeout. The handler returns "" on success
+// (the job is acked under its fencing token) or an error message
+// (the job is failed and retried / dead-lettered per its attempt
+// budget). The per-operation lock is not held while the handler
+// runs; in single-owner mode the lifetime lock is. The handler is
+// synchronous and ack/fail use the same `now_ms`, so a handler that
+// conceptually runs past the lease deadline should drive
+// dequeue/ack itself with advancing times instead.
+pub fn Queue.work(mut q: Queue, now_ms: u64, max_jobs: u64, handler: (Job) -> str) -> Stats needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let now_ms = q.observe_now(now_ms)
     let stats = Stats { processed: 0, succeeded: 0, failed: 0, dead_lettered: 0 }
+    // Each job is processed at most once per call, even when its
+    // retry is already due at now_ms (zero backoff): one work() call
+    // must not burn a job's whole attempt budget in a tight loop.
+    let processed_ids = Vec.new<u64>()
     loop {
         if stats.processed >= max_jobs { break }
-        let next = q.dequeue(now_ms)?
+        let held = q.begin()?
+        let next = try { q.dequeue_locked(now_ms, 0, processed_ids)? } catch {
+            std.sys.IoError { kind, path } => {
+                Queue.end(move held)
+                fail std.sys.IoError { kind: kind, path: path }
+            },
+            std.Malformed { at } => {
+                Queue.end(move held)
+                fail std.Malformed { at: at }
+            },
+        }
+        Queue.end(move held)
         if next is .None { break }
         let job = next ?? q.jobs[0].clone()
+        processed_ids.push(job.id)
         stats.processed = stats.processed + 1
         let error = handler(job)
         if error.is_empty() {
-            let _ = q.ack(job.id)?
-            stats.succeeded = stats.succeeded + 1
+            if q.ack(job.id, job.lease_token, now_ms)? {
+                stats.succeeded = stats.succeeded + 1
+            } else {
+                stats.failed = stats.failed + 1
+            }
         } else {
-            let outcome = q.fail(job.id, now_ms, error)?
+            let outcome = q.fail(job.id, job.lease_token, now_ms, error)?
             stats.failed = stats.failed + 1
             if outcome is .DeadLettered { stats.dead_lettered = stats.dead_lettered + 1 }
         }
@@ -753,42 +2440,241 @@ pub fn Queue.work(mut q: Queue, now_ms: u64, max_jobs: u64, handler: (Job) -> st
 
 // ---------- compaction ----------
 
-// Rewrite the WAL as a snapshot of live jobs plus the id counter,
-// dropping acked jobs and superseded records.
-pub fn Queue.compact(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if q.path.is_empty() { q.compact_locked()?; return }
-    let lock = std.sys.Fs.lock_path(q.path)?
-    defer std.sys.Fs.Lock.release(move lock)
-    q.refresh_locked()?
-    q.compact_locked()?
+// Replace the WAL with a snapshot of live jobs (including any
+// outstanding lease token and deadline) plus the id and token
+// counters, dropping acked jobs and superseded records. The snapshot
+// is written as an atomic, flushed replacement under the lock, so a
+// crash mid-compaction leaves either the old log or the snapshot,
+// never a mixture. This is the one deliberate whole-file write;
+// ordinary operations only append. Compaction is the remedy for a
+// WAL at its size cap, so it is never refused for size: a snapshot
+// of a mostly-live set can exceed max_wal_bytes, in which case
+// reopening under that cap fails fast and the cap must be raised
+// (the snapshot is the minimal live state; nothing is lost).
+pub fn Queue.compact(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let held = q.begin()?
+    let result = try { q.compact_locked()? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
 }
 
-priv fn Queue.compact_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out = ""
-    out.push(record(["N", "${q.next_id}"]))
+priv fn Queue.compact_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let live = Vec.new<Job>()
+    let s_count: u64 = 0
+    let k_count: u64 = 0
+    for j in q.jobs {
+        if j.state != DONE { s_count = s_count + 1 }
+    }
+    for e in q.idem {
+        if q.idem_is_tombstone(e.clone()) { k_count = k_count + 1 }
+    }
+    let out = ""
+    let snap_body = ""
+    // The snapshot is a new log: its chain restarts at the genesis
+    // link, so a spliced pre-compaction suffix cannot validate.
+    let chain: u64 = 0
+    let (head, head_crc) = chained_record(
+        ["N", "${q.next_id}", "${q.next_token}", "${s_count + k_count}"], chain)
+    chain = head_crc
+    out.push(head)
     for j in q.jobs {
         if j.state != DONE {
             live.push(j.clone())
-            out.push(record([
+            let fields: Vec<str> = [
                 "S", "${j.id}", escape(j.kind), escape(j.payload),
                 "${j.attempts}", "${j.max_attempts}", "${j.run_at_ms}",
                 escape(j.last_error), "${j.state}",
-            ]))
+                "${j.lease_token}", "${j.lease_deadline_ms}",
+                escape(j.idempotency_key),
+            ]
+            snap_body.push(std.text.join(fields, "\t"))
+            snap_body.push("\n")
+            let (line, crc) = chained_record(fields, chain)
+            chain = crc
+            out.push(line)
         }
     }
+    // Done jobs are dropped, but their idempotency keys stay as
+    // tombstones so a producer retry after compaction still returns
+    // the original id instead of creating a duplicate job.
+    for e in q.idem {
+        if q.idem_is_tombstone(e.clone()) {
+            let fields: Vec<str> = [
+                "K", "${e.id}", escape(e.key), escape(e.kind),
+                escape(e.payload), "${e.max_attempts}",
+            ]
+            snap_body.push(std.text.join(fields, "\t"))
+            snap_body.push("\n")
+            let (line, crc) = chained_record(fields, chain)
+            chain = crc
+            out.push(line)
+        }
+    }
+    // Trailer: counts, counters, and a CRC over every S/K body, so a
+    // truncated or edited snapshot is corruption, never a smaller
+    // queue. write_durable replaces the WAL atomically (neighbour
+    // file, flush, rename, directory flush) under the lock the
+    // caller already holds, so a concurrent writer either compacts
+    // entirely before or entirely after this snapshot.
+    let (trailer, trailer_crc) = chained_record(
+        ["T", "${s_count}", "${k_count}", "${q.next_id}",
+         "${q.next_token}", "${crc32c(snap_body)}"], chain)
+    chain = trailer_crc
+    out.push(trailer)
     if !q.path.is_empty() {
-        // Atomic replace under the lock, so a crash mid-compaction
-        // leaves either the old log or the snapshot; durable queues
-        // also flush it to stable storage.
-        if q.durable {
+        let _written = try {
             std.sys.Fs.write_durable(q.path, std.bytes.of_str(out), std.os.SyncMode.Stable)?
-        } else {
-            std.sys.Fs.write_atomic(q.path, std.bytes.of_str(out))?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                // The rename may or may not have landed; only a
+                // reopen can tell which snapshot is authoritative.
+                q.poisoned = true
+                fail std.sys.IoError { kind: kind, path: path }
+            },
         }
     }
     q.log = out
     q.jobs = live
-    q.diverged = false
+    q.chain_prev = chain
+    q.seen_gen = 4
+    q.legacy_snapshot = false
+    q.snapshot_pending = 0
+    q.snapshot_s = 0
+    q.snapshot_k = 0
+    q.snapshot_body = ""
+    q.snapshot_trailer = false
+    q.apply_seen = s_count + k_count + 2
+    q.report_records = q.apply_seen
+    q.report_bytes_valid = q.log.len()
+    q.report_tail = .Clean
+    q.report_first_bad = 0
     if !q.path.is_empty() { q.refresh_stamp() }
+}
+
+// ---------- single-owner (exclusive) queue ----------
+
+// A queue plus the WAL file lock held for its whole lifetime. The
+// lock makes this value linear: it must be consumed by close(),
+// which releases the lock and returns the plain queue for ordinary
+// per-operation-locking use. While an ExclusiveQueue is alive, no
+// other library writer can open or mutate the WAL: on a real
+// filesystem it blocks, and where locks do not wait it fails with an
+// IoError. That is the single-writer mode; the default Queue modes
+// instead serialize writers one operation at a time.
+pub struct ExclusiveQueue {
+    q: Queue
+    lock: std.sys.Fs.Lock
+}
+
+pub fn ExclusiveQueue.close(move owner: ExclusiveQueue) -> Queue needs { std.sys.Fs } {
+    let q = move owner.q
+    let lock = move owner.lock
+    std.sys.Fs.Lock.release(move lock)
+    q.exclusive_held = false
+    q
+}
+
+pub fn ExclusiveQueue.enqueue(mut owner: ExclusiveQueue, kind: str, payload: str, max_attempts: u64, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.enqueue(kind, payload, max_attempts, now_ms)?
+}
+
+pub fn ExclusiveQueue.enqueue_at(mut owner: ExclusiveQueue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.enqueue_at(kind, payload, max_attempts, run_at_ms)?
+}
+
+pub fn ExclusiveQueue.enqueue_idempotent(mut owner: ExclusiveQueue, kind: str, payload: str, max_attempts: u64, now_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.enqueue_idempotent(kind, payload, max_attempts, now_ms, key)?
+}
+
+pub fn ExclusiveQueue.enqueue_at_idempotent(mut owner: ExclusiveQueue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.enqueue_at_idempotent(kind, payload, max_attempts, run_at_ms, key)?
+}
+
+pub fn ExclusiveQueue.forget_idempotency_key(mut owner: ExclusiveQueue, key: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.forget_idempotency_key(key)?
+}
+
+pub fn ExclusiveQueue.dequeue(mut owner: ExclusiveQueue, now_ms: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.dequeue(now_ms)?
+}
+
+pub fn ExclusiveQueue.dequeue_with_lease(mut owner: ExclusiveQueue, now_ms: u64, lease_timeout_ms: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.dequeue_with_lease(now_ms, lease_timeout_ms)?
+}
+
+pub fn ExclusiveQueue.ack(mut owner: ExclusiveQueue, id: u64, lease_token: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.ack(id, lease_token, now_ms)?
+}
+
+pub fn ExclusiveQueue.fail(mut owner: ExclusiveQueue, id: u64, lease_token: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.fail(id, lease_token, now_ms, error)?
+}
+
+pub fn ExclusiveQueue.extend_lease(mut owner: ExclusiveQueue, id: u64, lease_token: u64, now_ms: u64, extend_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.extend_lease(id, lease_token, now_ms, extend_ms)?
+}
+
+pub fn ExclusiveQueue.requeue_dead(mut owner: ExclusiveQueue, id: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.requeue_dead(id, now_ms)?
+}
+
+pub fn ExclusiveQueue.purge_dead(mut owner: ExclusiveQueue, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.purge_dead(id)?
+}
+
+pub fn ExclusiveQueue.purge_all_dead(mut owner: ExclusiveQueue) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.purge_all_dead()?
+}
+
+pub fn ExclusiveQueue.recover_expired_leases(mut owner: ExclusiveQueue, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.recover_expired_leases(now_ms)?
+}
+
+pub fn ExclusiveQueue.work(mut owner: ExclusiveQueue, now_ms: u64, max_jobs: u64, handler: (Job) -> str) -> Stats needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.work(now_ms, max_jobs, handler)?
+}
+
+pub fn ExclusiveQueue.compact(mut owner: ExclusiveQueue) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.compact()?
+}
+
+pub fn ExclusiveQueue.reload(mut owner: ExclusiveQueue) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.reload()?
+}
+
+pub fn ExclusiveQueue.dead_letters(owner: ExclusiveQueue) -> Vec<Job> {
+    owner.q.dead_letters()
+}
+
+pub fn ExclusiveQueue.pending_count(owner: ExclusiveQueue) -> u64 {
+    owner.q.pending_count()
+}
+
+pub fn ExclusiveQueue.due_count(owner: ExclusiveQueue, now_ms: u64) -> u64 {
+    owner.q.due_count(now_ms)
+}
+
+pub fn ExclusiveQueue.leased_count(owner: ExclusiveQueue) -> u64 {
+    owner.q.leased_count()
+}
+
+pub fn ExclusiveQueue.quarantined_bytes(owner: ExclusiveQueue) -> u64 {
+    owner.q.quarantined_bytes()
+}
+
+pub fn ExclusiveQueue.heartbeat(mut owner: ExclusiveQueue, id: u64, lease_token: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.heartbeat(id, lease_token, now_ms)?
+}
+
+pub fn ExclusiveQueue.nack(mut owner: ExclusiveQueue, id: u64, lease_token: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.nack(id, lease_token, now_ms, error)?
 }

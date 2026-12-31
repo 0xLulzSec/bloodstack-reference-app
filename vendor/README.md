@@ -14,7 +14,7 @@ the copied modules use, and the toolchain pin moved to the root
 | `bloodstack-i18n/` | `i18n.blood`, `gettext.blood` | example program, tests, locale files |
 | `bloodstack-queue/` | `queue.blood` | AMQP/Kafka/client/wire modules, example program, tests |
 | `blood-security/` | `security.blood`, `security2.blood`, `security3.blood`, `argon2.blood`, `primitives.blood` | example program, tests |
-| `bloodstack-otel/` | `traces.blood`, `export.blood`, `metrics.blood`, `logs.blood`, `propagation.blood` | example program, tests |
+| `bloodstack-otel/` | `traces.blood`, `export.blood`, `metrics.blood`, `logs.blood`, `propagation.blood`, `sanitize.blood` | example program, tests |
 | `bloodstack-orm/` | `query.blood` | schema/model/connection/SQLite modules, example program, tests |
 
 Notes on the selection:
@@ -25,6 +25,16 @@ Notes on the selection:
 - The ORM schema module references the connection type and its
   SQLite service, and the SQLite driver is C code behind FFI, so the
   query builder is the part that composes in pure Blood here.
+- Resynced 2026-12-31 (audit) from the current sibling package
+  checkouts: `bloodstack-template` 0.2.0→0.4.0 (contextual
+  escaping/safe_url), `bloodstack-queue` 0.3.0→0.4.0 (lease
+  fencing tokens; `drain_jobs` presents `job.lease_token`),
+  `bloodstack-otel` gains `sanitize.blood`, and auth/security/
+  i18n/orm modules are the current copies (no reverse drift).
+  Packages were still being fixed in parallel at sync time, so
+  this is the latest available snapshot, not a guarantee against
+  further drift — re-copy and re-run `blood test` after those
+  fixes land.
 - `bloodstack-auth/` and `blood-security/` are at 0.4.0: both carry
   the canonical v1 session/CSRF primitives (`primitives.blood` plus
   the session/CSRF sections of `auth.blood` / `security2.blood`), so
