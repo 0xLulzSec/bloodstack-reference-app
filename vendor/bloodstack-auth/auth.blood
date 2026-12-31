@@ -1,0 +1,2783 @@
+namespace bloodstack_auth
+
+// bloodstack-auth: OAuth 2.0 authorization-code + PKCE client core,
+// OpenID Connect discovery parsing and ID-token verification,
+// signed session cookies, and CSRF tokens, in pure Blood.
+//
+// Security posture:
+// - PKCE S256 only; the plain method is refused everywhere.
+// - state and nonce are 256-bit, compared in constant time, and the
+//   pending authorization request carries an expiry.
+// - JWT verification uses an alg allowlist (HS256, EdDSA, RS256,
+//   RS384, RS512, ES256, ES384, ES512). Tokens naming any other
+//   alg, including none, fail closed. RSA and ECDSA verification
+//   is pure Blood in crypto.blood, since std.crypto offers neither.
+// - Signatures and MACs are checked before claims are trusted, and
+//   every secret comparison goes through primitives.blood
+//   (the one SHA-256/HMAC/constant-time/random implementation).
+// - Endpoints and redirect URIs must be https, except loopback http
+//   for local development. Fragments and userinfo are refused.
+// - This package performs no network I/O. The caller sends the
+//   requests built here over HTTPS with certificate verification,
+//   stores pending state/nonce/verifier server-side for single use,
+//   and supplies the current time. Unaudited; review before use.
+
+// ---------- byte and encoding primitives ----------
+
+pub fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn str_of_bytes(bs: Vec<u8>) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    for b in bs { buf.push_byte(b) }
+    let r = try buf.to_str()
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid utf-8"),
+    }
+}
+
+const B64URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+pub fn b64url_encode(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        let b0 = bs[i].to_u64()
+        let has1 = i + 1 < bs.len()
+        let has2 = i + 2 < bs.len()
+        let b1 = if has1 { bs[i + 1].to_u64() } else { 0 }
+        let b2 = if has2 { bs[i + 2].to_u64() } else { 0 }
+        buf.push_byte(B64URL.byte(b0 >> 2))
+        buf.push_byte(B64URL.byte(((b0 & 3) << 4) | (b1 >> 4)))
+        if has1 { buf.push_byte(B64URL.byte(((b1 & 15) << 2) | (b2 >> 6))) }
+        if has2 { buf.push_byte(B64URL.byte(b2 & 63)) }
+        i = i + 3
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn b64_val(b: u8) -> i64 {
+    if b >= 65 && b <= 90 { (b - 65).to_i64() }
+    else if b >= 97 && b <= 122 { (b - 71).to_i64() }
+    else if b >= 48 && b <= 57 { (b + 4).to_i64() }
+    else if b == 45 { 62 }
+    else if b == 95 { 63 }
+    else { -1 }
+}
+
+// Strict base64url without padding. Rejects padding, foreign
+// characters, impossible lengths, and non-canonical encodings whose
+// trailing bits are not zero (checked by re-encoding).
+pub fn b64url_decode(s: str) -> Result<Vec<u8>, str> {
+    if s.is_empty() { return .Err("empty base64url") }
+    if s.len() % 4 == 1 { return .Err("invalid base64url length") }
+    let out = Vec.new<u8>()
+    let acc: u64 = 0
+    let nbits: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let v = b64_val(s.byte(i))
+        if v < 0 { return .Err("invalid base64url character") }
+        acc = (acc << 6) | v.to_u64()
+        nbits = nbits + 6
+        if nbits >= 8 {
+            nbits = nbits - 8
+            out.push(((acc >> nbits) & 255).to_u8())
+        }
+        i = i + 1
+    }
+    if b64url_encode(out) != s { return .Err("non-canonical base64url") }
+    .Ok(out)
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        || b == 45 || b == 46 || b == 95 || b == 126
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+priv fn encode_with(s: str, space_plus: bool) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if is_unreserved(b) {
+            buf.push_byte(b)
+        } else if b == 32 && space_plus {
+            buf.push_byte(43)
+        } else {
+            buf.push_byte(37)
+            buf.push_byte(hex_upper(b >> 4))
+            buf.push_byte(hex_upper(b & 15))
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// Percent-encoding for query values: only unreserved bytes pass
+// through, space becomes %20.
+pub fn percent_encode(s: str) -> str { encode_with(s, false) }
+
+// application/x-www-form-urlencoded encoding: space becomes +.
+pub fn form_encode(s: str) -> str { encode_with(s, true) }
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+pub fn percent_decode(s: str, plus_as_space: bool) -> Result<str, str> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 37 {
+            if i + 2 >= s.len() { return .Err("truncated percent escape") }
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi < 0 || lo < 0 { return .Err("invalid percent escape") }
+            out.push((hi * 16 + lo).to_u8())
+            i = i + 3
+        } else if b == 43 && plus_as_space {
+            out.push(32)
+            i = i + 1
+        } else {
+            out.push(b)
+            i = i + 1
+        }
+    }
+    str_of_bytes(out)
+}
+
+pub fn json_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { buf.push_str("\\\"") }
+        else if b == 92 { buf.push_str("\\\\") }
+        else if b == 8 { buf.push_str("\\b") }
+        else if b == 12 { buf.push_str("\\f") }
+        else if b == 10 { buf.push_str("\\n") }
+        else if b == 13 { buf.push_str("\\r") }
+        else if b == 9 { buf.push_str("\\t") }
+        else if b == 60 { buf.push_str("\\u003c") }
+        else if b == 62 { buf.push_str("\\u003e") }
+        else if b == 38 { buf.push_str("\\u0026") }
+        else if b < 32 {
+            buf.push_str("\\u00")
+            buf.push_byte(hex_upper(b >> 4))
+            buf.push_byte(hex_upper(b & 15))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// ---------- shared validation ----------
+
+priv fn has_control(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn has_space_or_control(s: str) -> bool {
+    s.contains(" ") || has_control(s)
+}
+
+// Returns "" when valid, else a reason. Only https is accepted,
+// plus http on loopback hosts for local development. Fragments,
+// userinfo, spaces, and controls are refused.
+priv fn secure_url_error(url: str, allow_query: bool) -> str {
+    if url.is_empty() { return "url is empty" }
+    if url.len() > 2048 { return "url is too long" }
+    if has_space_or_control(url) { return "url contains space or control" }
+    if url.contains("#") { return "url must not contain a fragment" }
+    if url.contains("\\") { return "url must not contain a backslash" }
+    if !allow_query && url.contains("?") { return "url must not contain a query" }
+    let scheme_end = (try url.find("://")).ok()
+    if scheme_end is .None { return "url has no scheme" }
+    let se = scheme_end ?? 0
+    let scheme = url[0..se]
+    if scheme != "https" && scheme != "http" { return "url scheme must be https" }
+    let rest = url[se + 3..url.len()]
+    if rest.is_empty() { return "url has no host" }
+    let auth_end = rest.len()
+    let slash = (try rest.find("/")).ok()
+    if slash is .Some(idx) && idx < auth_end { auth_end = idx }
+    let quest = (try rest.find("?")).ok()
+    if quest is .Some(idx) && idx < auth_end { auth_end = idx }
+    let authority = rest[0..auth_end]
+    if authority.is_empty() { return "url has no host" }
+    if authority.contains("@") { return "url must not contain userinfo" }
+    let host = authority.clone()
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok()
+        if close is .None { return "url host is malformed" }
+        let ci = close ?? 0
+        host = authority[0..ci + 1].clone()
+        // Bracketed host must be an IPv6 literal: hex digits,
+        // colons, and dots only, with at least one colon. Zone
+        // ids and embedded names are refused.
+        let inner = authority[1..ci].clone()
+        if !inner.contains(":") { return "url host is malformed" }
+        let bi: u64 = 0
+        loop {
+            if bi >= inner.len() { break }
+            let bb = inner.byte(bi)
+            let ok = (bb >= 48 && bb <= 57) || (bb >= 65 && bb <= 70)
+                || (bb >= 97 && bb <= 102) || bb == 58 || bb == 46
+            if !ok { return "url host is malformed" }
+            bi = bi + 1
+        }
+        let tail = authority[ci + 1..authority.len()]
+        if !tail.is_empty() {
+            if !tail.starts_with(":") { return "url authority is malformed" }
+            let port = tail[1..tail.len()]
+            if port.is_empty() || port.len() > 5 { return "url port is malformed" }
+            let pv = std.num.parse_u64(port) ?? 0
+            if pv == 0 || pv > 65535 || "${pv}" != port { return "url port is malformed" }
+        }
+    } else {
+        let colon = (try authority.find(":")).ok()
+        if colon is .Some(ci) {
+            host = authority[0..ci].clone()
+            let port = authority[ci + 1..authority.len()]
+            if port.is_empty() || port.len() > 5 { return "url port is malformed" }
+            let pv = std.num.parse_u64(port) ?? 0
+            if pv == 0 || pv > 65535 || "${pv}" != port { return "url port is malformed" }
+        }
+        if host.is_empty() { return "url has no host" }
+        let i: u64 = 0
+        loop {
+            if i >= host.len() { break }
+            let b = host.byte(i)
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45 || b == 46
+            if !ok { return "url host is malformed" }
+            i = i + 1
+        }
+        if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+            return "url host is malformed"
+        }
+        // Non-canonical numeric hosts (single integer, hex, short
+        // or leading-zero dotted forms) are read as IP addresses
+        // by many resolvers/fetchers; only a canonical dotted
+        // quad may be numeric.
+        let lower_host = std.text.ascii_lower_str(host)
+        if lower_host.starts_with("0x") { return "url host is malformed" }
+        let numeric = true
+        let ni: u64 = 0
+        loop {
+            if ni >= host.len() { break }
+            let nb = host.byte(ni)
+            if !((nb >= 48 && nb <= 57) || nb == 46) { numeric = false }
+            ni = ni + 1
+        }
+        if numeric {
+            let parts = host.split(".")
+            if parts.len() != 4 { return "url host is malformed" }
+            for part in parts {
+                if part.is_empty() || part.len() > 3
+                    || (part.len() > 1 && part.starts_with("0")) {
+                    return "url host is malformed"
+                }
+                let pv = std.num.parse_u64(part) ?? 256
+                if pv > 255 || "${pv}" != part { return "url host is malformed" }
+            }
+        }
+    }
+    if scheme == "http" {
+        let lower = std.text.ascii_lower_str(host)
+        let loopback = lower == "localhost" || lower.ends_with(".localhost")
+            || lower == "127.0.0.1" || lower == "[::1]"
+        if !loopback { return "http is allowed on loopback hosts only" }
+    }
+    ""
+}
+
+pub fn url_is_secure(url: str) -> bool {
+    secure_url_error(url, true).is_empty()
+}
+
+priv fn entropy_error(entropy: Vec<u8>, min_bytes: u64) -> str {
+    if entropy.len() < min_bytes { return "entropy is too short" }
+    if entropy.len() > 128 { return "entropy is too long" }
+    let all_same = true
+    let i: u64 = 1
+    loop {
+        if i >= entropy.len() { break }
+        if entropy[i] != entropy[0] { all_same = false }
+        i = i + 1
+    }
+    if all_same { return "entropy looks degenerate" }
+    ""
+}
+
+priv fn key_error(key: Vec<u8>) -> str {
+    if key.len() < 32 { return "key must be at least 32 bytes" }
+    if key.len() > 512 { return "key is too long" }
+    ""
+}
+
+priv fn now_error(now: i64) -> str {
+    if now <= 0 || now > 4102444800 { return "time is out of range" }
+    ""
+}
+
+priv fn ttl_error(ttl: i64, min_ttl: i64, max_ttl: i64) -> str {
+    if ttl < min_ttl || ttl > max_ttl { return "ttl is out of range" }
+    ""
+}
+
+priv fn token_charset_ok(s: str, min_len: u64, max_len: u64) -> bool {
+    if s.len() < min_len || s.len() > max_len { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if !is_unreserved(s.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// ---------- strict JSON object access ----------
+// Duplicate keys are refused, field types are checked exactly, and
+// trailing content after the document is refused. A field that is
+// present with the wrong type is an error, never a silent default.
+
+priv fn json_keys(json: str) -> Vec<str> {
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let keys = Vec.new<str>()
+    loop {
+        let f = (try cur.next_field()).ok() ?? .None
+        if f is .None { break }
+        let fld = match f { .Some(v) => v, .None => break }
+        let kn = (try fld.key_str()).ok() ?? ""
+        keys.push(kn)
+    }
+    keys
+}
+
+priv fn json_object_error(json: str, cap: u64) -> str {
+    if json.is_empty() { return "json is empty" }
+    if json.len() > cap { return "json is too large" }
+    let doc = (try std.json.Doc.parse(json)).ok()
+    if doc is .None { return "json is malformed" }
+    let d = match doc { .Some(v) => v, .None => return "json is malformed" }
+    if !(d.root().kind() is .Object) { return "json root must be an object" }
+    let keys = json_keys(json)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        let j = i + 1
+        loop {
+            if j >= keys.len() { break }
+            if keys[i] == keys[j] { return "json has a duplicate key" }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn json_str_field(json: str, keys: Vec<str>, key: str, required: bool) -> Result<Option<str>, str> {
+    if !keys.contains(key) {
+        if required { return .Err("json field is absent: ${key}") }
+        return .Ok(.None)
+    }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let v = (try cur.opt_str(key)).ok() ?? .None
+    if v is .None { return .Err("json field must be a string: ${key}") }
+    .Ok(v)
+}
+
+priv fn json_i64_field(json: str, keys: Vec<str>, key: str, required: bool) -> Result<Option<i64>, str> {
+    if !keys.contains(key) {
+        if required { return .Err("json field is absent: ${key}") }
+        return .Ok(.None)
+    }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let v = (try cur.opt_i64(key)).ok() ?? .None
+    if v is .None { return .Err("json field must be an integer: ${key}") }
+    .Ok(v)
+}
+
+priv fn json_bool_field(json: str, keys: Vec<str>, key: str) -> Result<Option<bool>, str> {
+    if !keys.contains(key) { return .Ok(.None) }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let v = (try cur.opt_bool(key)).ok() ?? .None
+    if v is .None { return .Err("json field must be a boolean: ${key}") }
+    .Ok(v)
+}
+
+priv fn json_str_array_field(json: str, keys: Vec<str>, key: str) -> Result<Option<Vec<str>>, str> {
+    if !keys.contains(key) { return .Ok(.None) }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let field = (try cur.opt_field(key)).ok() ?? .None
+    if field is .None { return .Err("json field is unreadable: ${key}") }
+    let arr = match field { .Some(v) => v, .None => cur }
+    let kind = (try arr.kind()).ok() ?? .Null
+    if !(kind is .Array) { return .Err("json field must be an array: ${key}") }
+    let out = Vec.new<str>()
+    loop {
+        let e = (try arr.next_elem()).ok() ?? .None
+        if e is .None { break }
+        let elem = match e { .Some(v) => v, .None => break }
+        let v = (try elem.as_str()).ok()
+        if v is .None { return .Err("json array must hold strings: ${key}") }
+        out.push(v ?? "")
+        if out.len() > 64 { return .Err("json array is too large: ${key}") }
+    }
+    .Ok(.Some(out))
+}
+
+priv fn req_str(json: str, keys: Vec<str>, key: str) -> Result<str, str> {
+    let r = json_str_field(json, keys, key, true)
+    match r {
+        .Ok(v) => .Ok(v ?? ""),
+        .Err(m) => .Err(m),
+    }
+}
+
+priv fn opt_str(json: str, keys: Vec<str>, key: str) -> Result<str, str> {
+    let r = json_str_field(json, keys, key, false)
+    match r {
+        .Ok(v) => .Ok(v ?? ""),
+        .Err(m) => .Err(m),
+    }
+}
+
+// ---------- OAuth 2.0 authorization code + PKCE ----------
+
+pub struct Client {
+    // The expected issuer this client is bound to. Required:
+    // begin_auth copies it into PendingAuth so a callback or code
+    // exchange for one provider can never be replayed at another
+    // (mix-up defence). client_from_discovery fills it from the
+    // pinned discovery document; manual clients set it explicitly.
+    pub issuer: str
+    // True when the provider advertises RFC 9207
+    // authorization_response_iss_parameter_supported: the callback
+    // must then carry iss, and parse_callback refuses its absence.
+    pub iss_required: bool
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub client_secret: str
+    pub scopes: Vec<str>
+    pub prompt: str
+    pub login_hint: str
+}
+
+pub fn Client.new(authorization_endpoint: str, token_endpoint: str, client_id: str, redirect_uri: str) -> Client {
+    Client {
+        issuer: "",
+        iss_required: false,
+        authorization_endpoint: authorization_endpoint.clone(),
+        token_endpoint: token_endpoint.clone(),
+        client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        client_secret: "",
+        scopes: Vec.new<str>(),
+        prompt: "",
+        login_hint: "",
+    }
+}
+
+priv fn scope_error(scopes: Vec<str>) -> str {
+    if scopes.len() > 32 { return "too many scopes" }
+    let i: u64 = 0
+    loop {
+        if i >= scopes.len() { break }
+        let s = scopes[i]
+        if s.is_empty() || s.len() > 128 { return "scope is malformed" }
+        let j: u64 = 0
+        loop {
+            if j >= s.len() { break }
+            let b = s.byte(j)
+            let ok = is_unreserved(b) || b == 58 || b == 47
+            if !ok { return "scope is malformed" }
+            j = j + 1
+        }
+        let k = i + 1
+        loop {
+            if k >= scopes.len() { break }
+            if scopes[k] == s { return "duplicate scope" }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn client_error(c: Client) -> str {
+    let e = secure_url_error(c.issuer, false)
+    if !e.is_empty() { return "issuer: ${e}" }
+    // No query on the authorization/token endpoints: begin_auth
+    // and the token request append their own parameters, and a
+    // baked-in query is parameter pollution whose winner depends
+    // on the provider's first/last-wins choice.
+    e = secure_url_error(c.authorization_endpoint, false)
+    if !e.is_empty() { return "authorization_endpoint: ${e}" }
+    e = secure_url_error(c.token_endpoint, false)
+    if !e.is_empty() { return "token_endpoint: ${e}" }
+    e = secure_url_error(c.redirect_uri, true)
+    if !e.is_empty() { return "redirect_uri: ${e}" }
+    if c.client_id.is_empty() || c.client_id.len() > 256 || has_space_or_control(c.client_id) {
+        return "client_id is malformed"
+    }
+    if c.client_secret.len() > 512 || has_control(c.client_secret) {
+        return "client_secret is malformed"
+    }
+    e = scope_error(c.scopes)
+    if !e.is_empty() { return e }
+    if !c.prompt.is_empty() {
+        for tok in c.prompt.split(" ") {
+            if tok != "none" && tok != "login" && tok != "consent" && tok != "select_account" {
+                return "prompt is malformed"
+            }
+        }
+        if c.prompt.contains("none") && c.prompt != "none" {
+            return "prompt none must stand alone"
+        }
+    }
+    if c.login_hint.len() > 254 || has_control(c.login_hint) {
+        return "login_hint is malformed"
+    }
+    ""
+}
+
+pub fn validate_client(c: Client) -> Result<(), str> {
+    let e = client_error(c)
+    if e.is_empty() { .Ok(()) } else { .Err(e) }
+}
+
+// A code verifier from caller-supplied entropy (32 to 96 bytes,
+// giving 43 to 128 characters). Use begin_auth_random in real code
+// so entropy comes from the operating system.
+pub fn code_verifier_from_entropy(entropy: Vec<u8>) -> Result<str, str> {
+    let e = entropy_error(entropy, 32)
+    if !e.is_empty() { return .Err(e) }
+    if entropy.len() > 96 { return .Err("entropy is too long") }
+    .Ok(b64url_encode(entropy))
+}
+
+pub fn verifier_is_valid(verifier: str) -> bool {
+    token_charset_ok(verifier, 43, 128)
+}
+
+pub fn pkce_challenge_s256(verifier: str) -> Result<str, str> {
+    if !verifier_is_valid(verifier) { return .Err("code verifier is malformed") }
+    .Ok(b64url_encode(sha256_digest(bytes_of(verifier))))
+}
+
+pub fn pkce_verify_s256(verifier: str, challenge: str) -> bool {
+    let r = pkce_challenge_s256(verifier)
+    match r {
+        .Ok(expected) => constant_time_eq_str(expected, challenge),
+        .Err(_) => false,
+    }
+}
+
+pub struct PendingAuth {
+    // Issuer, client, and redirect URI the request was begun for.
+    // parse_callback checks a presented RFC 9207 iss parameter
+    // against issuer, and token_request_pending refuses to exchange
+    // the code through any other client configuration.
+    pub issuer: str
+    pub iss_required: bool
+    pub client_id: str
+    pub redirect_uri: str
+    pub url: str
+    pub state: str
+    pub nonce: str
+    pub code_verifier: str
+    pub code_challenge: str
+    pub expires_at: i64
+}
+
+priv fn entropy_overlaps(a: Vec<u8>, b: Vec<u8>) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Builds the authorization URL and the pending request the caller
+// must store server-side (bound to the browser session), use once,
+// and discard after the callback or after expires_at. The verifier
+// never appears in the URL. Each entropy input needs at least
+// 32 bytes from a cryptographic random source.
+pub fn begin_auth(c: Client, state_entropy: Vec<u8>, nonce_entropy: Vec<u8>, verifier_entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<PendingAuth, str> {
+    let e = client_error(c)
+    if !e.is_empty() { return .Err(e) }
+    e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    e = ttl_error(ttl_seconds, 60, 3600)
+    if !e.is_empty() { return .Err(e) }
+    e = entropy_error(state_entropy, 32)
+    if !e.is_empty() { return .Err("state ${e}") }
+    e = entropy_error(nonce_entropy, 32)
+    if !e.is_empty() { return .Err("nonce ${e}") }
+    // State and nonce are published (authorization URL, ID token);
+    // the PKCE verifier must stay secret. Reusing the same entropy
+    // -- or one input that is a prefix of another -- would publish
+    // the verifier, so overlapping inputs are refused outright.
+    if entropy_overlaps(state_entropy, verifier_entropy)
+        || entropy_overlaps(nonce_entropy, verifier_entropy)
+        || entropy_overlaps(state_entropy, nonce_entropy) {
+        return .Err("entropy inputs must be independent")
+    }
+    let verifier_r = code_verifier_from_entropy(verifier_entropy)
+    let verifier = match verifier_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let challenge_r = pkce_challenge_s256(verifier)
+    let challenge = match challenge_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let state = b64url_encode(state_entropy)
+    let nonce = b64url_encode(nonce_entropy)
+    if !c.scopes.is_empty() && !c.scopes.contains("openid") {
+        return .Err("scopes must include openid for an OpenID Connect flow")
+    }
+    let scopes = Vec.new<str>()
+    if c.scopes.is_empty() {
+        scopes.push("openid")
+    } else {
+        for scope_name in c.scopes { scopes.push(scope_name.clone()) }
+    }
+    let scope = std.text.join(scopes, " ")
+    let url = c.authorization_endpoint.clone()
+    url.push(if url.contains("?") { "&" } else { "?" })
+    url.push("response_type=code")
+    url.push("&client_id=")
+    url.push(percent_encode(c.client_id))
+    url.push("&redirect_uri=")
+    url.push(percent_encode(c.redirect_uri))
+    url.push("&scope=")
+    url.push(percent_encode(scope))
+    url.push("&state=")
+    url.push(percent_encode(state))
+    url.push("&nonce=")
+    url.push(percent_encode(nonce))
+    url.push("&code_challenge=")
+    url.push(percent_encode(challenge))
+    url.push("&code_challenge_method=S256")
+    if !c.prompt.is_empty() {
+        url.push("&prompt=")
+        url.push(percent_encode(c.prompt))
+    }
+    if !c.login_hint.is_empty() {
+        url.push("&login_hint=")
+        url.push(percent_encode(c.login_hint))
+    }
+    .Ok(PendingAuth {
+        issuer: c.issuer.clone(),
+        iss_required: c.iss_required,
+        client_id: c.client_id.clone(),
+        redirect_uri: c.redirect_uri.clone(),
+        url: url,
+        state: state,
+        nonce: nonce,
+        code_verifier: verifier,
+        code_challenge: challenge,
+        expires_at: now + ttl_seconds,
+    })
+}
+
+pub fn begin_auth_random(c: Client, now: i64, ttl_seconds: i64) -> Result<PendingAuth, str> needs { std.sys.Random } fails { std.os.Errno } {
+    let state_entropy = secure_random_bytes(32)?
+    let nonce_entropy = secure_random_bytes(32)?
+    let verifier_entropy = secure_random_bytes(32)?
+    begin_auth(c, state_entropy, nonce_entropy, verifier_entropy, now, ttl_seconds)
+}
+
+pub struct Callback {
+    pub code: str
+    pub state: str
+}
+
+priv fn parse_params(query: str) -> Result<Map<str, str>, str> {
+    if query.len() > 8192 { return .Err("query is too large") }
+    let out = Map.new<str, str>()
+    if query.is_empty() { return .Ok(out) }
+    let pairs = query.split("&")
+    if pairs.len() > 32 { return .Err("too many query parameters") }
+    for pair in pairs {
+        if pair.is_empty() { return .Err("empty query parameter") }
+        let eq = (try pair.find("=")).ok()
+        let raw_key = if eq is .Some(idx) { pair[0..idx] } else { pair }
+        let raw_val = if eq is .Some(idx) { pair[idx + 1..pair.len()] } else { "" }
+        let key_r = percent_decode(raw_key, true)
+        let key = match key_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let val_r = percent_decode(raw_val, true)
+        let val = match val_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if key.is_empty() || key.len() > 64 || has_space_or_control(key) {
+            return .Err("query parameter name is malformed")
+        }
+        if out.contains(key) { return .Err("duplicate query parameter") }
+        out.insert(key, val)
+    }
+    .Ok(out)
+}
+
+// Validates the redirect callback against the stored pending
+// request: expiry first, then the state in constant time, then the
+// code shape. An error response from the provider becomes an Err
+// carrying only a sanitized error code. Accepts a full callback URL
+// or a bare query string; a code carried only in the fragment is
+// refused because the fragment is stripped before parsing.
+pub fn parse_callback(query_or_url: str, pending: PendingAuth, now: i64) -> Result<Callback, str> {
+    let e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    if pending.expires_at <= 0 || now > pending.expires_at {
+        return .Err("authorization request has expired")
+    }
+    if !token_charset_ok(pending.state, 32, 171) {
+        return .Err("pending state is malformed")
+    }
+    if query_or_url.contains(";") {
+        return .Err("callback query must not contain semicolons")
+    }
+    let query = query_or_url.clone()
+    let qmark = (try query.find("?")).ok()
+    if qmark is .Some(idx) {
+        query = query[idx + 1..query.len()].clone()
+    }
+    let hash = (try query.find("#")).ok()
+    if hash is .Some(idx) {
+        query = query[0..idx].clone()
+    }
+    let params_r = parse_params(query)
+    let params = match params_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    // RFC 9207: when the provider returns iss, it must be the
+    // issuer this pending request was begun for, in constant time.
+    // An iss presented against an unbound pending record (empty
+    // issuer, e.g. hand-constructed) is refused, never ignored.
+    let presented_iss = params.lookup("iss") ?? ""
+    if pending.iss_required && !params.contains("iss") {
+        return .Err("callback iss parameter is required for this issuer")
+    }
+    if params.contains("iss") {
+        if pending.issuer.is_empty()
+            || !constant_time_eq_str(presented_iss, pending.issuer) {
+            return .Err("callback issuer does not match the pending request")
+        }
+    }
+    if pending.issuer.is_empty() || pending.client_id.is_empty()
+        || pending.redirect_uri.is_empty() {
+        return .Err("pending request is not bound to an issuer")
+    }
+    let state = params.lookup("state") ?? ""
+    if state.is_empty() || !constant_time_eq_str(state, pending.state) {
+        return .Err("state does not match")
+    }
+    let err_code = params.lookup("error") ?? ""
+    if !err_code.is_empty() {
+        let safe = token_charset_ok(err_code, 1, 64)
+        if safe {
+            return .Err("authorization error: ${err_code}")
+        }
+        return .Err("authorization error")
+    }
+    let code = params.lookup("code") ?? ""
+    if code.is_empty() || code.len() > 2048 || has_space_or_control(code) {
+        return .Err("authorization code is malformed")
+    }
+    .Ok(Callback { code: code, state: state })
+}
+
+// parse_callback for a full callback URL: the URL must be
+// exactly the pending redirect_uri plus a query (or fragment),
+// so a callback delivered to a different route or origin is
+// refused even with a correct state.
+pub fn parse_callback_url(url: str, pending: PendingAuth, now: i64) -> Result<Callback, str> {
+    if pending.redirect_uri.is_empty() || !url.starts_with(pending.redirect_uri) {
+        return .Err("callback url does not match the pending redirect uri")
+    }
+    let rest = url[pending.redirect_uri.len()..url.len()].clone()
+    if !rest.is_empty() && !rest.starts_with("?") && !rest.starts_with("#") {
+        return .Err("callback url does not match the pending redirect uri")
+    }
+    parse_callback(url, pending, now)
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub content_type: str
+    pub body: str
+    pub authorization: str
+}
+
+priv fn client_auth(c: Client, body: str) -> (str, str) {
+    // Returns (body, authorization header value). A confidential
+    // client authenticates with HTTP Basic and keeps its secret out
+    // of the body; a public client identifies itself in the body.
+    if c.client_secret.is_empty() {
+        let b = body.clone()
+        b.push("&client_id=")
+        b.push(form_encode(c.client_id))
+        return (b, "")
+    }
+    let pair = "${form_encode(c.client_id)}:${form_encode(c.client_secret)}"
+    let basic = std.enc.base64_str(bytes_of(pair), .Standard)
+    (body.clone(), "Basic ${basic}")
+}
+
+priv fn form_request(url: str, c: Client, body: str) -> HttpRequest {
+    let auth = client_auth(c, body)
+    HttpRequest {
+        method: "POST",
+        url: url.clone(),
+        content_type: "application/x-www-form-urlencoded",
+        body: auth.0,
+        authorization: auth.1,
+    }
+}
+
+// The caller sends this request over HTTPS, without following
+// redirects, with a short timeout, and passes the response body to
+// parse_token_response. The code and verifier travel only in the
+// POST body, never in a URL.
+pub fn token_request(c: Client, code: str, code_verifier: str) -> Result<HttpRequest, str> {
+    let e = client_error(c)
+    if !e.is_empty() { return .Err(e) }
+    if code.is_empty() || code.len() > 2048 || has_space_or_control(code) {
+        return .Err("authorization code is malformed")
+    }
+    if !verifier_is_valid(code_verifier) {
+        return .Err("code verifier is malformed")
+    }
+    let body = "grant_type=authorization_code"
+    body.push("&code=")
+    body.push(form_encode(code))
+    body.push("&redirect_uri=")
+    body.push(form_encode(c.redirect_uri))
+    body.push("&code_verifier=")
+    body.push(form_encode(code_verifier))
+    .Ok(form_request(c.token_endpoint, c, body))
+}
+
+// Builds the code-exchange request only when the client
+// configuration is exactly the one the pending request was begun
+// with: same issuer, client_id, and redirect_uri. Exchanging a
+// code obtained from one provider at another provider's token
+// endpoint (mix-up) is refused here instead of relying on the
+// caller to keep configurations apart.
+pub fn token_request_pending(c: Client, pending: PendingAuth, code: str) -> Result<HttpRequest, str> {
+    if pending.issuer.is_empty()
+        || !constant_time_eq_str(c.issuer, pending.issuer)
+        || c.client_id != pending.client_id
+        || c.redirect_uri != pending.redirect_uri {
+        return .Err("client does not match the pending request issuer binding")
+    }
+    token_request(c, code, pending.code_verifier)
+}
+
+pub fn refresh_request(c: Client, refresh_token: str, scope: str) -> Result<HttpRequest, str> {
+    let e = client_error(c)
+    if !e.is_empty() { return .Err(e) }
+    if refresh_token.is_empty() || refresh_token.len() > 4096 || has_space_or_control(refresh_token) {
+        return .Err("refresh token is malformed")
+    }
+    let body = "grant_type=refresh_token"
+    body.push("&refresh_token=")
+    body.push(form_encode(refresh_token))
+    if !scope.is_empty() {
+        let scopes = scope.split(" ")
+        e = scope_error(scopes)
+        if !e.is_empty() { return .Err(e) }
+        body.push("&scope=")
+        body.push(form_encode(scope))
+    }
+    .Ok(form_request(c.token_endpoint, c, body))
+}
+
+pub fn revoke_request(revocation_endpoint: str, c: Client, token: str, token_type_hint: str) -> Result<HttpRequest, str> {
+    let e = secure_url_error(revocation_endpoint, false)
+    if !e.is_empty() { return .Err("revocation_endpoint: ${e}") }
+    e = client_error(c)
+    if !e.is_empty() { return .Err(e) }
+    if token.is_empty() || token.len() > 4096 || has_space_or_control(token) {
+        return .Err("token is malformed")
+    }
+    if token_type_hint != "" && token_type_hint != "access_token" && token_type_hint != "refresh_token" {
+        return .Err("token_type_hint is malformed")
+    }
+    let body = "token="
+    body.push(form_encode(token))
+    if !token_type_hint.is_empty() {
+        body.push("&token_type_hint=")
+        body.push(form_encode(token_type_hint))
+    }
+    .Ok(form_request(revocation_endpoint, c, body))
+}
+
+pub fn userinfo_request(userinfo_endpoint: str, access_token: str) -> Result<HttpRequest, str> {
+    let e = secure_url_error(userinfo_endpoint, false)
+    if !e.is_empty() { return .Err("userinfo_endpoint: ${e}") }
+    if access_token.is_empty() || access_token.len() > 4096 || has_space_or_control(access_token) {
+        return .Err("access token is malformed")
+    }
+    .Ok(HttpRequest {
+        method: "GET",
+        url: userinfo_endpoint.clone(),
+        content_type: "",
+        body: "",
+        authorization: "Bearer ${access_token}",
+    })
+}
+
+pub struct Tokens {
+    pub access_token: str
+    pub token_type: str
+    pub expires_in: i64
+    pub expires_at: i64
+    pub refresh_token: str
+    pub id_token: str
+    pub scope: str
+}
+
+pub fn parse_token_response(json: str, now: i64) -> Result<Tokens, str> {
+    parse_token_response_checked(json, now, false, Vec.new<str>())
+}
+
+// Token response with flow expectations: an OpenID Connect code
+// exchange must carry an id_token, and a returned scope must be
+// a subset of what was requested. An explicitly empty optional
+// token field is malformed, never read as "absent" (which for a
+// refresh response would silently keep or drop the old token).
+pub fn parse_token_response_checked(json: str, now: i64, expect_id_token: bool, requested_scopes: Vec<str>) -> Result<Tokens, str> {
+    let e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    e = json_object_error(json, 32768)
+    if !e.is_empty() { return .Err(e) }
+    let keys = json_keys(json)
+    let err_r = opt_str(json, keys, "error")
+    let err_code = match err_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !err_code.is_empty() {
+        if token_charset_ok(err_code, 1, 64) {
+            return .Err("token error: ${err_code}")
+        }
+        return .Err("token error")
+    }
+    let access_r = req_str(json, keys, "access_token")
+    let access_token = match access_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if access_token.is_empty() || access_token.len() > 4096 || has_space_or_control(access_token) {
+        return .Err("access_token is malformed")
+    }
+    let type_r = req_str(json, keys, "token_type")
+    let token_type = match type_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if std.text.ascii_lower_str(token_type) != "bearer" {
+        return .Err("token_type must be Bearer")
+    }
+    let exp_r = json_i64_field(json, keys, "expires_in", true)
+    let expires_in = match exp_r {
+        .Ok(v) => v ?? 0,
+        .Err(m) => return .Err(m),
+    }
+    if expires_in <= 0 || expires_in > 2592000 {
+        return .Err("expires_in is out of range")
+    }
+    let refresh_r = opt_str(json, keys, "refresh_token")
+    let refresh_token = match refresh_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if refresh_token.len() > 4096 || has_space_or_control(refresh_token)
+        || (keys.contains("refresh_token") && refresh_token.is_empty()) {
+        return .Err("refresh_token is malformed")
+    }
+    let id_r = opt_str(json, keys, "id_token")
+    let id_token = match id_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if id_token.len() > 16384 || has_space_or_control(id_token)
+        || (keys.contains("id_token") && id_token.is_empty()) {
+        return .Err("id_token is malformed")
+    }
+    if expect_id_token && id_token.is_empty() {
+        return .Err("id_token is required for this flow")
+    }
+    let scope_r = opt_str(json, keys, "scope")
+    let scope = match scope_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if scope.len() > 2048 || has_control(scope)
+        || (keys.contains("scope") && scope.is_empty()) {
+        return .Err("scope is malformed")
+    }
+    if !requested_scopes.is_empty() && !scope.is_empty() {
+        for granted in scope.split(" ") {
+            if granted.is_empty() || !requested_scopes.contains(granted) {
+                return .Err("granted scope exceeds the requested scope")
+            }
+        }
+    }
+    .Ok(Tokens {
+        access_token: access_token,
+        token_type: "Bearer",
+        expires_in: expires_in,
+        expires_at: now + expires_in,
+        refresh_token: refresh_token,
+        id_token: id_token,
+        scope: scope,
+    })
+}
+
+pub fn tokens_expired(t: Tokens, now: i64, skew_seconds: i64) -> bool {
+    if skew_seconds < 0 || skew_seconds > 300 { return true }
+    now + skew_seconds >= t.expires_at
+}
+
+// ---------- OpenID Connect discovery ----------
+
+
+// Host of an already secure_url_error-validated URL, lowercased,
+// without port or IPv6 brackets.
+priv fn discovery_host(url: str) -> str {
+    let scheme_end = (try url.find("://")).ok()
+    if scheme_end is .None { return "" }
+    let se = scheme_end ?? 0
+    let rest = url[se + 3..url.len()]
+    let auth_end = rest.len()
+    let slash = (try rest.find("/")).ok()
+    if slash is .Some(idx) && idx < auth_end { auth_end = idx }
+    let quest = (try rest.find("?")).ok()
+    if quest is .Some(idx) && idx < auth_end { auth_end = idx }
+    let authority = rest[0..auth_end].clone()
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok()
+        if close is .None { return "" }
+        let ci = close ?? 0
+        return std.text.ascii_lower_str(authority[1..ci].clone())
+    }
+    let colon = (try authority.find(":")).ok()
+    if colon is .Some(ci) {
+        return std.text.ascii_lower_str(authority[0..ci].clone())
+    }
+    std.text.ascii_lower_str(authority)
+}
+
+priv fn hex_value(s: str) -> u64 {
+    // Caller guarantees 1-4 lowercase hex digits, or returns a
+    // sentinel above every range checked below.
+    if s.is_empty() || s.len() > 4 { return 65536 }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let d: u64 = 0
+        if b >= 48 && b <= 57 { d = (b - 48).to_u64() }
+        else if b >= 97 && b <= 102 { d = (b - 87).to_u64() }
+        else { return 65536 }
+        v = v * 16 + d
+        i = i + 1
+    }
+    v
+}
+
+// Discovery documents and the issuer URL are fetched server-side,
+// so their hosts must be public: a document (or a tenant-supplied
+// issuer) pointing at loopback, private, link-local (cloud
+// metadata), CGNAT, multicast, or reserved addresses is an SSRF
+// vector and is refused here. Only literal hosts can be judged in
+// a parser; the fetching caller must still resolve DNS and refuse
+// private answers (rebinding) at fetch time. Redirect URIs and
+// WebAuthn origins keep the loopback development exception: the
+// browser, not this server, connects to those.
+priv fn public_discovery_host_error(url: str) -> str {
+    let host = discovery_host(url)
+    if host.is_empty() { return "url has no host" }
+    if host == "localhost" || host.ends_with(".localhost")
+        || host.ends_with(".local") || host.ends_with(".internal")
+        || host.ends_with(".home.arpa") {
+        return "discovery host must be a public host"
+    }
+    if host.contains(":") {
+        // IPv6 literal. Embedded IPv4 (mapped/compatible forms)
+        // and every non-global range are refused.
+        if host.contains(".") { return "discovery host must be a public host" }
+        let i: u64 = 0
+        loop {
+            if i >= host.len() { break }
+            let b = host.byte(i)
+            let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || b == 58
+            if !ok { return "url host is malformed" }
+            i = i + 1
+        }
+        if host.starts_with(":") { return "discovery host must be a public host" }
+        let parts = host.split(":")
+        let first = hex_value(parts[0])
+        if first >= 65536 { return "url host is malformed" }
+        if first >= 65152 && first <= 65215 { return "discovery host must be a public host" }
+        if first >= 64512 && first <= 65023 { return "discovery host must be a public host" }
+        if first >= 65280 { return "discovery host must be a public host" }
+        if first == 8193 && parts.len() > 1 && hex_value(parts[1]) == 3512 {
+            return "discovery host must be a public host"
+        }
+        return ""
+    }
+    // Non-canonical numeric forms some resolvers accept as IPv4
+    // (single integer, hex, short dotted) are refused outright.
+    if host.starts_with("0x") { return "discovery host must be a public host" }
+    let numeric = true
+    let i: u64 = 0
+    loop {
+        if i >= host.len() { break }
+        let b = host.byte(i)
+        if !((b >= 48 && b <= 57) || b == 46) { numeric = false }
+        i = i + 1
+    }
+    if !numeric { return "" }
+    let parts = host.split(".")
+    if parts.len() != 4 { return "discovery host must be a public host" }
+    let octets = Vec.new<u64>()
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return "discovery host must be a public host" }
+        if part.len() > 1 && part.starts_with("0") {
+            return "discovery host must be a public host"
+        }
+        let v = std.num.parse_u64(part) ?? 256
+        if v > 255 || "${v}" != part { return "discovery host must be a public host" }
+        octets.push(v)
+    }
+    let a = octets[0]
+    let b = octets[1]
+    if a == 0 || a == 10 || a == 127 || a >= 224 { return "discovery host must be a public host" }
+    if a == 169 && b == 254 { return "discovery host must be a public host" }
+    if a == 172 && b >= 16 && b <= 31 { return "discovery host must be a public host" }
+    if a == 192 && b == 168 { return "discovery host must be a public host" }
+    if a == 192 && b == 0 { return "discovery host must be a public host" }
+    if a == 198 && (b == 18 || b == 19 || b == 51) { return "discovery host must be a public host" }
+    if a == 203 && b == 0 { return "discovery host must be a public host" }
+    if a == 100 && b >= 64 && b <= 127 { return "discovery host must be a public host" }
+    ""
+}
+
+pub fn discovery_url(issuer: str) -> Result<str, str> {
+    let e = secure_url_error(issuer, false)
+    if !e.is_empty() { return .Err("issuer: ${e}") }
+    e = public_discovery_host_error(issuer)
+    if !e.is_empty() { return .Err("issuer: ${e}") }
+    let base = issuer.clone()
+    loop {
+        if !base.ends_with("/") { break }
+        base = base[0..base.len() - 1].clone()
+    }
+    .Ok("${base}/.well-known/openid-configuration")
+}
+
+pub struct Discovery {
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub jwks_uri: str
+    pub userinfo_endpoint: str
+    pub revocation_endpoint: str
+    pub end_session_endpoint: str
+    pub code_challenge_methods: Vec<str>
+    pub id_token_signing_algs: Vec<str>
+    pub scopes_supported: Vec<str>
+    pub token_endpoint_auth_methods: Vec<str>
+    pub subject_types_supported: Vec<str>
+    pub iss_parameter_supported: bool
+}
+
+priv fn discovery_endpoint(json: str, keys: Vec<str>, key: str, required: bool) -> Result<str, str> {
+    let r = if required { req_str(json, keys, key) } else { opt_str(json, keys, key) }
+    let v = match r {
+        .Ok(x) => x,
+        .Err(m) => return .Err(m),
+    }
+    if v.is_empty() {
+        if required { return .Err("${key} is empty") }
+        return .Ok("")
+    }
+    let e = secure_url_error(v, false)
+    if !e.is_empty() { return .Err("${key}: ${e}") }
+    e = public_discovery_host_error(v)
+    if !e.is_empty() { return .Err("${key}: ${e}") }
+    .Ok(v)
+}
+
+priv fn discovery_list(json: str, keys: Vec<str>, key: str) -> Result<Vec<str>, str> {
+    let r = json_str_array_field(json, keys, key)
+    match r {
+        .Ok(v) => .Ok(v ?? Vec.new<str>()),
+        .Err(m) => .Err(m),
+    }
+}
+
+// Parses a discovery document fetched by the caller from
+// discovery_url(expected_issuer) over HTTPS. The issuer inside the
+// document must match the expected issuer exactly, every endpoint
+// must be https (loopback http aside), and S256 PKCE must be
+// advertised. Cache the result per issuer and refetch on key
+// rotation signals from the provider, not per login.
+pub fn parse_discovery(json: str, expected_issuer: str) -> Result<Discovery, str> {
+    let e = secure_url_error(expected_issuer, false)
+    if !e.is_empty() { return .Err("expected issuer: ${e}") }
+    e = public_discovery_host_error(expected_issuer)
+    if !e.is_empty() { return .Err("expected issuer: ${e}") }
+    e = json_object_error(json, 65536)
+    if !e.is_empty() { return .Err(e) }
+    let keys = json_keys(json)
+    let issuer_r = req_str(json, keys, "issuer")
+    let issuer = match issuer_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if issuer != expected_issuer {
+        return .Err("discovery issuer does not match the expected issuer")
+    }
+    let auth_r = discovery_endpoint(json, keys, "authorization_endpoint", true)
+    let authorization_endpoint = match auth_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let token_r = discovery_endpoint(json, keys, "token_endpoint", true)
+    let token_endpoint = match token_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let jwks_r = discovery_endpoint(json, keys, "jwks_uri", true)
+    let jwks_uri = match jwks_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let userinfo_r = discovery_endpoint(json, keys, "userinfo_endpoint", false)
+    let userinfo_endpoint = match userinfo_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let revoke_r = discovery_endpoint(json, keys, "revocation_endpoint", false)
+    let revocation_endpoint = match revoke_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let end_r = discovery_endpoint(json, keys, "end_session_endpoint", false)
+    let end_session_endpoint = match end_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let methods_r = discovery_list(json, keys, "code_challenge_methods_supported")
+    let code_challenge_methods = match methods_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !code_challenge_methods.contains("S256") {
+        return .Err("provider does not advertise S256 PKCE")
+    }
+    let response_r = discovery_list(json, keys, "response_types_supported")
+    let response_types = match response_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !keys.contains("response_types_supported")
+        || !response_types.contains("code") {
+        return .Err("provider does not advertise the code response type")
+    }
+    let grant_r = discovery_list(json, keys, "grant_types_supported")
+    let grant_types = match grant_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if keys.contains("grant_types_supported") && !grant_types.contains("authorization_code") {
+        return .Err("provider does not advertise the authorization_code grant")
+    }
+    let algs_r = discovery_list(json, keys, "id_token_signing_alg_values_supported")
+    let id_token_signing_algs = match algs_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    // The provider must advertise at least one alg this package
+    // can verify, and never "none": discovering that only at
+    // token time invites a downgrade chosen under pressure.
+    let alg_usable = false
+    for alg in id_token_signing_algs {
+        if alg == "none" {
+            return .Err("provider advertises the none id_token alg")
+        }
+        if alg == "HS256" || alg == "EdDSA" || alg == "RS256"
+            || alg == "RS384" || alg == "RS512" || alg == "ES256"
+            || alg == "ES384" || alg == "ES512" {
+            alg_usable = true
+        }
+    }
+    if !alg_usable {
+        return .Err("provider advertises no id_token alg this package can verify")
+    }
+    let subject_r = discovery_list(json, keys, "subject_types_supported")
+    let subject_types_supported = match subject_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let iss_flag_r = json_bool_field(json, keys,
+        "authorization_response_iss_parameter_supported")
+    let iss_parameter_supported = match iss_flag_r {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err(m),
+    }
+    let scopes_r = discovery_list(json, keys, "scopes_supported")
+    let scopes_supported = match scopes_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let auth_methods_r = discovery_list(json, keys, "token_endpoint_auth_methods_supported")
+    let token_endpoint_auth_methods = match auth_methods_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    // OIDC Discovery default when the member is absent.
+    if !keys.contains("token_endpoint_auth_methods_supported") {
+        token_endpoint_auth_methods = ["client_secret_basic"]
+    }
+    .Ok(Discovery {
+        issuer: issuer,
+        authorization_endpoint: authorization_endpoint,
+        token_endpoint: token_endpoint,
+        jwks_uri: jwks_uri,
+        userinfo_endpoint: userinfo_endpoint,
+        revocation_endpoint: revocation_endpoint,
+        end_session_endpoint: end_session_endpoint,
+        code_challenge_methods: code_challenge_methods,
+        id_token_signing_algs: id_token_signing_algs,
+        scopes_supported: scopes_supported,
+        token_endpoint_auth_methods: token_endpoint_auth_methods,
+        subject_types_supported: subject_types_supported,
+        iss_parameter_supported: iss_parameter_supported,
+    })
+}
+
+pub fn client_from_discovery(d: Discovery, client_id: str, redirect_uri: str, client_secret: str, scopes: Vec<str>) -> Client {
+    let c = Client.new(d.authorization_endpoint, d.token_endpoint, client_id, redirect_uri)
+    c.issuer = d.issuer.clone()
+    c.iss_required = d.iss_parameter_supported
+    c.client_secret = client_secret.clone()
+    c.scopes = scopes.clone()
+    c
+}
+
+// ---------- JWT verification (HS256, EdDSA, RS256-family, ES256-family) ----------
+
+pub struct JwtHeader {
+    pub alg: str
+    pub typ: str
+    pub kid: str
+}
+
+pub struct Claims {
+    pub iss: str
+    pub sub: str
+    pub aud: Vec<str>
+    pub exp: i64
+    pub iat: i64
+    pub nbf: i64
+    pub auth_time: i64
+    pub nonce: str
+    pub azp: str
+    pub email: str
+    // True only when the provider asserted email_verified as the
+    // JSON boolean true. Absent or false means the email is an
+    // unverified claim and must not be used for account linking
+    // or recovery; a non-boolean value is refused outright.
+    pub email_verified: bool
+    pub name: str
+    pub raw: str
+}
+
+// Stable identity key for an account: sub is unique only within
+// an issuer, so accounts must be keyed by the pair, never sub
+// alone. Both halves are base64url so the separator is unambiguous.
+pub fn subject_key(claims: Claims) -> str {
+    "${b64url_encode(bytes_of(claims.iss))}.${b64url_encode(bytes_of(claims.sub))}"
+}
+
+pub struct UserInfo {
+    pub sub: str
+    pub email: str
+    pub email_verified: bool
+    pub name: str
+    pub raw: str
+}
+
+// Parses a userinfo response and requires its sub to be exactly
+// the ID-token subject: an access token for a different user must
+// never merge that user's profile into this session.
+pub fn parse_userinfo(json: str, expected_sub: str) -> Result<UserInfo, str> {
+    if expected_sub.is_empty() || expected_sub.len() > 255 {
+        return .Err("expected subject is malformed")
+    }
+    let e = json_object_error(json, 16384)
+    if !e.is_empty() { return .Err(e) }
+    let keys = json_keys(json)
+    let sub_r = req_str(json, keys, "sub")
+    let sub = match sub_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if sub.is_empty() || sub.len() > 255 || has_control(sub)
+        || has_bidi_or_invisible(sub) {
+        return .Err("userinfo subject is malformed")
+    }
+    if !constant_time_eq_str(sub, expected_sub) {
+        return .Err("userinfo subject does not match the id_token subject")
+    }
+    let email_r = opt_str(json, keys, "email")
+    let email = match email_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if email.len() > 320 { return .Err("userinfo email is malformed") }
+    e = email_shape_error(email)
+    if !e.is_empty() { return .Err(e) }
+    let verified_r = json_bool_field(json, keys, "email_verified")
+    let email_verified = match verified_r {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err(m),
+    }
+    if email_verified && email.is_empty() {
+        return .Err("userinfo email_verified without an email")
+    }
+    let name_r = opt_str(json, keys, "name")
+    let name = match name_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if name.len() > 255 || has_control(name) || has_bidi_or_invisible(name) {
+        return .Err("userinfo name is malformed")
+    }
+    .Ok(UserInfo {
+        sub: sub,
+        email: email,
+        email_verified: email_verified,
+        name: name,
+        raw: json.clone(),
+    })
+}
+
+priv struct JwtParts {
+    header: JwtHeader
+    payload_json: str
+    signing_input: str
+    signature: Vec<u8>
+}
+
+priv fn split_jwt(token: str) -> Result<JwtParts, str> {
+    if token.is_empty() || token.len() > 16384 || has_space_or_control(token) {
+        return .Err("token is malformed")
+    }
+    let parts = token.split(".")
+    if parts.len() != 3 { return .Err("token must have three parts") }
+    for part in parts {
+        if part.is_empty() { return .Err("token part is empty") }
+    }
+    let header_bytes_r = b64url_decode(parts[0])
+    let header_bytes = match header_bytes_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let payload_bytes_r = b64url_decode(parts[1])
+    let payload_bytes = match payload_bytes_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let signature_r = b64url_decode(parts[2])
+    let signature = match signature_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let header_json_r = str_of_bytes(header_bytes)
+    let header_json = match header_json_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let payload_json_r = str_of_bytes(payload_bytes)
+    let payload_json = match payload_json_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let e = json_object_error(header_json, 4096)
+    if !e.is_empty() { return .Err("token header: ${e}") }
+    let keys = json_keys(header_json)
+    let alg_r = req_str(header_json, keys, "alg")
+    let alg = match alg_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !token_charset_ok(alg, 1, 16) { return .Err("token alg is malformed") }
+    let typ_r = opt_str(header_json, keys, "typ")
+    let typ = match typ_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !typ.is_empty() && std.text.ascii_lower_str(typ) != "jwt" {
+        return .Err("token typ must be JWT")
+    }
+    let kid_r = opt_str(header_json, keys, "kid")
+    let kid = match kid_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if kid.len() > 128 || has_space_or_control(kid) { return .Err("token kid is malformed") }
+    if keys.contains("crit") { return .Err("token crit header is refused") }
+    // Headers that point at or embed key material, or compress
+    // the payload, are refused rather than ignored: a token
+    // forwarded to another verifier must not change meaning.
+    for dangerous in ["jku", "x5u", "jwk", "x5c", "zip"] {
+        if keys.contains(dangerous) {
+            return .Err("token ${dangerous} header is refused")
+        }
+    }
+    .Ok(JwtParts {
+        header: JwtHeader { alg: alg, typ: typ, kid: kid },
+        payload_json: payload_json,
+        signing_input: "${parts[0]}.${parts[1]}",
+        signature: signature,
+    })
+}
+
+// Reads the header without verifying anything. Use it only to pick
+// a key or log a kid; never trust it for an authorization decision.
+pub fn jwt_header(token: str) -> Result<JwtHeader, str> {
+    let r = split_jwt(token)
+    match r {
+        .Ok(parts) => .Ok(parts.header),
+        .Err(m) => .Err(m),
+    }
+}
+
+// Unicode bidi controls and invisible format characters in an
+// identity claim are a display-spoofing vector; refuse them in
+// sub/email/name. Byte-level UTF-8 sequence check.
+priv fn has_bidi_or_invisible(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i + 2 >= s.len() { break }
+        let a = s.byte(i)
+        let b = s.byte(i + 1)
+        let c = s.byte(i + 2)
+        if a == 0xe2 && b == 0x80 && c >= 0x8b && c <= 0x8f { return true }
+        if a == 0xe2 && b == 0x80 && c >= 0xaa && c <= 0xae { return true }
+        if a == 0xe2 && b == 0x81 && c >= 0xa6 && c <= 0xa9 { return true }
+        if a == 0xef && b == 0xbb && c == 0xbf { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn email_shape_error(email: str) -> str {
+    if email.is_empty() { return "" }
+    if has_space_or_control(email) || has_bidi_or_invisible(email) {
+        return "token email is malformed"
+    }
+    let parts = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty()
+        || parts[0].starts_with(".") || parts[0].ends_with(".")
+        || parts[0].contains("..") || !parts[1].contains(".")
+        || parts[1].starts_with(".") || parts[1].ends_with(".")
+        || parts[1].contains("..") {
+        return "token email is malformed"
+    }
+    ""
+}
+
+priv fn claims_from_payload(payload_json: str, issuer: str, audience: str, nonce: str, require_nonce: bool, require_sub: bool, now: i64, leeway: i64, max_lifetime: i64) -> Result<Claims, str> {
+    let e = json_object_error(payload_json, 16384)
+    if !e.is_empty() { return .Err("token payload: ${e}") }
+    let keys = json_keys(payload_json)
+    let iss_r = req_str(payload_json, keys, "iss")
+    let iss = match iss_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if iss != issuer { return .Err("token issuer does not match") }
+    let sub_r = if require_sub { req_str(payload_json, keys, "sub") } else { opt_str(payload_json, keys, "sub") }
+    let sub = match sub_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if require_sub && (sub.is_empty() || sub.len() > 255 || has_control(sub)) {
+        return .Err("token subject is malformed")
+    }
+    if sub.len() > 255 || has_control(sub) || has_bidi_or_invisible(sub) {
+        return .Err("token subject is malformed")
+    }
+    // aud: a string, or an array of strings.
+    if !keys.contains("aud") { return .Err("json field is absent: aud") }
+    let aud = Vec.new<str>()
+    let aud_str_r = json_str_field(payload_json, keys, "aud", false)
+    let aud_str: Option<str> = match aud_str_r {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if aud_str is .Some(single) {
+        aud.push(single)
+    } else {
+        let aud_arr_r = json_str_array_field(payload_json, keys, "aud")
+        let aud_arr = match aud_arr_r {
+            .Ok(v) => v ?? Vec.new<str>(),
+            .Err(m) => return .Err(m),
+        }
+        for entry in aud_arr { aud.push(entry.clone()) }
+    }
+    if aud.is_empty() || aud.len() > 16 { return .Err("token audience is malformed") }
+    let i: u64 = 0
+    loop {
+        if i >= aud.len() { break }
+        if aud[i].is_empty() || aud[i].len() > 255 || has_control(aud[i]) {
+            return .Err("token audience is malformed")
+        }
+        let j = i + 1
+        loop {
+            if j >= aud.len() { break }
+            if aud[j] == aud[i] { return .Err("token audience has a duplicate") }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if !aud.contains(audience) { return .Err("token audience does not match") }
+    let azp_r = opt_str(payload_json, keys, "azp")
+    let azp = match azp_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if aud.len() > 1 && azp != audience {
+        return .Err("token azp must match the audience")
+    }
+    if !azp.is_empty() && azp != audience {
+        return .Err("token azp does not match")
+    }
+    let exp_r = json_i64_field(payload_json, keys, "exp", true)
+    let exp = match exp_r {
+        .Ok(v) => v ?? 0,
+        .Err(m) => return .Err(m),
+    }
+    let iat_r = json_i64_field(payload_json, keys, "iat", true)
+    let iat = match iat_r {
+        .Ok(v) => v ?? 0,
+        .Err(m) => return .Err(m),
+    }
+    let nbf_r = json_i64_field(payload_json, keys, "nbf", false)
+    let nbf = match nbf_r {
+        .Ok(v) => v ?? 0,
+        .Err(m) => return .Err(m),
+    }
+    let auth_time_r = json_i64_field(payload_json, keys, "auth_time", false)
+    let auth_time = match auth_time_r {
+        .Ok(v) => v ?? 0,
+        .Err(m) => return .Err(m),
+    }
+    if exp <= 0 || iat <= 0 || nbf < 0 || auth_time < 0 {
+        return .Err("token times are malformed")
+    }
+    if exp <= iat { return .Err("token expiry must follow its issue time") }
+    if exp - iat > max_lifetime { return .Err("token lifetime is too long") }
+    if now > exp + leeway { return .Err("token has expired") }
+    if iat > now + leeway { return .Err("token was issued in the future") }
+    if nbf > 0 && now + leeway < nbf { return .Err("token is not yet valid") }
+    if auth_time > now + leeway || (auth_time > 0 && auth_time > exp) {
+        return .Err("token auth_time is malformed")
+    }
+    if nbf > 0 && nbf > exp { return .Err("token nbf follows its expiry") }
+    if auth_time > 0 && auth_time > iat + leeway {
+        return .Err("token auth_time follows its issue time")
+    }
+    let nonce_r = opt_str(payload_json, keys, "nonce")
+    let claim_nonce = match nonce_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if require_nonce {
+        if claim_nonce.is_empty() || !constant_time_eq_str(claim_nonce, nonce) {
+            return .Err("token nonce does not match")
+        }
+    }
+    let email_r = opt_str(payload_json, keys, "email")
+    let email = match email_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if email.len() > 320 || has_control(email) {
+        return .Err("token email is malformed")
+    }
+    e = email_shape_error(email)
+    if !e.is_empty() { return .Err(e) }
+    let verified_r = json_bool_field(payload_json, keys, "email_verified")
+    let email_verified = match verified_r {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err(m),
+    }
+    if email_verified && email.is_empty() {
+        return .Err("token email_verified without an email")
+    }
+    let name_r = opt_str(payload_json, keys, "name")
+    let name = match name_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if name.len() > 255 || has_control(name) || has_bidi_or_invisible(name) {
+        return .Err("token name is malformed")
+    }
+    .Ok(Claims {
+        iss: iss,
+        sub: sub,
+        aud: aud,
+        exp: exp,
+        iat: iat,
+        nbf: nbf,
+        auth_time: auth_time,
+        nonce: claim_nonce,
+        azp: azp,
+        email: email,
+        email_verified: email_verified,
+        name: name,
+        raw: payload_json.clone(),
+    })
+}
+
+priv fn verify_context_error(issuer: str, audience: str, nonce: str, require_nonce: bool, now: i64, leeway: i64) -> str {
+    let e = now_error(now)
+    if !e.is_empty() { return e }
+    if leeway < 0 || leeway > 300 { return "leeway is out of range" }
+    if issuer.is_empty() || issuer.len() > 2048 || has_space_or_control(issuer) {
+        return "expected issuer is malformed"
+    }
+    if audience.is_empty() || audience.len() > 255 || has_control(audience) {
+        return "expected audience is malformed"
+    }
+    if require_nonce && !token_charset_ok(nonce, 16, 256) {
+        return "expected nonce is malformed"
+    }
+    ""
+}
+
+priv fn hs256_signature_ok(parts: JwtParts, secret: Vec<u8>) -> bool {
+    if parts.signature.len() != 32 { return false }
+    let mac = hmac_sha256_digest(secret, bytes_of(parts.signing_input))
+    constant_time_eq(mac, parts.signature)
+}
+
+priv fn eddsa_signature_ok(parts: JwtParts, public_key: Vec<u8>) -> bool {
+    if public_key.len() != 32 || parts.signature.len() != 64 { return false }
+    if !ed25519_point_valid(public_key)
+        || !ed25519_signature_canonical(parts.signature) {
+        return false
+    }
+    let key: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        key[i] = public_key[i]
+        i = i + 1
+    }
+    std.crypto.ed25519_verify_bytes(key, bytes_of(parts.signing_input), parts.signature) is .Valid
+}
+
+// Verifies an HS256 ID token. The shared secret needs at least
+// 32 bytes and must be the provider-issued client secret or an
+// equally strong key, never a password. Issuer, audience, nonce,
+// expiry, issue time, and lifetime (at most 24 hours) are checked.
+pub fn verify_id_token_hs256(token: str, secret: Vec<u8>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let e = verify_context_error(issuer, audience, nonce, true, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    e = key_error(secret)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt(token)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if parts.header.alg != "HS256" {
+        return .Err("unsupported id_token alg ${parts.header.alg}: this verifier accepts HS256 only")
+    }
+    if !hs256_signature_ok(parts, secret) {
+        return .Err("token signature does not verify")
+    }
+    claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
+}
+
+// Verifies an ID token issued on refresh: no nonce is expected
+// (providers do not repeat it), but the subject must be exactly
+// the subject of the original sign-in, so a refresh can never
+// silently switch accounts.
+pub fn verify_refresh_id_token_hs256(token: str, secret: Vec<u8>, issuer: str, audience: str, expected_sub: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let e = verify_context_error(issuer, audience, "", false, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    if expected_sub.is_empty() || expected_sub.len() > 255 {
+        return .Err("expected subject is malformed")
+    }
+    e = key_error(secret)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt(token)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if parts.header.alg != "HS256" {
+        return .Err("unsupported id_token alg: this verifier accepts HS256 only")
+    }
+    if !hs256_signature_ok(parts, secret) {
+        return .Err("token signature does not verify")
+    }
+    let claims_r = claims_from_payload(parts.payload_json, issuer,
+        audience, "", false, true, now, leeway_seconds, 86400)
+    let claims = match claims_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !constant_time_eq_str(claims.sub, expected_sub) {
+        return .Err("refresh id_token subject does not match the original sign-in")
+    }
+    .Ok(claims)
+}
+
+pub fn verify_id_token_eddsa(token: str, public_key: Vec<u8>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let e = verify_context_error(issuer, audience, nonce, true, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    if public_key.len() != 32 { return .Err("Ed25519 public key must be 32 bytes") }
+    let parts_r = split_jwt(token)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if parts.header.alg != "EdDSA" {
+        return .Err("unsupported id_token alg ${parts.header.alg}: this verifier accepts EdDSA only")
+    }
+    if !eddsa_signature_ok(parts, public_key) {
+        return .Err("token signature does not verify")
+    }
+    claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
+}
+
+priv fn strip_leading_zeros(bs: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0
+    loop {
+        if i + 1 >= bs.len() { break }
+        if bs[i] != 0 { break }
+        i = i + 1
+    }
+    bytes_slice(bs, i, bs.len())
+}
+
+// Maps a JWS alg to (family, hash, curve); empty family = refused.
+priv fn jws_alg_info(alg: str) -> Vec<str> {
+    if alg == "RS256" { return ["RSA", "SHA-256", ""] }
+    if alg == "RS384" { return ["RSA", "SHA-384", ""] }
+    if alg == "RS512" { return ["RSA", "SHA-512", ""] }
+    if alg == "ES256" { return ["EC", "SHA-256", "P-256"] }
+    if alg == "ES384" { return ["EC", "SHA-384", "P-384"] }
+    if alg == "ES512" { return ["EC", "SHA-512", "P-521"] }
+    ["", "", ""]
+}
+
+// Verifies an RS256 ID token against an RSA public key (modulus
+// and exponent big-endian, 2048 to 4096 bits). This is the alg
+// most hosted providers use by default.
+pub fn verify_id_token_rs256(token: str, modulus: Vec<u8>, exponent: Vec<u8>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let e = verify_context_error(issuer, audience, nonce, true, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt(token)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if parts.header.alg != "RS256" {
+        return .Err("unsupported id_token alg ${parts.header.alg}: this verifier accepts RS256 only")
+    }
+    if !rsa_pkcs1_v15_verify(strip_leading_zeros(modulus), strip_leading_zeros(exponent), "SHA-256", bytes_of(parts.signing_input), parts.signature) {
+        return .Err("token signature does not verify")
+    }
+    claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
+}
+
+// Verifies an ES256 ID token against a P-256 public point (x and
+// y, 32 bytes each). The JWS signature is raw r||s.
+pub fn verify_id_token_es256(token: str, x: Vec<u8>, y: Vec<u8>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let e = verify_context_error(issuer, audience, nonce, true, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt(token)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if parts.header.alg != "ES256" {
+        return .Err("unsupported id_token alg ${parts.header.alg}: this verifier accepts ES256 only")
+    }
+    if !ecdsa_verify("P-256", x, y, "SHA-256", bytes_of(parts.signing_input), parts.signature) {
+        return .Err("token signature does not verify")
+    }
+    claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
+}
+
+// Verifies an HS256 JWT that is not an ID token (no nonce or
+// subject requirement, lifetime at most 7 days). Prefer the ID
+// token verifier for sign-in.
+pub fn verify_jwt_hs256(token: str, secret: Vec<u8>, issuer: str, audience: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let e = verify_context_error(issuer, audience, "", false, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    e = key_error(secret)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt(token)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if parts.header.alg != "HS256" {
+        return .Err("unsupported token alg ${parts.header.alg}: this verifier accepts HS256 only")
+    }
+    if !hs256_signature_ok(parts, secret) {
+        return .Err("token signature does not verify")
+    }
+    claims_from_payload(parts.payload_json, issuer, audience, "", false, false, now, leeway_seconds, 604800)
+}
+
+// Signs a payload as HS256. Intended for first-party tokens and
+// tests; a relying party never signs ID tokens.
+pub fn sign_jwt_hs256(payload_json: str, secret: Vec<u8>, kid: str) -> Result<str, str> {
+    let e = key_error(secret)
+    if !e.is_empty() { return .Err(e) }
+    e = json_object_error(payload_json, 16384)
+    if !e.is_empty() { return .Err(e) }
+    if kid.len() > 128 || has_control(kid) { return .Err("kid is malformed") }
+    let header = "{\"alg\":\"HS256\",\"typ\":\"JWT\""
+    if !kid.is_empty() {
+        header.push(",\"kid\":\"")
+        header.push(json_escape(kid))
+        header.push("\"")
+    }
+    header.push("}")
+    let input = "${b64url_encode(bytes_of(header))}.${b64url_encode(bytes_of(payload_json))}"
+    let mac = hmac_sha256_digest(secret, bytes_of(input))
+    .Ok("${input}.${b64url_encode(mac)}")
+}
+
+// ---------- JWKS ----------
+
+pub struct Jwk {
+    pub kid: str
+    pub kty: str
+    pub alg: str
+    pub key_use: str
+    pub crv: str
+    pub x: str
+    pub y: str
+    pub n: str
+    pub e: str
+    pub k: str
+}
+
+pub fn parse_jwks(json: str) -> Result<Vec<Jwk>, str> {
+    let e = json_object_error(json, 65536)
+    if !e.is_empty() { return .Err(e) }
+    let keys = json_keys(json)
+    if !keys.contains("keys") { return .Err("json field is absent: keys") }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let field = (try cur.opt_field("keys")).ok() ?? .None
+    if field is .None { return .Err("json field is unreadable: keys") }
+    let arr = match field { .Some(v) => v, .None => cur }
+    let kind = (try arr.kind()).ok() ?? .Null
+    if !(kind is .Array) { return .Err("json field must be an array: keys") }
+    let out = Vec.new<Jwk>()
+    loop {
+        let elem_opt = (try arr.next_elem()).ok() ?? .None
+        if elem_opt is .None { break }
+        let elem = match elem_opt { .Some(v) => v, .None => break }
+        let elem_kind = (try elem.kind()).ok() ?? .Null
+        if !(elem_kind is .Object) { return .Err("jwks entry must be an object") }
+        let raw = (try elem.raw()).ok()
+        if raw is .None { return .Err("jwks entry is unreadable") }
+        let raw_bytes = Vec.new<u8>()
+        for b in raw ?? [] { raw_bytes.push(b) }
+        let entry_json_r = str_of_bytes(raw_bytes)
+        let entry_json = match entry_json_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        e = json_object_error(entry_json, 8192)
+        if !e.is_empty() { return .Err("jwks entry: ${e}") }
+        let entry_keys = json_keys(entry_json)
+        let kty_r = req_str(entry_json, entry_keys, "kty")
+        let kty = match kty_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        // A JWKS document is public by design, so a symmetric
+        // (oct) key in it is known to every reader and anyone
+        // could forge HS256 tokens with it. Refuse the whole
+        // document; HS256 stays available only through
+        // verify_id_token_hs256 with a caller-held secret.
+        if kty == "oct" {
+            return .Err("jwks must not contain symmetric oct keys")
+        }
+        let kid_r = opt_str(entry_json, entry_keys, "kid")
+        let kid = match kid_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let alg_r = opt_str(entry_json, entry_keys, "alg")
+        let alg = match alg_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let use_r = opt_str(entry_json, entry_keys, "use")
+        let key_use = match use_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let crv_r = opt_str(entry_json, entry_keys, "crv")
+        let crv = match crv_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let x_r = opt_str(entry_json, entry_keys, "x")
+        let x = match x_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let y_r = opt_str(entry_json, entry_keys, "y")
+        let y = match y_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let n_r = opt_str(entry_json, entry_keys, "n")
+        let n = match n_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let e_r = opt_str(entry_json, entry_keys, "e")
+        let e_value = match e_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let k_r = opt_str(entry_json, entry_keys, "k")
+        let k = match k_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if kty.len() > 16 || kid.len() > 128 || alg.len() > 16 || key_use.len() > 16
+            || crv.len() > 32 || x.len() > 512 || y.len() > 512
+            || n.len() > 1024 || e_value.len() > 64 || k.len() > 512 {
+            return .Err("jwks entry field is too long")
+        }
+        if has_control(kty) || has_control(kid) || has_control(alg) {
+            return .Err("jwks entry is malformed")
+        }
+        // Semantic validation at ingest: a cached JWKS must hold
+        // only keys that could actually verify, of a type and
+        // shape this package supports. Certificate material
+        // (x5c/x5u) is refused rather than ignored, and key_ops,
+        // when present, must permit verification only.
+        if entry_keys.contains("x5c") || entry_keys.contains("x5u") {
+            return .Err("jwks certificate material is refused")
+        }
+        if entry_keys.contains("key_ops") {
+            let ops_r = json_str_array_field(entry_json, entry_keys, "key_ops")
+            let ops = match ops_r {
+                .Ok(v) => v ?? Vec.new<str>(),
+                .Err(m) => return .Err(m),
+            }
+            if ops.len() != 1 || ops[0] != "verify" {
+                return .Err("jwks key_ops must permit verify only")
+            }
+        }
+        if !key_use.is_empty() && key_use != "sig" {
+            return .Err("jwks key is not a signing key")
+        }
+        if kty == "OKP" {
+            if crv != "Ed25519" { return .Err("jwks OKP curve is refused") }
+            let x_dec = match b64url_decode(x) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("jwks OKP x is malformed"),
+            }
+            if !ed25519_point_valid(x_dec) {
+                return .Err("jwks OKP x is not a valid Ed25519 point")
+            }
+            if !alg.is_empty() && alg != "EdDSA" {
+                return .Err("jwks key alg does not match its type")
+            }
+        } else if kty == "EC" {
+            let coord: u64 = if crv == "P-256" { 32 }
+                else if crv == "P-384" { 48 }
+                else if crv == "P-521" { 66 } else { 0 }
+            if coord == 0 { return .Err("jwks EC curve is refused") }
+            let x_dec = match b64url_decode(x) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("jwks EC x is malformed"),
+            }
+            let y_dec = match b64url_decode(y) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("jwks EC y is malformed"),
+            }
+            if x_dec.len() != coord || y_dec.len() != coord
+                || !ec_public_key_valid(crv, x_dec, y_dec) {
+                return .Err("jwks EC point is malformed")
+            }
+            if !alg.is_empty() && jws_alg_info(alg)[2] != crv {
+                return .Err("jwks key alg does not match its curve")
+            }
+        } else if kty == "RSA" {
+            let n_dec = match b64url_decode(n) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("jwks RSA modulus is malformed"),
+            }
+            let e_dec = match b64url_decode(e_value) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("jwks RSA exponent is malformed"),
+            }
+            if n_dec.len() < 256 || n_dec.len() > 512 || n_dec[0] == 0
+                || n_dec[n_dec.len() - 1] & 1 == 0
+                || bytes_bit_len(n_dec) < 2048 {
+                return .Err("jwks RSA modulus is malformed")
+            }
+            if e_dec.is_empty() || e_dec.len() > 4 || e_dec[0] == 0
+                || e_dec[e_dec.len() - 1] & 1 == 0
+                || (e_dec.len() == 1 && e_dec[0] < 3) {
+                return .Err("jwks RSA exponent is malformed")
+            }
+            if !alg.is_empty() && jws_alg_info(alg)[0] != "RSA" {
+                return .Err("jwks key alg does not match its type")
+            }
+        } else {
+            return .Err("jwks key type is refused")
+        }
+        if !kid.is_empty() {
+            for existing in out {
+                if existing.kid == kid {
+                    return .Err("jwks has a duplicate kid")
+                }
+            }
+        }
+        out.push(Jwk {
+            kid: kid,
+            kty: kty,
+            alg: alg,
+            key_use: key_use,
+            crv: crv,
+            x: x,
+            y: y,
+            n: n,
+            e: e_value,
+            k: k,
+        })
+        if out.len() > 32 { return .Err("jwks has too many keys") }
+    }
+    if out.is_empty() { return .Err("jwks has no keys") }
+    .Ok(out)
+}
+
+// Verifies an ID token against a parsed JWKS. The token must name
+// a kid, exactly one key may carry it, and the key type must match
+// the alg: OKP Ed25519 for EdDSA, RSA for
+// RS256/RS384/RS512, EC with the matching curve for
+// ES256/ES384/ES512. The alg allowlist is fixed here, never taken
+// from the token beyond selecting among these verifiers, so an
+// RS256 token can never be checked as HMAC against the RSA modulus
+// or any other key-confusion variant.
+pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let e = verify_context_error(issuer, audience, nonce, true, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt(token)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let alg = parts.header.alg
+    let info = jws_alg_info(alg)
+    if alg == "HS256" {
+        return .Err("HS256 is refused for JWKS verification: a public JWKS must not carry symmetric keys")
+    }
+    if alg != "EdDSA" && info[0].is_empty() {
+        return .Err("unsupported id_token alg ${alg}")
+    }
+    if parts.header.kid.is_empty() {
+        return .Err("token kid is required for JWKS verification")
+    }
+    let found = Vec.new<u64>()
+    let ki: u64 = 0
+    loop {
+        if ki >= keys.len() { break }
+        if keys[ki].kid == parts.header.kid { found.push(ki) }
+        ki = ki + 1
+    }
+    if found.is_empty() { return .Err("no JWKS key matches the token kid") }
+    if found.len() > 1 { return .Err("JWKS has a duplicate kid") }
+    let key = keys[found[0]]
+    if !key.key_use.is_empty() && key.key_use != "sig" {
+        return .Err("JWKS key is not a signing key")
+    }
+    if !key.alg.is_empty() && key.alg != alg {
+        return .Err("JWKS key alg does not match the token alg")
+    }
+    let signing_input = bytes_of(parts.signing_input)
+    if alg == "EdDSA" {
+        if key.kty != "OKP" || key.crv != "Ed25519" {
+            return .Err("JWKS key type does not match EdDSA")
+        }
+        let public_r = b64url_decode(key.x)
+        let public_key = match public_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if !eddsa_signature_ok(parts, public_key) {
+            return .Err("token signature does not verify")
+        }
+    } else if info[0] == "RSA" {
+        if key.kty != "RSA" {
+            return .Err("JWKS key type does not match ${alg}")
+        }
+        let modulus_r = b64url_decode(key.n)
+        let modulus = match modulus_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let exponent_r = b64url_decode(key.e)
+        let exponent = match exponent_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if !rsa_pkcs1_v15_verify(strip_leading_zeros(modulus), strip_leading_zeros(exponent), info[1], signing_input, parts.signature) {
+            return .Err("token signature does not verify")
+        }
+    } else {
+        if key.kty != "EC" || key.crv != info[2] {
+            return .Err("JWKS key type does not match ${alg}")
+        }
+        let x_r = b64url_decode(key.x)
+        let x = match x_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let y_r = b64url_decode(key.y)
+        let y = match y_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if !ecdsa_verify(info[2], x, y, info[1], signing_input, parts.signature) {
+            return .Err("token signature does not verify")
+        }
+    }
+    claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
+}
+
+// ---------- canonical session + CSRF primitives (v1) ----------
+//
+// One wire format, shared byte for byte across the stack and pinned
+// by golden vectors in the test suite: a value minted by any
+// conforming implementation verifies in every other. The spec:
+//
+// Session value: v1.<base64url payload>.<base64url MAC>, where the
+// payload is six newline-separated fields
+//   1 / issued-at / expires-at / session-id /
+//   base64url(subject) / base64url(data)
+// and MAC = HMAC-SHA256(key, "bloodstack/session/v1\n" +
+// cookie-name + "\n" + payload-base64url). Binding the cookie name
+// stops a value minted for one cookie being replayed as another.
+// The payload is readable by the client; keep secrets out of data.
+//
+// CSRF token: v1.<expires-at>.<base64url random>.<base64url MAC>,
+// MAC = HMAC-SHA256(key, "bloodstack/csrf/v1\n" + session-id +
+// "\n" + expires-at + "\n" + random-base64url). Binding the session
+// id means rotating the session on sign-in invalidates every token
+// minted before it. Send the token in a form field or a custom
+// header, never in a URL.
+//
+// Keys are 32..512 bytes, entropy 32..64 bytes of operating-system
+// randomness, session TTL 60..2592000 seconds, CSRF TTL 60..86400
+// seconds. Base64url is strict (no padding, canonical trailing
+// bits), MACs are compared in constant time before any payload
+// field is trusted, and every parse failure fails closed. Rotate
+// the session id on sign-in and on privilege change.
+
+pub struct Session {
+    pub subject: str
+    pub session_id: str
+    pub data: str
+    pub issued_at: i64
+    pub expires_at: i64
+}
+
+priv fn session_mac(key: Vec<u8>, cookie_name: str, payload_b64: str) -> Vec<u8> {
+    let input = "bloodstack/session/v1\n${cookie_name}\n${payload_b64}"
+    hmac_sha256_digest(key, bytes_of(input))
+}
+
+pub fn create_session(key: Vec<u8>, cookie_name: str, subject: str, data: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
+    let e = key_error(key)
+    if !e.is_empty() { return .Err(e) }
+    e = cookie_name_error(cookie_name)
+    if !e.is_empty() { return .Err(e) }
+    e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    e = ttl_error(ttl_seconds, 60, 2592000)
+    if !e.is_empty() { return .Err(e) }
+    e = entropy_error(entropy, 32)
+    if !e.is_empty() { return .Err(e) }
+    if entropy.len() > 64 { return .Err("entropy is too long") }
+    if subject.is_empty() || subject.len() > 255 || has_control(subject) {
+        return .Err("session subject is malformed")
+    }
+    if data.len() > 2048 || has_control(data) {
+        return .Err("session data is malformed")
+    }
+    let session_id = b64url_encode(entropy)
+    let payload = "1\n${now}\n${now + ttl_seconds}\n${session_id}\n${b64url_encode(bytes_of(subject))}\n${b64url_encode(bytes_of(data))}"
+    let payload_b64 = b64url_encode(bytes_of(payload))
+    let mac = session_mac(key, cookie_name, payload_b64)
+    .Ok("v1.${payload_b64}.${b64url_encode(mac)}")
+}
+
+pub fn create_session_random(key: Vec<u8>, cookie_name: str, subject: str, data: str, now: i64, ttl_seconds: i64) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = secure_random_bytes(32)?
+    create_session(key, cookie_name, subject, data, entropy, now, ttl_seconds)
+}
+
+priv fn verify_session_with_key(key: Vec<u8>, cookie_name: str, value: str, now: i64) -> Result<Session, str> {
+    let e = key_error(key)
+    if !e.is_empty() { return .Err(e) }
+    e = cookie_name_error(cookie_name)
+    if !e.is_empty() { return .Err(e) }
+    e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    if value.is_empty() || value.len() > 4096 || has_space_or_control(value) {
+        return .Err("session cookie is malformed")
+    }
+    let parts = value.split(".")
+    if parts.len() != 3 || parts[0] != "v1" {
+        return .Err("session cookie is malformed")
+    }
+    let mac_r = b64url_decode(parts[2])
+    let mac = match mac_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if mac.len() != 32 { return .Err("session cookie is malformed") }
+    let expected = session_mac(key, cookie_name, parts[1])
+    if !constant_time_eq(expected, mac) {
+        return .Err("session cookie signature does not verify")
+    }
+    let payload_bytes_r = b64url_decode(parts[1])
+    let payload_bytes = match payload_bytes_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let payload_r = str_of_bytes(payload_bytes)
+    let payload = match payload_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let fields = payload.split("\n")
+    if fields.len() != 6 || fields[0] != "1" {
+        return .Err("session payload is malformed")
+    }
+    let issued_at = std.num.parse_i64(fields[1]) ?? 0
+    let expires_at = std.num.parse_i64(fields[2]) ?? 0
+    if "${issued_at}" != fields[1] || "${expires_at}" != fields[2] {
+        return .Err("session times are malformed")
+    }
+    let session_id = fields[3].clone()
+    if !token_charset_ok(session_id, 43, 86) {
+        return .Err("session id is malformed")
+    }
+    let subject_r = b64url_decode(fields[4])
+    let subject_bytes = match subject_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let subject_s_r = str_of_bytes(subject_bytes)
+    let subject = match subject_s_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let data = if fields[5].is_empty() {
+        ""
+    } else {
+        let data_r = b64url_decode(fields[5])
+        let data_bytes = match data_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let data_s_r = str_of_bytes(data_bytes)
+        match data_s_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+    }
+    if subject.is_empty() || subject.len() > 255 || has_control(subject) {
+        return .Err("session subject is malformed")
+    }
+    if data.len() > 2048 || has_control(data) {
+        return .Err("session data is malformed")
+    }
+    if issued_at <= 0 || expires_at <= issued_at || expires_at - issued_at > 2592000 {
+        return .Err("session times are malformed")
+    }
+    if issued_at > now + 60 { return .Err("session was issued in the future") }
+    if now >= expires_at { return .Err("session has expired") }
+    .Ok(Session {
+        subject: subject,
+        session_id: session_id,
+        data: data,
+        issued_at: issued_at,
+        expires_at: expires_at,
+    })
+}
+
+pub fn verify_session(key: Vec<u8>, cookie_name: str, value: str, now: i64) -> Result<Session, str> {
+    verify_session_with_key(key, cookie_name, value, now)
+}
+
+// Key rotation: create with the newest key, verify against the
+// current and previous keys. Every key is tried so timing does not
+// reveal which key matched.
+pub fn verify_session_keys(keys: Vec<Vec<u8>>, cookie_name: str, value: str, now: i64) -> Result<Session, str> {
+    if keys.is_empty() || keys.len() > 8 { return .Err("key list is malformed") }
+    let found: Option<Session> = .None
+    let last_error = "session cookie signature does not verify"
+    for key in keys {
+        let r = verify_session_with_key(key, cookie_name, value, now)
+        match r {
+            .Ok(session) => {
+                if found is .None { found = .Some(session) }
+            },
+            .Err(m) => { last_error = m },
+        }
+    }
+    match found {
+        .Some(session) => .Ok(session),
+        .None => .Err(last_error),
+    }
+}
+
+// Rotation with re-issue: verify against the key list (newest
+// first), then mint a fresh value under the newest key with a new
+// session id, preserving subject and data. Use on sign-in, on
+// privilege change, and to retire a previous key.
+pub fn rotate_session(keys: Vec<Vec<u8>>, cookie_name: str, value: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
+    let verified_r = verify_session_keys(keys, cookie_name, value, now)
+    let verified = match verified_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    create_session(keys[0], cookie_name, verified.subject, verified.data, entropy, now, ttl_seconds)
+}
+
+priv fn csrf_mac(key: Vec<u8>, session_id: str, expires_at: i64, random_b64: str) -> Vec<u8> {
+    let input = "bloodstack/csrf/v1\n${session_id}\n${expires_at}\n${random_b64}"
+    hmac_sha256_digest(key, bytes_of(input))
+}
+
+pub fn csrf_token(key: Vec<u8>, session_id: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
+    let e = key_error(key)
+    if !e.is_empty() { return .Err(e) }
+    e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    e = ttl_error(ttl_seconds, 60, 86400)
+    if !e.is_empty() { return .Err(e) }
+    e = entropy_error(entropy, 32)
+    if !e.is_empty() { return .Err(e) }
+    if entropy.len() > 64 { return .Err("entropy is too long") }
+    if !token_charset_ok(session_id, 16, 128) {
+        return .Err("session id is malformed")
+    }
+    let expires_at = now + ttl_seconds
+    let random_b64 = b64url_encode(entropy)
+    let mac = csrf_mac(key, session_id, expires_at, random_b64)
+    .Ok("v1.${expires_at}.${random_b64}.${b64url_encode(mac)}")
+}
+
+pub fn csrf_token_random(key: Vec<u8>, session_id: str, now: i64, ttl_seconds: i64) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = secure_random_bytes(32)?
+    csrf_token(key, session_id, entropy, now, ttl_seconds)
+}
+
+// Returns a plain bool so callers cannot build an error oracle.
+pub fn verify_csrf(key: Vec<u8>, session_id: str, token: str, now: i64) -> bool {
+    if !key_error(key).is_empty() { return false }
+    if !now_error(now).is_empty() { return false }
+    if !token_charset_ok(session_id, 16, 128) { return false }
+    if token.is_empty() || token.len() > 256 || has_space_or_control(token) { return false }
+    let parts = token.split(".")
+    if parts.len() != 4 || parts[0] != "v1" { return false }
+    let expires_at = std.num.parse_i64(parts[1]) ?? 0
+    if expires_at <= 0 || "${expires_at}" != parts[1] { return false }
+    if now >= expires_at { return false }
+    if expires_at - now > 86400 { return false }
+    let random_r = b64url_decode(parts[2])
+    let random_bytes = match random_r {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if random_bytes.len() < 32 || random_bytes.len() > 64 { return false }
+    let mac_r = b64url_decode(parts[3])
+    let mac = match mac_r {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if mac.len() != 32 { return false }
+    let expected = csrf_mac(key, session_id, expires_at, parts[2])
+    constant_time_eq(expected, mac)
+}
+
+// Double-submit check for APIs: the same random token arrives in a
+// cookie (Secure, SameSite=Lax or Strict, readable by script) and
+// in a custom header. Both sides need at least 43 token characters.
+pub fn verify_double_submit(cookie_token: str, header_token: str) -> bool {
+    if !token_charset_ok(cookie_token, 43, 256) { return false }
+    if !token_charset_ok(header_token, 43, 256) { return false }
+    constant_time_eq_str(cookie_token, header_token)
+}
+
+// ---------- cookie headers ----------
+
+priv fn cookie_name_error(name: str) -> str {
+    if name.is_empty() || name.len() > 64 { return "cookie name is malformed" }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 33 || b == 35 || b == 36
+            || b == 37 || b == 38 || b == 39 || b == 42 || b == 43
+            || b == 45 || b == 46 || b == 94 || b == 95 || b == 96
+            || b == 124 || b == 126
+        if !ok { return "cookie name is malformed" }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn cookie_value_error(value: str) -> str {
+    if value.len() > 4096 { return "cookie value is too long" }
+    let i: u64 = 0
+    loop {
+        if i >= value.len() { break }
+        let b = value.byte(i)
+        let ok = is_unreserved(b) || b == 37 || b == 61
+        if !ok { return "cookie value is malformed" }
+        i = i + 1
+    }
+    ""
+}
+
+pub struct CookieOptions {
+    pub path: str
+    pub domain: str
+    pub same_site: str
+    pub secure: bool
+    pub http_only: bool
+}
+
+pub fn CookieOptions.session_default() -> CookieOptions {
+    CookieOptions {
+        path: "/",
+        domain: "",
+        same_site: "Lax",
+        secure: true,
+        http_only: true,
+    }
+}
+
+priv fn cookie_options_error(name: str, options: CookieOptions) -> str {
+    if options.same_site != "Lax" && options.same_site != "Strict" && options.same_site != "None" {
+        return "SameSite must be Lax, Strict, or None"
+    }
+    if options.same_site == "None" && !options.secure {
+        return "SameSite=None requires Secure"
+    }
+    if options.path.is_empty() || options.path.len() > 256
+        || !options.path.starts_with("/") || has_space_or_control(options.path)
+        || !valid_header_value(options.path)
+        || options.path.contains(";") {
+        return "cookie path is malformed"
+    }
+    if options.domain.len() > 253 || has_space_or_control(options.domain)
+        || !valid_header_value(options.domain)
+        || options.domain.contains(";") || options.domain.starts_with(".") {
+        return "cookie domain is malformed"
+    }
+    if name.starts_with("__Host-") {
+        if !options.secure { return "__Host- cookies require Secure" }
+        if options.path != "/" { return "__Host- cookies require Path=/" }
+        if !options.domain.is_empty() { return "__Host- cookies must not set Domain" }
+    }
+    if name.starts_with("__Secure-") && !options.secure {
+        return "__Secure- cookies require Secure"
+    }
+    ""
+}
+
+pub fn cookie_header(name: str, value: str, max_age_seconds: i64, options: CookieOptions) -> Result<str, str> {
+    let e = cookie_name_error(name)
+    if !e.is_empty() { return .Err(e) }
+    e = cookie_value_error(value)
+    if !e.is_empty() { return .Err(e) }
+    e = cookie_options_error(name, options)
+    if !e.is_empty() { return .Err(e) }
+    if max_age_seconds < 0 || max_age_seconds > 2592000 {
+        return .Err("cookie Max-Age is out of range")
+    }
+    let out = "${name}=${value}; Path=${options.path}".clone()
+    if !options.domain.is_empty() {
+        out.push("; Domain=")
+        out.push(options.domain)
+    }
+    out.push("; Max-Age=")
+    out.push("${max_age_seconds}")
+    if max_age_seconds == 0 {
+        out.push("; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+    }
+    if options.http_only { out.push("; HttpOnly") }
+    if options.secure { out.push("; Secure") }
+    out.push("; SameSite=")
+    out.push(options.same_site)
+    .Ok(out)
+}
+
+// Session cookies are always Secure, HttpOnly, SameSite=Lax,
+// Path=/. Prefer a __Host- prefixed name such as __Host-session.
+pub fn session_cookie_header(name: str, value: str, max_age_seconds: i64) -> Result<str, str> {
+    if value.is_empty() { return .Err("session cookie value is empty") }
+    cookie_header(name, value, max_age_seconds, CookieOptions.session_default())
+}
+
+pub fn clear_session_cookie_header(name: str) -> Result<str, str> {
+    cookie_header(name, "", 0, CookieOptions.session_default())
+}
+
+// Reads one cookie from a Cookie request header. A repeated name
+// is refused: duplicates are a classic cookie-tossing signal.
+pub fn cookie_value(header: str, name: str) -> Result<Option<str>, str> {
+    let e = cookie_name_error(name)
+    if !e.is_empty() { return .Err(e) }
+    if header.len() > 8192 || has_control(header) || !valid_header_value(header.trim()) {
+        return .Err("cookie header is malformed")
+    }
+    let found: Option<str> = .None
+    if header.trim().is_empty() { return .Ok(.None) }
+    let pairs = header.split(";")
+    if pairs.len() > 64 { return .Err("too many cookies") }
+    for pair in pairs {
+        let trimmed = pair.trim()
+        if trimmed.is_empty() { continue }
+        let eq = (try trimmed.find("=")).ok()
+        if eq is .None { return .Err("cookie pair is malformed") }
+        let idx = eq ?? 0
+        let key = trimmed[0..idx].trim()
+        let val = trimmed[idx + 1..trimmed.len()].trim()
+        if key == name {
+            if found is .Some(_) { return .Err("duplicate cookie") }
+            e = cookie_value_error(val)
+            if !e.is_empty() { return .Err(e) }
+            found = .Some(val.clone())
+        }
+    }
+    .Ok(found)
+}
+
+// Exact Origin check for state-changing requests. The allowed
+// origin is a bare scheme://host[:port] with no path. An absent,
+// opaque ("null"), or multi-value Origin header never passes.
+pub fn origin_allowed(origin: str, allowed_origin: str) -> bool {
+    if origin.is_empty() || origin == "null" { return false }
+    if has_space_or_control(origin) || origin.contains(",") { return false }
+    if !secure_url_error(origin, false).is_empty() { return false }
+    let allowed = allowed_origin.clone()
+    loop {
+        if !allowed.ends_with("/") { break }
+        allowed = allowed[0..allowed.len() - 1].clone()
+    }
+    if !secure_url_error(allowed, false).is_empty() { return false }
+    // Neither side may carry a path.
+    let origin_rest = origin[((try origin.find("://")).ok() ?? 0) + 3..origin.len()]
+    if origin_rest.contains("/") { return false }
+    let allowed_rest = allowed[((try allowed.find("://")).ok() ?? 0) + 3..allowed.len()]
+    if allowed_rest.contains("/") { return false }
+    constant_time_eq_str(origin, allowed)
+}
+
+// Fetch Metadata check: same-origin and same-site requests, plus
+// browser-initiated navigations (none), pass; cross-site fails.
+pub fn fetch_site_allowed(value: str) -> bool {
+    value == "same-origin" || value == "same-site" || value == "none"
+}
+
+// ---------- random helpers ----------
+
+// At least 32 bytes of operating-system randomness, base64url
+// encoded. Smaller requests are raised to 32 bytes; larger are
+// capped at 64.
+pub fn random_token(nbytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let n = if nbytes < 32 { 32 } else if nbytes > 64 { 64 } else { nbytes }
+    let entropy = secure_random_bytes(n)?
+    b64url_encode(entropy)
+}
+
+pub fn new_state() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    random_token(32)?
+}
+
+pub fn new_nonce() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    random_token(32)?
+}
+
+pub fn new_code_verifier() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    random_token(32)?
+}
+
+pub fn new_session_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    random_token(32)?
+}

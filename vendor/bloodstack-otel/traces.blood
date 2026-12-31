@@ -1,0 +1,485 @@
+namespace bloodstack_otel
+
+// bloodstack-otel: OpenTelemetry-style observability in pure Blood Lang.
+//
+// Traces, metrics, and structured logs with OTLP/JSON payload builders and
+// W3C Trace Context + Baggage propagation. This package performs no I/O:
+// time is explicit (unix nanoseconds supplied by the caller), IDs come
+// from a seeded generator the caller seeds from real entropy, and the
+// caller POSTs the JSON payloads built here to its collector. That keeps
+// every behaviour deterministic and testable without clock, random, or
+// network capabilities.
+
+// ---------- attributes ----------
+
+// kind: 0 string, 1 int, 2 double, 3 bool
+pub struct Attr {
+    pub key: str
+    pub kind: u64
+    pub s: str
+    pub i: i64
+    pub f: f64
+    pub b: bool
+}
+
+pub fn attr_str(key: str, value: str) -> Attr {
+    Attr { key: key.clone(), kind: 0, s: value.clone(), i: 0, f: 0.0, b: false }
+}
+pub fn attr_int(key: str, value: i64) -> Attr {
+    Attr { key: key.clone(), kind: 1, s: "", i: value, f: 0.0, b: false }
+}
+pub fn attr_float(key: str, value: f64) -> Attr {
+    Attr { key: key.clone(), kind: 2, s: "", i: 0, f: value, b: false }
+}
+pub fn attr_bool(key: str, value: bool) -> Attr {
+    Attr { key: key.clone(), kind: 3, s: "", i: 0, f: 0.0, b: value }
+}
+
+// Canonical identity of an attribute set, used to key metric points.
+// Order-insensitive for the caller: attributes are sorted by key here
+// via repeated selection (sets are small).
+pub fn attrs_key(attrs: Vec<Attr>) -> str {
+    let used = Vec.new<bool>()
+    for _a in attrs { used.push(false) }
+    let out = ""
+    let n: u64 = 0
+    loop {
+        if n >= attrs.len() { break }
+        let best = attrs.len()
+        let i: u64 = 0
+        loop {
+            if i >= attrs.len() { break }
+            if !used[i] && (best >= attrs.len() || attrs[i].key < attrs[best].key) { best = i }
+            i = i + 1
+        }
+        used[best] = true
+        let a = attrs[best]
+        if a.kind == 1 { out.push("${a.key}=i:${a.i};") }
+        else if a.kind == 2 { out.push("${a.key}=f:${a.f};") }
+        else if a.kind == 3 { out.push("${a.key}=b:${a.b};") }
+        else { out.push("${a.key}=s:${a.s};") }
+        n = n + 1
+    }
+    out
+}
+
+pub fn upsert_attr(attrs: Vec<Attr>, attr: Attr) -> Vec<Attr> {
+    let out = Vec.new<Attr>()
+    let done = false
+    for a in attrs {
+        if a.key == attr.key {
+            if !done { out.push(attr.clone()); done = true }
+        } else { out.push(a.clone()) }
+    }
+    if !done { out.push(attr.clone()) }
+    out
+}
+
+pub fn find_attr(attrs: Vec<Attr>, key: str) -> Option<Attr> {
+    for a in attrs { if a.key == key { return .Some(a.clone()) } }
+    .None
+}
+
+// ---------- JSON primitives (shared by export + log formatting) ----------
+
+pub fn json_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let hexd = "0123456789abcdef"
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { buf.push_str("\\\"") }
+        else if b == 92 { buf.push_str("\\\\") }
+        else if b == 10 { buf.push_str("\\n") }
+        else if b == 13 { buf.push_str("\\r") }
+        else if b == 9 { buf.push_str("\\t") }
+        else if b == 8 { buf.push_str("\\b") }
+        else if b == 12 { buf.push_str("\\f") }
+        else if b < 32 {
+            buf.push_str("\\u00")
+            buf.push_byte(hexd.byte((b >> 4).to_u64()))
+            buf.push_byte(hexd.byte((b & 15).to_u64()))
+        } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn json_str(s: str) -> str { "\"${json_escape(s)}\"" }
+
+// JSON number for a double. Non-finite values use the protobuf-JSON
+// spellings OTLP collectors accept for double fields.
+pub fn json_f64(x: f64) -> str {
+    if x != x { return "\"NaN\"" }
+    if x > 1.7976931348623157e308 { return "\"Infinity\"" }
+    if x < 0.0 - 1.7976931348623157e308 { return "\"-Infinity\"" }
+    "${x}"
+}
+
+pub fn attr_json(a: Attr) -> str {
+    if a.kind == 1 {
+        return "{\"key\":${json_str(a.key)},\"value\":{\"intValue\":\"${a.i}\"}}"
+    }
+    if a.kind == 2 {
+        return "{\"key\":${json_str(a.key)},\"value\":{\"doubleValue\":${json_f64(a.f)}}}"
+    }
+    if a.kind == 3 {
+        return "{\"key\":${json_str(a.key)},\"value\":{\"boolValue\":${a.b}}}"
+    }
+    "{\"key\":${json_str(a.key)},\"value\":{\"stringValue\":${json_str(a.s)}}}"
+}
+
+pub fn attrs_json(attrs: Vec<Attr>) -> str {
+    let out = "["
+    let i: u64 = 0
+    loop {
+        if i >= attrs.len() { break }
+        if i > 0 { out.push(",") }
+        out.push(attr_json(attrs[i]))
+        i = i + 1
+    }
+    out.push("]")
+    out
+}
+
+// ---------- IDs ----------
+
+pub fn is_lower_hex(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn all_zero(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) != 48 { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn valid_trace_id(s: str) -> bool { s.len() == 32 && is_lower_hex(s) && !all_zero(s) }
+pub fn valid_span_id(s: str) -> bool { s.len() == 16 && is_lower_hex(s) && !all_zero(s) }
+
+// Seeded xorshift64* generator. Seed it from real entropy in production
+// (the seed is the caller's responsibility); a fixed seed makes tests
+// and replays deterministic. Never emits an all-zero ID.
+pub struct IdGenerator {
+    pub state: u64
+}
+
+pub fn IdGenerator.new(seed: u64) -> IdGenerator {
+    IdGenerator { state: if seed == 0 { 88172645463325252 } else { seed } }
+}
+
+@overflow(wrap)
+priv fn IdGenerator.next_u64(mut g: IdGenerator) -> u64 {
+    let x = g.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    g.state = x
+    x * 2685821657736338717
+}
+
+fn hex64(v: u64) -> str {
+    let hexd = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let shift: u64 = 60
+    loop {
+        buf.push_byte(hexd.byte((v >> shift) & 15))
+        if shift == 0 { break }
+        shift = shift - 4
+    }
+    buf.to_str() ?? "0000000000000000"
+}
+
+pub fn IdGenerator.next_span_id(mut g: IdGenerator) -> str {
+    let id = hex64(g.next_u64())
+    if all_zero(id) { "0000000000000001" } else { id }
+}
+
+pub fn IdGenerator.next_trace_id(mut g: IdGenerator) -> str {
+    let id = "${hex64(g.next_u64())}${hex64(g.next_u64())}"
+    if all_zero(id) { "00000000000000000000000000000001" } else { id }
+}
+
+// ---------- span context ----------
+
+pub struct SpanContext {
+    pub trace_id: str
+    pub span_id: str
+    pub sampled: bool
+    pub tracestate: str
+    pub remote: bool
+}
+
+pub fn SpanContext.invalid() -> SpanContext {
+    SpanContext { trace_id: "", span_id: "", sampled: false, tracestate: "", remote: false }
+}
+
+pub fn SpanContext.is_valid(c: SpanContext) -> bool {
+    valid_trace_id(c.trace_id) && valid_span_id(c.span_id)
+}
+
+pub fn SpanContext.traceparent(c: SpanContext) -> str {
+    let flags = if c.sampled { "01" } else { "00" }
+    "00-${c.trace_id}-${c.span_id}-${flags}"
+}
+
+// Strict W3C traceparent parsing: lowercase hex, version != ff, version
+// 00 has exactly four fields, IDs non-zero, flags two hex digits.
+// Future versions may carry extra fields, which are ignored per spec.
+pub fn parse_traceparent(s: str) -> Option<SpanContext> {
+    let parts = s.trim().split("-")
+    if parts.len() < 4 { return .None }
+    let version = parts[0]
+    if version.len() != 2 || !is_lower_hex(version) || version == "ff" { return .None }
+    if version == "00" && parts.len() != 4 { return .None }
+    if !valid_trace_id(parts[1]) || !valid_span_id(parts[2]) { return .None }
+    let flags = parts[3]
+    if flags.len() != 2 || !is_lower_hex(flags) { return .None }
+    let sampled = (hex_val(flags.byte(1)) & 1) == 1
+    .Some(SpanContext {
+        trace_id: parts[1].clone(), span_id: parts[2].clone(),
+        sampled: sampled, tracestate: "", remote: true,
+    })
+}
+
+pub fn hex_val(b: u8) -> u64 {
+    if b >= 48 && b <= 57 { (b - 48).to_u64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+    else { 0 }
+}
+
+// ---------- spans ----------
+
+// OTLP SpanKind values.
+pub fn kind_internal() -> u64 { 1 }
+pub fn kind_server() -> u64 { 2 }
+pub fn kind_client() -> u64 { 3 }
+pub fn kind_producer() -> u64 { 4 }
+pub fn kind_consumer() -> u64 { 5 }
+
+// OTLP StatusCode values.
+pub fn status_unset() -> u64 { 0 }
+pub fn status_ok() -> u64 { 1 }
+pub fn status_error() -> u64 { 2 }
+
+pub struct SpanEvent {
+    pub name: str
+    pub time_ns: u64
+    pub attrs: Vec<Attr>
+}
+
+pub struct SpanLink {
+    pub context: SpanContext
+    pub attrs: Vec<Attr>
+}
+
+pub struct Span {
+    pub name: str
+    pub context: SpanContext
+    pub parent_span_id: str
+    pub kind: u64
+    pub start_ns: u64
+    pub end_ns: u64
+    pub ended: bool
+    pub recording: bool
+    pub status_code: u64
+    pub status_message: str
+    pub attrs: Vec<Attr>
+    pub events: Vec<SpanEvent>
+    pub links: Vec<SpanLink>
+    pub dropped_attrs: u64
+    pub dropped_events: u64
+    pub dropped_links: u64
+}
+
+pub fn max_span_attrs() -> u64 { 128 }
+pub fn max_span_events() -> u64 { 128 }
+pub fn max_span_links() -> u64 { 128 }
+
+pub fn Span.set_attr(mut s: Span, attr: Attr) {
+    if !s.recording || s.ended { return }
+    let exists = find_attr(s.attrs, attr.key) is .Some(_)
+    if !exists && s.attrs.len() >= max_span_attrs() {
+        s.dropped_attrs = s.dropped_attrs + 1
+        return
+    }
+    s.attrs = upsert_attr(s.attrs, attr)
+}
+pub fn Span.set_str(mut s: Span, key: str, value: str) { s.set_attr(attr_str(key, value)) }
+pub fn Span.set_int(mut s: Span, key: str, value: i64) { s.set_attr(attr_int(key, value)) }
+pub fn Span.set_float(mut s: Span, key: str, value: f64) { s.set_attr(attr_float(key, value)) }
+pub fn Span.set_bool(mut s: Span, key: str, value: bool) { s.set_attr(attr_bool(key, value)) }
+
+pub fn Span.add_event(mut s: Span, name: str, time_ns: u64, attrs: Vec<Attr>) {
+    if !s.recording || s.ended { return }
+    if s.events.len() >= max_span_events() {
+        s.dropped_events = s.dropped_events + 1
+        return
+    }
+    s.events.push(SpanEvent { name: name.clone(), time_ns: time_ns, attrs: attrs.clone() })
+}
+
+pub fn Span.add_link(mut s: Span, context: SpanContext, attrs: Vec<Attr>) {
+    if !s.recording || s.ended || !context.is_valid() { return }
+    if s.links.len() >= max_span_links() {
+        s.dropped_links = s.dropped_links + 1
+        return
+    }
+    s.links.push(SpanLink { context: context.clone(), attrs: attrs.clone() })
+}
+
+pub fn Span.set_status(mut s: Span, code: u64, message: str) {
+    if s.ended { return }
+    // OK is final per the OTel API spec: later attempts cannot unset it.
+    if s.status_code == status_ok() && code != status_ok() { return }
+    s.status_code = code
+    s.status_message = if code == status_error() { message.clone() } else { "" }
+}
+
+// Records an exception event and marks the span as error.
+pub fn Span.record_error(mut s: Span, message: str, time_ns: u64) {
+    let attrs = Vec.new<Attr>()
+    attrs.push(attr_str("exception.message", message))
+    s.add_event("exception", time_ns, attrs)
+    s.set_status(status_error(), message)
+}
+
+// Ends the span. Idempotent: the second call returns false and keeps
+// the first end time. End is clamped to not precede start.
+pub fn Span.end(mut s: Span, end_ns: u64) -> bool {
+    if s.ended { return false }
+    s.end_ns = if end_ns < s.start_ns { s.start_ns } else { end_ns }
+    s.ended = true
+    true
+}
+
+pub fn Span.duration_ns(s: Span) -> u64 {
+    if !s.ended || s.end_ns < s.start_ns { 0 } else { s.end_ns - s.start_ns }
+}
+
+// ---------- tracer ----------
+
+pub struct Resource {
+    pub attrs: Vec<Attr>
+}
+
+pub fn Resource.new(service_name: str, service_version: str) -> Resource {
+    let attrs = Vec.new<Attr>()
+    attrs.push(attr_str("service.name", service_name))
+    if !service_version.is_empty() {
+        attrs.push(attr_str("service.version", service_version))
+    }
+    attrs.push(attr_str("telemetry.sdk.name", "bloodstack-otel"))
+    attrs.push(attr_str("telemetry.sdk.language", "blood"))
+    Resource { attrs: attrs }
+}
+
+pub fn Resource.with_attr(mut r: Resource, attr: Attr) {
+    r.attrs = upsert_attr(r.attrs, attr)
+}
+
+pub struct Scope {
+    pub name: str
+    pub version: str
+}
+
+pub struct Tracer {
+    pub resource: Resource
+    pub scope: Scope
+    pub ids: IdGenerator
+    pub sampler_permille: u64
+    pub finished: Vec<Span>
+    pub dropped: u64
+}
+
+// sampler_permille: 0..=1000 root-span sampling ratio (1000 = always).
+// Children follow the parent's sampled flag (parent-based sampling).
+pub fn Tracer.new(service_name: str, service_version: str, seed: u64, sampler_permille: u64) -> Tracer {
+    Tracer {
+        resource: Resource.new(service_name, service_version),
+        scope: Scope { name: "bloodstack-otel", version: "0.1.0" },
+        ids: IdGenerator.new(seed),
+        sampler_permille: if sampler_permille > 1000 { 1000 } else { sampler_permille },
+        finished: Vec.new<Span>(),
+        dropped: 0,
+    }
+}
+
+fn trace_permille(trace_id: str) -> u64 {
+    // First 32 bits of the trace ID scaled to 0..999, deterministic.
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 8 || i >= trace_id.len() { break }
+        v = (v << 4) | hex_val(trace_id.byte(i))
+        i = i + 1
+    }
+    (v % 1000)
+}
+
+pub fn Tracer.start_root(mut t: Tracer, name: str, kind: u64, start_ns: u64) -> Span {
+    let trace_id = t.ids.next_trace_id()
+    let sampled = trace_permille(trace_id) < t.sampler_permille
+    let ctx = SpanContext {
+        trace_id: trace_id, span_id: t.ids.next_span_id(),
+        sampled: sampled, tracestate: "", remote: false,
+    }
+    make_span(name, ctx, "", kind, start_ns, sampled)
+}
+
+pub fn Tracer.start_child(mut t: Tracer, parent: SpanContext, name: str, kind: u64, start_ns: u64) -> Span {
+    if !parent.is_valid() { return t.start_root(name, kind, start_ns) }
+    let ctx = SpanContext {
+        trace_id: parent.trace_id.clone(), span_id: t.ids.next_span_id(),
+        sampled: parent.sampled, tracestate: parent.tracestate.clone(), remote: false,
+    }
+    make_span(name, ctx, parent.span_id.clone(), kind, start_ns, parent.sampled)
+}
+
+fn make_span(name: str, ctx: SpanContext, parent_span_id: str, kind: u64, start_ns: u64, recording: bool) -> Span {
+    Span {
+        name: name.clone(), context: ctx.clone(), parent_span_id: parent_span_id.clone(),
+        kind: if kind >= 1 && kind <= 5 { kind } else { kind_internal() },
+        start_ns: start_ns, end_ns: 0, ended: false, recording: recording,
+        status_code: status_unset(), status_message: "",
+        attrs: Vec.new<Attr>(), events: Vec.new<SpanEvent>(), links: Vec.new<SpanLink>(),
+        dropped_attrs: 0, dropped_events: 0, dropped_links: 0,
+    }
+}
+
+// Ends (if needed) and queues a recording span for export. Non-sampled
+// spans are counted as dropped and never exported. Returns true when
+// the span was queued.
+pub fn Tracer.finish(mut t: Tracer, span: Span, end_ns: u64) -> bool {
+    let s = span.clone()
+    if !s.ended { let _ = s.end(end_ns) }
+    if !s.recording || !s.context.sampled {
+        t.dropped = t.dropped + 1
+        return false
+    }
+    t.finished.push(s)
+    true
+}
+
+pub fn Tracer.pending(t: Tracer) -> u64 { t.finished.len() }
+
+// Drains finished spans for one export batch.
+pub fn Tracer.drain(mut t: Tracer) -> Vec<Span> {
+    let out = t.finished.clone()
+    t.finished = Vec.new<Span>()
+    out
+}

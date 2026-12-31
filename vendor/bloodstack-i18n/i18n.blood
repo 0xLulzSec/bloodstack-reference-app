@@ -1,0 +1,1956 @@
+namespace bloodstack_i18n
+
+// bloodstack-i18n: internationalization in pure Blood.
+// Locale catalogs from JSON, fallback chains, plural categories,
+// interpolation, and number / date / currency formatting.
+
+pub struct Translator {
+    catalogs: Map<str, Map<str, str>>
+    gettext_catalogs: Map<str, PoCatalog>
+    default_locale: str
+    fallbacks: Vec<str>
+}
+
+pub fn Translator.new(default_locale: str) -> Translator {
+    Translator {
+        catalogs: Map.new<str, Map<str, str>>(),
+        gettext_catalogs: Map.new<str, PoCatalog>(),
+        default_locale: normalize_locale(default_locale),
+        fallbacks: Vec.new<str>(),
+    }
+}
+
+pub fn Translator.with_fallbacks(default_locale: str, fallbacks: Vec<str>) -> Translator {
+    let t = Translator.new(default_locale)
+    for f in fallbacks { t.add_fallback(f) }
+    t
+}
+
+pub fn Translator.set_default(mut t: Translator, locale: str) {
+    t.default_locale = normalize_locale(locale)
+}
+
+pub fn Translator.add_fallback(mut t: Translator, locale: str) {
+    let n = normalize_locale(locale)
+    if !n.is_empty() && !t.fallbacks.contains(n) { t.fallbacks.push(n) }
+}
+
+pub fn Translator.add_entry(mut t: Translator, locale: str, key: str, value: str) {
+    let loc = normalize_locale(locale)
+    let entries = t.catalogs.lookup(loc) ?? Map.new<str, str>()
+    entries.insert(key.clone(), value.clone())
+    t.catalogs.insert(loc, entries)
+}
+
+pub fn Translator.add_catalog(mut t: Translator, locale: str, entries: Map<str, str>) {
+    let loc = normalize_locale(locale)
+    let merged = t.catalogs.lookup(loc) ?? Map.new<str, str>()
+    entries.for_each({ k, v => merged.insert(k.clone(), v.clone()) })
+    t.catalogs.insert(loc, merged)
+}
+
+// Parse a JSON catalog and merge it into `locale`.
+// Returns how many entries the catalog held.
+pub fn Translator.add_json(mut t: Translator, locale: str, json: str) -> Result<u64, str> {
+    let parsed = parse_catalog(json)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let entries = match parsed { .Ok(v) => v, .Err(_) => Map.new<str, str>() }
+    let count = entries.len()
+    t.add_catalog(locale, entries)
+    .Ok(count)
+}
+
+pub fn Translator.locales(t: Translator) -> Vec<str> {
+    let out = Vec.new<str>()
+    t.catalogs.for_each({ k, _v => out.push(k.clone()) })
+    t.gettext_catalogs.for_each({ k, _v =>
+        if !out.contains(k) { out.push(k.clone()) }
+    })
+    out
+}
+
+pub fn Translator.chain(t: Translator, locale: str) -> Vec<str> {
+    fallback_chain(locale, t.default_locale, t.fallbacks)
+}
+
+// Exact catalog only, no chain walking.
+pub fn Translator.has_exact(t: Translator, locale: str, key: str) -> bool {
+    let entries = t.catalogs.lookup(normalize_locale(locale))
+    if entries is .None { return false }
+    (entries ?? Map.new<str, str>()).contains(key)
+}
+
+// True when any locale on the fallback chain holds `key`.
+pub fn Translator.has_key(t: Translator, locale: str, key: str) -> bool {
+    t.lookup(locale, key).is_some()
+}
+
+pub fn Translator.lookup(t: Translator, locale: str, key: str) -> Option<str> {
+    for loc in t.chain(locale) {
+        let entries = t.catalogs.lookup(loc)
+        if entries is .Some(map) {
+            let hit = map.lookup(key)
+            if hit is .Some(v) { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+// Translate, walking the fallback chain. A key found nowhere on the
+// chain comes back unchanged, so it stays visible in the UI.
+pub fn Translator.translate(t: Translator, locale: str, key: str) -> str {
+    t.lookup(locale, key) ?? key.clone()
+}
+
+pub fn Translator.translate_or(t: Translator, locale: str, key: str, fallback_text: str) -> str {
+    t.lookup(locale, key) ?? fallback_text.clone()
+}
+
+pub fn Translator.translate_with(t: Translator, locale: str, key: str, params: Map<str, str>) -> str {
+    interpolate(t.translate(locale, key), params)
+}
+
+// Short alias for translate_with.
+pub fn Translator.tr(t: Translator, locale: str, key: str, params: Map<str, str>) -> str {
+    t.translate_with(locale, key, params)
+}
+
+// Plural-aware translation. Catalog keys carry a category suffix:
+// "cart.items.one", "cart.items.other", and so on. The category is
+// picked from the requested locale's rules; lookup then walks the
+// chain trying "<key>.<category>", "<key>.other", then "<key>".
+// {count} is filled in automatically unless params already hold it.
+pub fn Translator.plural(t: Translator, locale: str, key: str, count: i64, params: Map<str, str>) -> str {
+    let category = plural_category(locale, count)
+    let text = t.lookup_plural(locale, key, category) ?? key.clone()
+    let filled = clone_params(params)
+    if !filled.contains("count") {
+        filled.insert("count", format_int(locale, count))
+    }
+    interpolate(text, filled)
+}
+
+fn Translator.lookup_plural(t: Translator, locale: str, key: str, category: str) -> Option<str> {
+    for loc in t.chain(locale) {
+        let entries = t.catalogs.lookup(loc)
+        if entries is .Some(map) {
+            let exact = map.lookup("${key}.${category}")
+            if exact is .Some(v) { return .Some(v.clone()) }
+            if category != "other" {
+                let other = map.lookup("${key}.other")
+                if other is .Some(v) { return .Some(v.clone()) }
+            }
+            let bare = map.lookup(key)
+            if bare is .Some(v) { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Translator.to_json(t: Translator, locale: str) -> Result<str, str> {
+    let entries = t.catalogs.lookup(normalize_locale(locale))
+    if entries is .None { return .Err("unknown locale: ${locale}") }
+    .Ok(catalog_to_json(entries ?? Map.new<str, str>()))
+}
+
+pub fn params() -> Map<str, str> { Map.new<str, str>() }
+
+fn clone_params(p: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    p.for_each({ k, v => out.insert(k.clone(), v.clone()) })
+    out
+}
+
+// ---------- locale tags ----------
+
+fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn ascii_upper(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 { buf.push_byte(b - 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+// "ID_id" -> "id-ID", "zh_hant_tw" -> "zh-Hant-TW", "EN" -> "en".
+pub fn normalize_locale(locale: str) -> str {
+    let cleaned = locale.trim().replace("_", "-")
+    if cleaned.is_empty() { return "".clone() }
+    let parts = cleaned.split("-")
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        let part = parts[i].trim()
+        if !part.is_empty() {
+            if i == 0 {
+                out.push(ascii_lower(part))
+            } else if part.len() == 2 {
+                out.push(ascii_upper(part))
+            } else if part.len() == 4 {
+                let low = ascii_lower(part)
+                let head = ascii_upper(low[0..1].clone())
+                let tail = low[1..low.len()].clone()
+                out.push("${head}${tail}")
+            } else {
+                out.push(ascii_lower(part))
+            }
+        }
+        i = i + 1
+    }
+    std.text.join(out, "-")
+}
+
+pub fn language_of(locale: str) -> str {
+    let n = normalize_locale(locale)
+    let parts = n.split("-")
+    if parts.is_empty() { return "".clone() }
+    parts[0].clone()
+}
+
+pub fn region_of(locale: str) -> str {
+    let n = normalize_locale(locale)
+    let parts = n.split("-")
+    let i: u64 = 1
+    loop {
+        if i >= parts.len() { break }
+        let part = parts[i]
+        if part.len() == 2 || part.len() == 3 { return part.clone() }
+        i = i + 1
+    }
+    "".clone()
+}
+
+fn push_unique(mut out: Vec<str>, value: str) {
+    if !value.is_empty() && !out.contains(value) { out.push(value.clone()) }
+}
+
+fn expand_into(mut out: Vec<str>, locale: str) {
+    let current = normalize_locale(locale)
+    loop {
+        if current.is_empty() { break }
+        push_unique(mut out, current)
+        let parts = current.split("-")
+        if parts.len() <= 1 { break }
+        let kept = Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i + 1 >= parts.len() { break }
+            kept.push(parts[i].clone())
+            i = i + 1
+        }
+        current = std.text.join(kept, "-")
+    }
+}
+
+// id-ID with default en-US and fallbacks [ms-MY] walks:
+// id-ID, id, ms-MY, ms, en-US, en.
+pub fn fallback_chain(locale: str, default_locale: str, fallbacks: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    expand_into(mut out, locale)
+    for f in fallbacks { expand_into(mut out, f) }
+    expand_into(mut out, default_locale)
+    out
+}
+
+// How well an available tag serves a wish: exact tag beats a tag
+// under the wish (id serves id-ID), which beats a wish under the tag
+// (id-ID wish, id catalog), which beats a shared language alone
+// (zh-Hant wish, zh-Hans catalog). 0 means no relation at all.
+fn match_quality(wish: str, candidate: str) -> u64 {
+    if wish == candidate { return 100 }
+    if candidate.starts_with("${wish}-") {
+        return 80 + wish.split("-").len()
+    }
+    if wish.starts_with("${candidate}-") {
+        return 60 + candidate.split("-").len()
+    }
+    if language_of(wish) == language_of(candidate) { return 10 }
+    0
+}
+
+fn best_match(wish: str, avail: Vec<str>, entries: Vec<(str, u64)>) -> str {
+    let best = "".clone()
+    let best_quality: u64 = 0
+    for a in avail {
+        if is_rejected(a, entries) { continue }
+        let quality = match_quality(wish, a)
+        if quality > best_quality {
+            best_quality = quality
+            best = a.clone()
+        }
+    }
+    best
+}
+
+// Pick the best available locale for an ordered wish list.
+// Exact tag wins, then the closest related tag, then the default.
+pub fn negotiate(requested: Vec<str>, available: Vec<str>, default_locale: str) -> str {
+    let avail = Vec.new<str>()
+    for a in available { push_unique(mut avail, normalize_locale(a)) }
+    let no_entries = Vec.new<(str, u64)>()
+    for wish in requested {
+        let w = normalize_locale(wish)
+        if w == "*" || w.is_empty() { continue }
+        let hit = best_match(w, avail, no_entries)
+        if !hit.is_empty() { return hit }
+    }
+    normalize_locale(default_locale)
+}
+
+// A language range covers a candidate when it is "*", the candidate
+// itself, or a subtag prefix of it: "en" covers "en-US", while
+// "en-US" covers neither "en" nor "en-GB".
+fn range_covers(range: str, candidate: str) -> bool {
+    range == "*" || range == candidate || candidate.starts_with("${range}-")
+}
+
+fn range_specificity(range: str) -> u64 {
+    if range == "*" { 0 } else { range.split("-").len() }
+}
+
+// The most specific range covering a candidate decides its weight,
+// so "en-US;q=0, en;q=0.8" rejects en-US yet accepts en-GB, and
+// "id;q=0, id-ID;q=0.9" accepts id-ID yet rejects every other id
+// tag. Among equally specific ranges the lowest weight wins, so an
+// explicit q=0 is never overridden by a duplicate. Returns the
+// weight in thousandths, or -1 when no range covers the candidate.
+fn effective_q_milli(candidate: str, entries: Vec<(str, u64)>) -> i64 {
+    let best_specificity: i64 = -1
+    let best_q: i64 = -1
+    for entry in entries {
+        if !range_covers(entry.0, candidate) { continue }
+        let specificity = range_specificity(entry.0).to_i64()
+        let q = entry.1.to_i64()
+        if specificity > best_specificity ||
+            (specificity == best_specificity && (best_q < 0 || q < best_q)) {
+            best_specificity = specificity
+            best_q = q
+        }
+    }
+    best_q
+}
+
+fn is_rejected(candidate: str, entries: Vec<(str, u64)>) -> bool {
+    effective_q_milli(candidate, entries) == 0
+}
+
+// Strict qvalue: "0", "0.5", "0.125", "1", "1.000". Anything else
+// ("2", "-0.5", ".5", "0.1234", "1.001", "abc") is malformed and
+// the whole entry is skipped, never treated as weight 1.
+fn parse_q_milli(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t == "0" { return .Some(0) }
+    if t == "1" { return .Some(1000) }
+    if t.len() < 3 || t.len() > 5 { return .None }
+    let head = t.byte(0)
+    if (head != 48 && head != 49) || t.byte(1) != 46 { return .None }
+    let value: u64 = if head == 49 { 1000 } else { 0 }
+    let scale: u64 = 100
+    let i: u64 = 2
+    loop {
+        if i >= t.len() { break }
+        let b = t.byte(i)
+        if b < 48 || b > 57 { return .None }
+        if head == 49 && b != 48 { return .None }
+        value = value + (b - 48).to_u64() * scale
+        scale = scale / 10
+        i = i + 1
+    }
+    .Some(value)
+}
+
+fn valid_language_tag(tag: str) -> bool {
+    if tag == "*" { return true }
+    if tag.is_empty() || tag.len() > 35 { return false }
+    for part in tag.split("-") {
+        if part.is_empty() || part.len() > 8 { return false }
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            let b = part.byte(i)
+            let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) ||
+                (b >= 48 && b <= 57)
+            if !ok { return false }
+            i = i + 1
+        }
+    }
+    // The primary subtag is alphabetic (or the single letter "x").
+    let first = tag.split("-")[0]
+    let i: u64 = 0
+    loop {
+        if i >= first.len() { break }
+        let b = first.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90)) { return false }
+        i = i + 1
+    }
+    first.len() >= 2 || first == "x"
+}
+
+// Same, from an Accept-Language header value, honoring q weights.
+// A q=0 range is an explicit rejection: a locale it covers is never
+// selected, not through a broader positive range, not through "*",
+// and not as the default. When the default itself is rejected, the
+// first available locale that is not rejected serves instead; when
+// every candidate is rejected the result is "" (no acceptable
+// locale), so callers can answer accordingly instead of serving a
+// language the reader refused. Malformed entries are skipped.
+pub fn negotiate_accept_language(header: str, available: Vec<str>, default_locale: str) -> str {
+    let entries = Vec.new<(str, u64)>()
+    for piece in header.split(",") {
+        let item = piece.trim()
+        if item.is_empty() { continue }
+        let segs = item.split(";")
+        let raw_tag = segs[0].trim()
+        let tag = if raw_tag == "*" { "*".clone() } else { normalize_locale(raw_tag) }
+        if !valid_language_tag(tag) { continue }
+        let q: u64 = 1000
+        let malformed = false
+        let i: u64 = 1
+        loop {
+            if i >= segs.len() { break }
+            let seg = segs[i].trim()
+            if !seg.is_empty() {
+                let eq = find_opt(seg, "=", 0)
+                if eq is .Some(at) {
+                    let name = ascii_lower(seg[0..at].trim())
+                    if name == "q" {
+                        let parsed = parse_q_milli(seg[at + 1..seg.len()])
+                        if parsed is .None {
+                            malformed = true
+                        } else {
+                            // A repeated q keeps the lowest weight.
+                            let value = parsed ?? 1000
+                            if value < q { q = value }
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if !malformed { entries.push((tag, q)) }
+    }
+    let avail = Vec.new<str>()
+    for a in available { push_unique(mut avail, normalize_locale(a)) }
+    let fallback = normalize_locale(default_locale)
+    // Positive ranges in descending weight, header order kept on ties.
+    let scored = Vec.new<(str, u64)>()
+    for entry in entries {
+        if entry.1 > 0 { scored.push(entry.clone()) }
+    }
+    let i: u64 = 1
+    loop {
+        if i >= scored.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if scored[j].1 <= scored[j - 1].1 { break }
+            let tmp = scored[j].clone()
+            scored[j] = scored[j - 1].clone()
+            scored[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    for entry in scored {
+        if entry.0 == "*" {
+            if avail.contains(fallback) && !is_rejected(fallback, entries) {
+                return fallback
+            }
+            for a in avail {
+                if !is_rejected(a, entries) { return a.clone() }
+            }
+            continue
+        }
+        let hit = best_match(entry.0, avail, entries)
+        if !hit.is_empty() { return hit }
+    }
+    if !fallback.is_empty() && !is_rejected(fallback, entries) {
+        return fallback
+    }
+    for a in avail {
+        if !is_rejected(a, entries) { return a.clone() }
+    }
+    "".clone()
+}
+
+// ---------- interpolation ----------
+
+fn find_opt(s: str, pat: str, from: u64) -> Option<u64> {
+    let r = try s.find_from(pat, from)
+    r.ok()
+}
+
+fn valid_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) ||
+            (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 45
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Fill {name}, {{ name }} and %{name} placeholders from params.
+// A placeholder with no matching param stays as written.
+// \{ and \} produce literal braces.
+pub fn interpolate(template: str, params: Map<str, str>) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i >= template.len() { break }
+        let b = template.byte(i)
+        if b == 92 && i + 1 < template.len() &&
+            (template.byte(i + 1) == 123 || template.byte(i + 1) == 125) {
+            out.push(template[start..i])
+            out.push(template[i + 1..i + 2])
+            i = i + 2
+            start = i
+            continue
+        }
+        let open_len: u64 = 0
+        let close_pat = "".clone()
+        if b == 123 && i + 1 < template.len() && template.byte(i + 1) == 123 {
+            open_len = 2
+            close_pat = "}}".clone()
+        } else if b == 37 && i + 1 < template.len() && template.byte(i + 1) == 123 {
+            open_len = 2
+            close_pat = "}".clone()
+        } else if b == 123 {
+            open_len = 1
+            close_pat = "}".clone()
+        }
+        if open_len > 0 {
+            let close = find_opt(template, close_pat, i + open_len)
+            if close is .Some(close_idx) {
+                let name = template[i + open_len..close_idx].trim()
+                if valid_name(name) {
+                    out.push(template[start..i])
+                    let value = params.lookup(name)
+                    if value is .Some(v) {
+                        out.push(v)
+                    } else {
+                        out.push(template[i..close_idx + close_pat.len()])
+                    }
+                    i = close_idx + close_pat.len()
+                    start = i
+                    continue
+                }
+            }
+        }
+        i = i + 1
+    }
+    out.push(template[start..template.len()])
+    out
+}
+
+// ---------- plural rules ----------
+
+fn abs_i64(n: i64) -> u64 {
+    if n >= 0 { n.to_u64() } else { (-(n + 1)).to_u64() + 1 }
+}
+
+fn abs_f64(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
+
+// Cardinal category: zero, one, two, few, many or other, following
+// the CLDR cardinal rules for each language in the table in the
+// README. Indonesian (id) and Malay (ms) use "other" for every
+// count; English (en) uses "one" only for exactly 1. Languages
+// without a dedicated rule use the generic one/other rule. Counts
+// are read by absolute value, so -1 is "one" in English.
+// The integer entry point never passes through a float, so counts
+// past 2^53 keep their exact last digits.
+pub fn plural_category(locale: str, count: i64) -> str {
+    let n = abs_i64(count)
+    let capped: u64 = if n > 10 { 11 } else { n }
+    plural_category_abs(language_of(locale), capped, n % 1000000, false, n.to_f64())
+}
+
+pub fn plural_category_f(locale: str, value: f64) -> str {
+    let a = abs_f64(value)
+    // NaN and infinities have no cardinal category; "other" is the
+    // safe form to render.
+    if a != a || (a != 0.0 && a + a == a) { return "other".clone() }
+    // Every f64 at or past 2^52 is a whole number.
+    let whole = a >= 4503599627370496.0 || a == a.to_i64().to_f64()
+    if !whole {
+        return plural_category_abs(language_of(locale), 0, 0, true, a)
+    }
+    if a < 9223372036854775808.0 {
+        let n = a.to_i64().to_u64()
+        let capped: u64 = if n > 10 { 11 } else { n }
+        return plural_category_abs(language_of(locale), capped, n % 1000000, false, a)
+    }
+    // Past i64 range the exact last digits come from the shortest
+    // decimal spelling of the value, never from a lossy cast.
+    let parsed = parse_decimal("${a}")
+    let mod_million: u64 = 0
+    if parsed is .Ok(dec) {
+        if dec.exponent < 6 {
+            let digits = dec.digits.clone()
+            let zeros = dec.exponent
+            let text = digits.clone()
+            let i: i64 = 0
+            loop {
+                if i >= zeros { break }
+                text.push("0")
+                i = i + 1
+            }
+            let tail = if text.len() > 6 { text[text.len() - 6..text.len()].clone() } else { text }
+            let j: u64 = 0
+            loop {
+                if j >= tail.len() { break }
+                mod_million = mod_million * 10 + (tail.byte(j) - 48).to_u64()
+                j = j + 1
+            }
+        }
+    }
+    plural_category_abs(language_of(locale), 11, mod_million, false, a)
+}
+
+// capped is the absolute integer count capped at 11 (every rule
+// only distinguishes counts up to 10), mod_million carries the
+// exact last six digits, and a is the absolute value, used for
+// the fr/pt "below 2" rule.
+fn plural_category_abs(lang: str, capped: u64, mod_million: u64, fraction: bool, a: f64) -> str {
+    let n = capped
+    // Languages with a single form for every count.
+    for other_only in ["id", "ms", "ja", "zh", "ko", "th", "vi", "lo", "km", "my"] {
+        if lang == other_only { return "other".clone() }
+    }
+    if lang == "fr" || lang == "pt" {
+        if a < 2.0 { return "one".clone() }
+        // Exact millions take "many": 1,000,000 and 2,000,000, but
+        // not 1,500,000.
+        if !fraction && a >= 1000000.0 && mod_million == 0 {
+            return "many".clone()
+        }
+        return "other".clone()
+    }
+    if fraction {
+        // Fractional counts: cs/sk and lt take "many", ro takes
+        // "few", and every other rule below takes "other".
+        if lang == "cs" || lang == "sk" || lang == "lt" {
+            return "many".clone()
+        }
+        if lang == "ro" { return "few".clone() }
+        return "other".clone()
+    }
+    let r10 = mod_million % 10
+    let r100 = mod_million % 100
+    if lang == "ar" {
+        if n == 0 { return "zero".clone() }
+        if n == 1 { return "one".clone() }
+        if n == 2 { return "two".clone() }
+        if r100 >= 3 && r100 <= 10 { return "few".clone() }
+        if r100 >= 11 && r100 <= 99 { return "many".clone() }
+        return "other".clone()
+    }
+    // ru/uk/be end in "many"; hr/sr/bs share the one/few digit
+    // rules but end in "other".
+    for slavic in ["ru", "uk", "be", "hr", "sr", "bs"] {
+        if lang == slavic {
+            if r10 == 1 && r100 != 11 { return "one".clone() }
+            if r10 >= 2 && r10 <= 4 && (r100 < 12 || r100 > 14) {
+                return "few".clone()
+            }
+            if lang == "hr" || lang == "sr" || lang == "bs" {
+                return "other".clone()
+            }
+            return "many".clone()
+        }
+    }
+    if lang == "pl" {
+        if n == 1 { return "one".clone() }
+        if r10 >= 2 && r10 <= 4 && (r100 < 12 || r100 > 14) {
+            return "few".clone()
+        }
+        return "many".clone()
+    }
+    if lang == "cs" || lang == "sk" {
+        if n == 1 { return "one".clone() }
+        if n >= 2 && n <= 4 { return "few".clone() }
+        return "other".clone()
+    }
+    if lang == "ga" {
+        if n == 1 { return "one".clone() }
+        if n == 2 { return "two".clone() }
+        if n >= 3 && n <= 6 { return "few".clone() }
+        if n >= 7 && n <= 10 { return "many".clone() }
+        return "other".clone()
+    }
+    if lang == "cy" {
+        if n == 0 { return "zero".clone() }
+        if n == 1 { return "one".clone() }
+        if n == 2 { return "two".clone() }
+        if n == 3 { return "few".clone() }
+        if n == 6 { return "many".clone() }
+        return "other".clone()
+    }
+    if lang == "ro" {
+        if n == 1 { return "one".clone() }
+        if n == 0 || (r100 >= 1 && r100 <= 19) { return "few".clone() }
+        return "other".clone()
+    }
+    if lang == "lt" {
+        if r10 == 1 && (r100 < 11 || r100 > 19) { return "one".clone() }
+        if r10 >= 2 && r10 <= 9 && (r100 < 11 || r100 > 19) {
+            return "few".clone()
+        }
+        return "other".clone()
+    }
+    if lang == "lv" {
+        if r10 == 0 || (r100 >= 11 && r100 <= 19) { return "zero".clone() }
+        if r10 == 1 && r100 != 11 { return "one".clone() }
+        return "other".clone()
+    }
+    // Generic rule, English included: one for exactly 1.
+    if n == 1 { "one".clone() } else { "other".clone() }
+}
+
+// ---------- number formatting ----------
+
+// (group separator, decimal separator)
+fn separators(locale: str) -> (str, str) {
+    let lang = language_of(locale)
+    for dotted in ["id", "de", "es", "it", "pt", "nl", "da", "tr", "vi"] {
+        if lang == dotted { return (".".clone(), ",".clone()) }
+    }
+    if lang == "fr" || lang == "ru" || lang == "pl" || lang == "cs" {
+        return (" ".clone(), ",".clone())
+    }
+    (",".clone(), ".".clone())
+}
+
+fn group_digits(digits: str, sep: str) -> str {
+    if digits.len() <= 3 { return digits.clone() }
+    let first = digits.len() % 3
+    let out = "".clone()
+    let i: u64 = 0
+    if first > 0 {
+        out.push(digits[0..first])
+        i = first
+    }
+    loop {
+        if i >= digits.len() { break }
+        if !out.is_empty() { out.push(sep) }
+        out.push(digits[i..i + 3])
+        i = i + 3
+    }
+    out
+}
+
+pub fn format_int(locale: str, value: i64) -> str {
+    let seps = separators(locale)
+    let grouped = group_digits("${abs_i64(value)}", seps.0)
+    if value < 0 { "-${grouped}" } else { grouped }
+}
+
+// ---------- exact decimal core ----------
+//
+// Money and fixed-decimal formatting run on decimal digits, never
+// on binary float arithmetic: the value is digits * 10^exponent
+// with digits an integer string of any length, so "2.675" rounds
+// to 2.68 at two places and a 30-digit amount keeps every cent.
+// Rounding is half away from zero, applied once at the requested
+// number of places, with carry into the integer part.
+
+struct Decimal {
+    negative: bool
+    digits: str
+    exponent: i64
+}
+
+// Grammar: [+-] (digits ["." [digits]] | "." digits) [eE [+-] digits]
+// Surrounding whitespace is trimmed. Grouping commas, underscores,
+// hex, "inf" and "NaN" are rejected here; the float entry points
+// spell those out themselves. Exponents are capped at 10000 so a
+// hostile input cannot force a gigantic output string.
+fn parse_decimal(text: str) -> Result<Decimal, str> {
+    let t = text.trim()
+    if t.is_empty() { return .Err("empty decimal amount".clone()) }
+    if t.len() > 10000 { return .Err("decimal amount is too long".clone()) }
+    let i: u64 = 0
+    let negative = false
+    if t.byte(0) == 43 || t.byte(0) == 45 {
+        negative = t.byte(0) == 45
+        i = 1
+    }
+    let digits = "".clone()
+    let frac_digits: i64 = 0
+    let seen_digit = false
+    let seen_dot = false
+    loop {
+        if i >= t.len() { break }
+        let b = t.byte(i)
+        if b >= 48 && b <= 57 {
+            digits.push(t[i..i + 1])
+            seen_digit = true
+            if seen_dot { frac_digits = frac_digits + 1 }
+            i = i + 1
+            continue
+        }
+        if b == 46 && !seen_dot {
+            seen_dot = true
+            i = i + 1
+            continue
+        }
+        break
+    }
+    if !seen_digit {
+        return .Err("invalid decimal amount: ${text}")
+    }
+    let exp_part: i64 = 0
+    if i < t.len() && (t.byte(i) == 101 || t.byte(i) == 69) {
+        i = i + 1
+        let exp_negative = false
+        if i < t.len() && (t.byte(i) == 43 || t.byte(i) == 45) {
+            exp_negative = t.byte(i) == 45
+            i = i + 1
+        }
+        if i >= t.len() {
+            return .Err("invalid decimal amount: ${text}")
+        }
+        let exp_digits: u64 = 0
+        loop {
+            if i >= t.len() { break }
+            let b = t.byte(i)
+            if b < 48 || b > 57 { break }
+            exp_part = exp_part * 10 + (b - 48).to_i64()
+            if exp_part > 10000 {
+                return .Err("decimal exponent is too large: ${text}")
+            }
+            exp_digits = exp_digits + 1
+            i = i + 1
+        }
+        if exp_digits == 0 {
+            return .Err("invalid decimal amount: ${text}")
+        }
+        if exp_negative { exp_part = 0 - exp_part }
+    }
+    if i != t.len() {
+        return .Err("invalid decimal amount: ${text}")
+    }
+    // Strip leading zeros; an all-zero amount is unsigned zero.
+    let first: u64 = 0
+    loop {
+        if first + 1 >= digits.len() { break }
+        if digits.byte(first) != 48 { break }
+        first = first + 1
+    }
+    let trimmed = digits[first..digits.len()].clone()
+    let is_zero = trimmed == "0"
+    .Ok(Decimal {
+        negative: negative && !is_zero,
+        digits: trimmed,
+        exponent: exp_part - frac_digits,
+    })
+}
+
+fn increment_digits(digits: str) -> str {
+    let out = digits.clone()
+    let i = out.len()
+    loop {
+        if i == 0 { return "1${out}" }
+        i = i - 1
+        let b = out.byte(i)
+        if b == 57 {
+            // Splice a "0" over the trailing 9 and carry on.
+            let head = out[0..i].clone()
+            let tail = if i + 1 < out.len() { out[i + 1..out.len()].clone() } else { "".clone() }
+            out = "${head}0${tail}"
+        } else {
+            let head = out[0..i].clone()
+            let tail = if i + 1 < out.len() { out[i + 1..out.len()].clone() } else { "".clone() }
+            let bumped = (b - 47).to_u64()
+            return "${head}${bumped}${tail}"
+        }
+    }
+}
+
+// The scaled integer round(value * 10^places) as a digit string,
+// plus whether the rounded result is zero.
+fn rounded_scaled(dec: Decimal, places: u64) -> (str, bool) {
+    if dec.digits == "0" { return ("0".clone(), true) }
+    let shift = dec.exponent + places.to_i64()
+    if shift >= 0 {
+        let out = dec.digits.clone()
+        let i: i64 = 0
+        loop {
+            if i >= shift { break }
+            out.push("0")
+            i = i + 1
+        }
+        return (out, false)
+    }
+    let drop = (0 - shift).to_u64()
+    if drop > dec.digits.len() {
+        // Below a tenth of the last kept place: rounds to zero.
+        return ("0".clone(), true)
+    }
+    if drop == dec.digits.len() {
+        // 0.digits of the last place: half or more rounds up to 1.
+        if dec.digits.byte(0) >= 53 { return ("1".clone(), false) }
+        return ("0".clone(), true)
+    }
+    let keep_len = dec.digits.len() - drop
+    let kept = dec.digits[0..keep_len].clone()
+    let first_dropped = dec.digits.byte(keep_len)
+    let round_up = first_dropped > 53
+    if first_dropped == 53 {
+        // Exactly half rounds away from zero; anything past half
+        // (a nonzero digit after the 5) rounds up as well.
+        round_up = true
+    }
+    if round_up {
+        let bumped = increment_digits(kept)
+        return (bumped, false)
+    }
+    (kept, false)
+}
+
+// Grouped integer part plus exactly `places` fraction digits.
+fn render_scaled(locale: str, scaled: str, places: u64, negative: bool) -> str {
+    let seps = separators(locale)
+    let digits = scaled.clone()
+    loop {
+        if digits.len() > places { break }
+        digits = "0${digits}"
+    }
+    let split = digits.len() - places
+    let whole = group_digits(digits[0..split].clone(), seps.0)
+    let out = whole
+    if places > 0 {
+        out.push(seps.1)
+        out.push(digits[split..digits.len()])
+    }
+    if negative { "-${out}" } else { out }
+}
+
+fn format_decimal_places(locale: str, dec: Decimal, places: u64) -> str {
+    let scaled = rounded_scaled(dec, places)
+    render_scaled(locale, scaled.0, places, dec.negative && !scaled.1)
+}
+
+// Exact decimal formatting from text: "2.675" at 2 places in en-US
+// is "2.68", and amounts of any length keep every digit. Places
+// above 100 are an error rather than a silent cap.
+pub fn format_number_decimal(locale: str, amount: str, decimals: u64) -> Result<str, str> {
+    if decimals > 100 {
+        return .Err("decimals above 100 are not supported".clone())
+    }
+    let parsed = parse_decimal(amount)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let dec = match parsed {
+        .Ok(v) => v,
+        .Err(_) => Decimal { negative: false, digits: "0".clone(), exponent: 0 },
+    }
+    .Ok(format_decimal_places(locale, dec, decimals))
+}
+
+fn float_decimal(value: f64) -> Decimal {
+    // The shortest decimal spelling round-trips the float, so a
+    // literal like 2.675 formats as the decimal it spells instead
+    // of its binary approximation 2.67499999....
+    let parsed = parse_decimal("${value}")
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => Decimal { negative: false, digits: "0".clone(), exponent: 0 },
+    }
+}
+
+// Fixed decimals, rounded half away from zero, on the decimal the
+// float spells: 2.675 at 2 places is "2.68", not "2.67".
+// en-US: 1234.5 with 2 decimals -> "1,234.50"
+// id-ID: 1234.5 with 2 decimals -> "1.234,50"
+// Decimals are capped at 10. NaN and infinities spell out as
+// "NaN", "inf" and "-inf" instead of a digit string.
+pub fn format_number(locale: str, value: f64, decimals: u64) -> str {
+    if value != value { return "NaN".clone() }
+    if value != 0.0 && value + value == value {
+        return if value < 0.0 { "-inf".clone() } else { "inf".clone() }
+    }
+    let places = if decimals > 10 { 10 } else { decimals }
+    format_decimal_places(locale, float_decimal(value), places)
+}
+
+// ratio 0.125 with 1 decimal -> "12.5%" (en-US), "12,5%" (id-ID).
+// The decimal point shifts exactly; no float multiplication runs.
+pub fn format_percent(locale: str, ratio: f64, decimals: u64) -> str {
+    if ratio != ratio { return "NaN%".clone() }
+    if ratio != 0.0 && ratio + ratio == ratio {
+        return if ratio < 0.0 { "-inf%".clone() } else { "inf%".clone() }
+    }
+    let places = if decimals > 10 { 10 } else { decimals }
+    let dec = float_decimal(ratio)
+    let shifted = Decimal {
+        negative: dec.negative,
+        digits: dec.digits.clone(),
+        exponent: dec.exponent + 2,
+    }
+    "${format_decimal_places(locale, shifted, places)}%"
+}
+
+// ---------- currency ----------
+//
+// The exponent is the number of fraction digits the currency is
+// formatted with: 0 for IDR, JPY, KRW and the other zero-decimal
+// currencies, 3 for BHD, JOD, KWD, LYD, OMR and TND, and 2 for
+// USD, EUR and everything else, known or not.
+
+pub fn currency_exponent(code: str) -> u64 {
+    let upper = ascii_upper(code.trim())
+    for zero in ["IDR", "JPY", "KRW", "BIF", "CLP", "DJF", "GNF",
+        "ISK", "KMF", "PYG", "RWF", "UGX", "VND", "VUV", "XAF",
+        "XOF", "XPF", "HUF", "COP", "PKR", "MGA", "IQD"] {
+        if upper == zero { return 0 }
+    }
+    for three in ["BHD", "JOD", "KWD", "LYD", "OMR", "TND"] {
+        if upper == three { return 3 }
+    }
+    2
+}
+
+fn currency_symbol(code: str) -> str {
+    // Empty symbol means the amount renders as "CODE amount".
+    if code == "IDR" { return "Rp".clone() }
+    if code == "USD" { return "$".clone() }
+    if code == "EUR" { return "€".clone() }
+    if code == "GBP" { return "£".clone() }
+    if code == "JPY" { return "¥".clone() }
+    if code == "KRW" { return "₩".clone() }
+    if code == "SGD" { return "S$".clone() }
+    if code == "AUD" { return "A$".clone() }
+    if code == "MYR" { return "RM".clone() }
+    if code == "THB" { return "฿".clone() }
+    if code == "CNY" { return "¥".clone() }
+    if code == "INR" { return "₹".clone() }
+    if code == "VND" { return "₫".clone() }
+    if code == "PHP" { return "₱".clone() }
+    if code == "HKD" { return "HK$".clone() }
+    if code == "NZD" { return "NZ$".clone() }
+    if code == "BRL" { return "R$".clone() }
+    "".clone()
+}
+
+fn valid_currency_code(code: str) -> bool {
+    if code.len() != 3 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= 3 { break }
+        let b = code.byte(i)
+        if b < 65 || b > 90 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn money_body(code: str, number: str, negative: bool) -> str {
+    let symbol = currency_symbol(code)
+    let body = if symbol.is_empty() {
+        "${code} ${number}"
+    } else {
+        "${symbol}${number}"
+    }
+    if negative { "-${body}" } else { body }
+}
+
+// Exact money from decimal text, rounded half away from zero at
+// the currency exponent: "2.675" USD is "$2.68", "1.2345" KWD is
+// "KWD 1.235" (three places), "1234.5" JPY is "¥1,235" (none).
+// The code must be three letters; the amount follows the decimal
+// grammar of format_number_decimal.
+pub fn format_currency_decimal(locale: str, amount: str, code: str) -> Result<str, str> {
+    let upper = ascii_upper(code.trim())
+    if !valid_currency_code(upper) {
+        return .Err("invalid currency code: ${code}")
+    }
+    let parsed = parse_decimal(amount)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let dec = match parsed {
+        .Ok(v) => v,
+        .Err(_) => Decimal { negative: false, digits: "0".clone(), exponent: 0 },
+    }
+    let places = currency_exponent(upper)
+    let scaled = rounded_scaled(dec, places)
+    let number = render_scaled(locale, scaled.0, places, false)
+    .Ok(money_body(upper, number, dec.negative && !scaled.1))
+}
+
+// Exact money from integer minor units: 2675 minor USD is $26.75,
+// 1234 minor KWD is "KWD 1.234", 1234 minor JPY is "¥1,234".
+// No rounding ever runs, and the full i64 range renders exactly.
+pub fn format_money_minor(locale: str, minor: i64, code: str) -> str {
+    let upper = ascii_upper(code.trim())
+    let places = currency_exponent(upper)
+    let number = render_scaled(locale, "${abs_i64(minor)}", places, false)
+    money_body(upper, number, minor < 0)
+}
+
+// Decimal text to integer minor units, exactly: "26.75" USD is
+// 2675 and "1.234" KWD is 1234. An amount with more precision
+// than the exponent holds ("1.005" USD) is an error, never a
+// silent round, and so is an amount outside the i64 range.
+pub fn parse_money_minor(amount: str, code: str) -> Result<i64, str> {
+    let upper = ascii_upper(code.trim())
+    if !valid_currency_code(upper) {
+        return .Err("invalid currency code: ${code}")
+    }
+    let parsed = parse_decimal(amount)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let dec = match parsed {
+        .Ok(v) => v,
+        .Err(_) => Decimal { negative: false, digits: "0".clone(), exponent: 0 },
+    }
+    if dec.digits == "0" { return .Ok(0) }
+    let shift = dec.exponent + currency_exponent(upper).to_i64()
+    let scaled = dec.digits.clone()
+    if shift >= 0 {
+        let i: i64 = 0
+        loop {
+            if i >= shift { break }
+            scaled.push("0")
+            if scaled.len() > 19 {
+                return .Err("amount is outside the i64 minor-unit range: ${amount}")
+            }
+            i = i + 1
+        }
+    } else {
+        let drop = (0 - shift).to_u64()
+        if drop >= scaled.len() {
+            return .Err("amount has more precision than ${upper} minor units hold: ${amount}")
+        }
+        let keep_len = scaled.len() - drop
+        let i = keep_len
+        loop {
+            if i >= scaled.len() { break }
+            if scaled.byte(i) != 48 {
+                return .Err("amount has more precision than ${upper} minor units hold: ${amount}")
+            }
+            i = i + 1
+        }
+        scaled = scaled[0..keep_len].clone()
+    }
+    if scaled.len() > 19 {
+        return .Err("amount is outside the i64 minor-unit range: ${amount}")
+    }
+    let magnitude: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= scaled.len() { break }
+        magnitude = magnitude * 10 + (scaled.byte(i) - 48).to_u64()
+        i = i + 1
+    }
+    if dec.negative {
+        if magnitude > 9223372036854775808 {
+            return .Err("amount is outside the i64 minor-unit range: ${amount}")
+        }
+        if magnitude == 9223372036854775808 {
+            return .Ok(-9223372036854775807 - 1)
+        }
+        return .Ok(0 - magnitude.to_i64())
+    }
+    if magnitude > 9223372036854775807 {
+        return .Err("amount is outside the i64 minor-unit range: ${amount}")
+    }
+    .Ok(magnitude.to_i64())
+}
+
+// id-ID + IDR -> "Rp1.234.500"; en-US + USD -> "$1,234.50".
+// The float formats as the decimal it spells (2.675 -> "$2.68");
+// for amounts that must never pass through a float at all, use
+// format_currency_decimal or format_money_minor.
+pub fn format_currency(locale: str, amount: f64, code: str) -> str {
+    format_currency_decimals(locale, amount, code, currency_exponent(code))
+}
+
+pub fn format_currency_decimals(locale: str, amount: f64, code: str, decimals: u64) -> str {
+    let upper = ascii_upper(code.trim())
+    let places = if decimals > 10 { 10 } else { decimals }
+    if amount != amount { return money_body(upper, "NaN".clone(), false) }
+    if amount != 0.0 && amount + amount == amount {
+        return money_body(upper, "inf".clone(), amount < 0.0)
+    }
+    let dec = float_decimal(amount)
+    let scaled = rounded_scaled(dec, places)
+    let number = render_scaled(locale, scaled.0, places, false)
+    money_body(upper, number, dec.negative && !scaled.1)
+}
+
+// ---------- date and time formatting ----------
+
+pub fn month_name(locale: str, month: u64, abbreviated: bool) -> str {
+    if month < 1 || month > 12 { return "".clone() }
+    let idx = month - 1
+    if language_of(locale) == "id" {
+        let full = ["Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
+        let short = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
+            "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+        if abbreviated { return short[idx].clone() }
+        return full[idx].clone()
+    }
+    let full = ["January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"]
+    let short = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    if abbreviated { return short[idx].clone() }
+    full[idx].clone()
+}
+
+// weekday: 1 = Monday .. 7 = Sunday.
+pub fn weekday_name(locale: str, weekday: u64, abbreviated: bool) -> str {
+    if weekday < 1 || weekday > 7 { return "".clone() }
+    let idx = weekday - 1
+    if language_of(locale) == "id" {
+        let full = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+        let short = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+        if abbreviated { return short[idx].clone() }
+        return full[idx].clone()
+    }
+    let full = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    let short = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    if abbreviated { return short[idx].clone() }
+    full[idx].clone()
+}
+
+fn pad2(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+// en-US -> "01/05/2026"; id-ID -> "05/01/2026"; bare en -> ISO order.
+pub fn format_date(locale: str, year: i64, month: u64, day: u64) -> str {
+    let n = normalize_locale(locale)
+    if n == "en-US" { return "${pad2(month)}/${pad2(day)}/${year}" }
+    if language_of(n) == "id" { return "${pad2(day)}/${pad2(month)}/${year}" }
+    if region_of(n).is_empty() && language_of(n) == "en" {
+        return "${year}-${pad2(month)}-${pad2(day)}"
+    }
+    "${pad2(day)}/${pad2(month)}/${year}"
+}
+
+// en-US -> "January 5, 2026"; id-ID -> "5 Januari 2026".
+pub fn format_date_long(locale: str, year: i64, month: u64, day: u64) -> str {
+    let name = month_name(locale, month, false)
+    if language_of(locale) == "id" { return "${day} ${name} ${year}" }
+    if normalize_locale(locale) == "en-US" { return "${name} ${day}, ${year}" }
+    "${day} ${name} ${year}"
+}
+
+pub fn format_date_short(locale: str, year: i64, month: u64, day: u64) -> str {
+    let name = month_name(locale, month, true)
+    if language_of(locale) == "id" { return "${day} ${name} ${year}" }
+    if normalize_locale(locale) == "en-US" { return "${name} ${day}, ${year}" }
+    "${day} ${name} ${year}"
+}
+
+// en-US -> "1:05:09 PM"; id-ID -> "13.05.09"; elsewhere "13:05:09".
+pub fn format_time(locale: str, hour: u64, minute: u64, second: u64) -> str {
+    let n = normalize_locale(locale)
+    if n == "en-US" {
+        let suffix = if hour < 12 { "AM" } else { "PM" }
+        let h12 = hour % 12
+        let shown = if h12 == 0 { 12 } else { h12 }
+        return "${shown}:${pad2(minute)}:${pad2(second)} ${suffix}"
+    }
+    if language_of(n) == "id" {
+        return "${pad2(hour)}.${pad2(minute)}.${pad2(second)}"
+    }
+    "${pad2(hour)}:${pad2(minute)}:${pad2(second)}"
+}
+
+pub fn format_time_short(locale: str, hour: u64, minute: u64) -> str {
+    let n = normalize_locale(locale)
+    if n == "en-US" {
+        let suffix = if hour < 12 { "AM" } else { "PM" }
+        let h12 = hour % 12
+        let shown = if h12 == 0 { 12 } else { h12 }
+        return "${shown}:${pad2(minute)} ${suffix}"
+    }
+    if language_of(n) == "id" { return "${pad2(hour)}.${pad2(minute)}" }
+    "${pad2(hour)}:${pad2(minute)}"
+}
+
+pub fn format_datetime(locale: str, year: i64, month: u64, day: u64, hour: u64, minute: u64) -> str {
+    "${format_date(locale, year, month, day)} ${format_time_short(locale, hour, minute)}"
+}
+
+pub fn format_datetime_long(locale: str, year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> str {
+    "${format_date_long(locale, year, month, day)} ${format_time(locale, hour, minute, second)}"
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u64, u64, u64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if mo <= 2 { y + 1 } else { y }
+    let weekday = ((days + 3) % 7 + 7) % 7 + 1
+    (yr, mo.to_u64(), d.to_u64(), weekday.to_u64())
+}
+
+// Unix seconds, read as UTC.
+pub fn format_unix_date(locale: str, seconds: i64) -> str {
+    let days = floor_div(seconds, 86400)
+    let civil = civil_from_days(days)
+    format_date_long(locale, civil.0, civil.1, civil.2)
+}
+
+pub fn format_unix_datetime(locale: str, seconds: i64) -> str {
+    let days = floor_div(seconds, 86400)
+    let rem = seconds - days * 86400
+    let civil = civil_from_days(days)
+    let hour = (rem / 3600).to_u64()
+    let minute = ((rem % 3600) / 60).to_u64()
+    let second = (rem % 60).to_u64()
+    "${weekday_name(locale, civil.3, false)}, ${format_date_long(locale, civil.0, civil.1, civil.2)} ${format_time(locale, hour, minute, second)}"
+}
+
+// ---------- time zones ----------
+//
+// Conversion between Unix seconds (UTC) and wall-clock time in a
+// named zone, with the daylight-saving rules currently in force
+// for each zone below. The rules are applied from 2008-01-01 UTC
+// (the first year every rule here was in force as written) through
+// 9999; instants outside that range, unknown zone names, wall
+// times that never occur (the spring-forward gap) and wall times
+// that occur twice (the fall-back overlap) are explicit errors,
+// never a silent shift. unix_from_zoned_fold resolves an overlap
+// by picking its first or second occurrence; a gap stays an error
+// in both entry points.
+
+pub struct ZonedDateTime {
+    year: i64
+    month: u64
+    day: u64
+    weekday: u64
+    hour: u64
+    minute: u64
+    second: u64
+    offset_seconds: i64
+    abbreviation: str
+    is_dst: bool
+}
+
+struct ZoneSpec {
+    std_offset: i64
+    dst_offset: i64
+    std_abbr: str
+    dst_abbr: str
+    // 0 fixed, 1 United States rule, 2 European rule,
+    // 3 Sydney rule, 4 Auckland rule.
+    rule: u64
+}
+
+pub fn supported_time_zones() -> Vec<str> {
+    let zones = Vec.new<str>()
+    for zone in ["UTC", "Asia/Jakarta", "Asia/Makassar",
+        "Asia/Jayapura", "Asia/Bangkok", "Asia/Singapore",
+        "Asia/Shanghai", "Asia/Tokyo", "Asia/Kolkata", "Asia/Dubai",
+        "Europe/London", "Europe/Paris", "Europe/Berlin",
+        "America/New_York", "America/Toronto", "America/Chicago",
+        "America/Denver", "America/Los_Angeles",
+        "Australia/Sydney", "Pacific/Auckland"] {
+        zones.push(zone.clone())
+    }
+    zones
+}
+
+fn zone_spec(zone: str) -> Option<ZoneSpec> {
+    let hour: i64 = 3600
+    if zone == "UTC" {
+        return .Some(ZoneSpec { std_offset: 0, dst_offset: 0, std_abbr: "UTC".clone(), dst_abbr: "UTC".clone(), rule: 0 })
+    }
+    if zone == "Asia/Jakarta" || zone == "Asia/Bangkok" {
+        let abbr = if zone == "Asia/Jakarta" { "WIB" } else { "ICT" }
+        return .Some(ZoneSpec { std_offset: 7 * hour, dst_offset: 7 * hour, std_abbr: abbr.clone(), dst_abbr: abbr.clone(), rule: 0 })
+    }
+    if zone == "Asia/Makassar" {
+        return .Some(ZoneSpec { std_offset: 8 * hour, dst_offset: 8 * hour, std_abbr: "WITA".clone(), dst_abbr: "WITA".clone(), rule: 0 })
+    }
+    if zone == "Asia/Jayapura" {
+        return .Some(ZoneSpec { std_offset: 9 * hour, dst_offset: 9 * hour, std_abbr: "WIT".clone(), dst_abbr: "WIT".clone(), rule: 0 })
+    }
+    if zone == "Asia/Singapore" {
+        return .Some(ZoneSpec { std_offset: 8 * hour, dst_offset: 8 * hour, std_abbr: "SGT".clone(), dst_abbr: "SGT".clone(), rule: 0 })
+    }
+    if zone == "Asia/Shanghai" {
+        return .Some(ZoneSpec { std_offset: 8 * hour, dst_offset: 8 * hour, std_abbr: "CST".clone(), dst_abbr: "CST".clone(), rule: 0 })
+    }
+    if zone == "Asia/Tokyo" {
+        return .Some(ZoneSpec { std_offset: 9 * hour, dst_offset: 9 * hour, std_abbr: "JST".clone(), dst_abbr: "JST".clone(), rule: 0 })
+    }
+    if zone == "Asia/Kolkata" {
+        return .Some(ZoneSpec { std_offset: 5 * hour + 1800, dst_offset: 5 * hour + 1800, std_abbr: "IST".clone(), dst_abbr: "IST".clone(), rule: 0 })
+    }
+    if zone == "Asia/Dubai" {
+        return .Some(ZoneSpec { std_offset: 4 * hour, dst_offset: 4 * hour, std_abbr: "GST".clone(), dst_abbr: "GST".clone(), rule: 0 })
+    }
+    if zone == "Europe/London" {
+        return .Some(ZoneSpec { std_offset: 0, dst_offset: hour, std_abbr: "GMT".clone(), dst_abbr: "BST".clone(), rule: 2 })
+    }
+    if zone == "Europe/Paris" || zone == "Europe/Berlin" {
+        return .Some(ZoneSpec { std_offset: hour, dst_offset: 2 * hour, std_abbr: "CET".clone(), dst_abbr: "CEST".clone(), rule: 2 })
+    }
+    if zone == "America/New_York" || zone == "America/Toronto" {
+        return .Some(ZoneSpec { std_offset: -5 * hour, dst_offset: -4 * hour, std_abbr: "EST".clone(), dst_abbr: "EDT".clone(), rule: 1 })
+    }
+    if zone == "America/Chicago" {
+        return .Some(ZoneSpec { std_offset: -6 * hour, dst_offset: -5 * hour, std_abbr: "CST".clone(), dst_abbr: "CDT".clone(), rule: 1 })
+    }
+    if zone == "America/Denver" {
+        return .Some(ZoneSpec { std_offset: -7 * hour, dst_offset: -6 * hour, std_abbr: "MST".clone(), dst_abbr: "MDT".clone(), rule: 1 })
+    }
+    if zone == "America/Los_Angeles" {
+        return .Some(ZoneSpec { std_offset: -8 * hour, dst_offset: -7 * hour, std_abbr: "PST".clone(), dst_abbr: "PDT".clone(), rule: 1 })
+    }
+    if zone == "Australia/Sydney" {
+        return .Some(ZoneSpec { std_offset: 10 * hour, dst_offset: 11 * hour, std_abbr: "AEST".clone(), dst_abbr: "AEDT".clone(), rule: 3 })
+    }
+    if zone == "Pacific/Auckland" {
+        return .Some(ZoneSpec { std_offset: 12 * hour, dst_offset: 13 * hour, std_abbr: "NZST".clone(), dst_abbr: "NZDT".clone(), rule: 4 })
+    }
+    .None
+}
+
+fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u64) -> u64 {
+    if month == 2 {
+        return if is_leap_year(year) { 29 } else { 28 }
+    }
+    for long in [1u64, 3, 5, 7, 8, 10, 12] {
+        if month == long { return 31 }
+    }
+    30
+}
+
+// Days since 1970-01-01 for a civil date (Hinnant's algorithm,
+// the inverse of civil_from_days).
+fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month.to_i64() - 3 } else { month.to_i64() + 9 }
+    let doy = (153 * mp + 2) / 5 + day.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn weekday_of_days(days: i64) -> u64 {
+    (((days + 3) % 7 + 7) % 7 + 1).to_u64()
+}
+
+// Day of month of the nth given weekday (1 = Monday .. 7 = Sunday).
+fn nth_weekday_day(year: i64, month: u64, weekday: u64, nth: u64) -> u64 {
+    let first_weekday = weekday_of_days(days_from_civil(year, month, 1))
+    let delta = (weekday + 7 - first_weekday) % 7
+    1 + delta + (nth - 1) * 7
+}
+
+fn last_weekday_day(year: i64, month: u64, weekday: u64) -> u64 {
+    let last = days_in_month(year, month)
+    let last_weekday = weekday_of_days(days_from_civil(year, month, last))
+    last - (last_weekday + 7 - weekday) % 7
+}
+
+fn utc_instant(year: i64, month: u64, day: u64, hour: i64) -> i64 {
+    days_from_civil(year, month, day) * 86400 + hour * 3600
+}
+
+// (dst_start, dst_end) as UTC instants for one calendar year.
+// Northern rules: DST holds between start and end of the same
+// year. Southern rules: DST holds from the start late in the year
+// through the end early in the next, so for an instant in year Y
+// it holds when the instant is at/after start(Y) or before end(Y).
+fn dst_transitions(spec: ZoneSpec, year: i64) -> (i64, i64) {
+    if spec.rule == 1 {
+        // Second Sunday of March at 02:00 standard time to the
+        // first Sunday of November at 02:00 daylight time.
+        let start_day = nth_weekday_day(year, 3, 7, 2)
+        let end_day = nth_weekday_day(year, 11, 7, 1)
+        let start = utc_instant(year, 3, start_day, 2) - spec.std_offset
+        let end = utc_instant(year, 11, end_day, 2) - spec.dst_offset
+        return (start, end)
+    }
+    if spec.rule == 2 {
+        // Last Sunday of March to last Sunday of October, both at
+        // 01:00 UTC.
+        let start_day = last_weekday_day(year, 3, 7)
+        let end_day = last_weekday_day(year, 10, 7)
+        return (utc_instant(year, 3, start_day, 1),
+            utc_instant(year, 10, end_day, 1))
+    }
+    if spec.rule == 3 {
+        // First Sunday of October at 02:00 AEST to the first
+        // Sunday of April at 03:00 AEDT.
+        let start_day = nth_weekday_day(year, 10, 7, 1)
+        let end_day = nth_weekday_day(year, 4, 7, 1)
+        let start = utc_instant(year, 10, start_day, 2) - spec.std_offset
+        let end = utc_instant(year, 4, end_day, 3) - spec.dst_offset
+        return (start, end)
+    }
+    // Auckland: last Sunday of September at 02:00 NZST to the
+    // first Sunday of April at 03:00 NZDT.
+    let start_day = last_weekday_day(year, 9, 7)
+    let end_day = nth_weekday_day(year, 4, 7, 1)
+    let start = utc_instant(year, 9, start_day, 2) - spec.std_offset
+    let end = utc_instant(year, 4, end_day, 3) - spec.dst_offset
+    (start, end)
+}
+
+fn spec_is_dst(spec: ZoneSpec, seconds: i64) -> bool {
+    if spec.rule == 0 { return false }
+    let year = civil_from_days(floor_div(seconds, 86400)).0
+    let transitions = dst_transitions(spec, year)
+    if spec.rule == 3 || spec.rule == 4 {
+        return seconds >= transitions.0 || seconds < transitions.1
+    }
+    seconds >= transitions.0 && seconds < transitions.1
+}
+
+// 2008-01-01T00:00:00Z through 9999-12-31T23:59:59Z.
+fn check_zone_instant(zone: str, seconds: i64) -> Result<ZoneSpec, str> {
+    let spec = zone_spec(zone.trim())
+    if spec is .None {
+        return .Err("unknown time zone: ${zone}")
+    }
+    if seconds < 1199145600 || seconds > 253402300799 {
+        return .Err("instant is outside the supported range for ${zone}: 2008-01-01 through 9999-12-31 UTC")
+    }
+    .Ok(match spec {
+        .Some(v) => v,
+        .None => ZoneSpec { std_offset: 0, dst_offset: 0, std_abbr: "".clone(), dst_abbr: "".clone(), rule: 0 },
+    })
+}
+
+pub fn utc_offset_seconds(zone: str, seconds: i64) -> Result<i64, str> {
+    let checked = check_zone_instant(zone, seconds)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let spec = match checked {
+        .Ok(v) => v,
+        .Err(_) => ZoneSpec { std_offset: 0, dst_offset: 0, std_abbr: "".clone(), dst_abbr: "".clone(), rule: 0 },
+    }
+    if spec_is_dst(spec, seconds) { .Ok(spec.dst_offset) } else { .Ok(spec.std_offset) }
+}
+
+pub fn time_zone_abbreviation(zone: str, seconds: i64) -> Result<str, str> {
+    let checked = check_zone_instant(zone, seconds)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let spec = match checked {
+        .Ok(v) => v,
+        .Err(_) => ZoneSpec { std_offset: 0, dst_offset: 0, std_abbr: "".clone(), dst_abbr: "".clone(), rule: 0 },
+    }
+    if spec_is_dst(spec, seconds) {
+        .Ok(spec.dst_abbr.clone())
+    } else {
+        .Ok(spec.std_abbr.clone())
+    }
+}
+
+// Wall-clock fields for a UTC instant in a named zone.
+pub fn zoned_datetime(zone: str, seconds: i64) -> Result<ZonedDateTime, str> {
+    let checked = check_zone_instant(zone, seconds)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let spec = match checked {
+        .Ok(v) => v,
+        .Err(_) => ZoneSpec { std_offset: 0, dst_offset: 0, std_abbr: "".clone(), dst_abbr: "".clone(), rule: 0 },
+    }
+    let dst = spec_is_dst(spec, seconds)
+    let offset = if dst { spec.dst_offset } else { spec.std_offset }
+    let local = seconds + offset
+    let days = floor_div(local, 86400)
+    let rem = local - days * 86400
+    let civil = civil_from_days(days)
+    .Ok(ZonedDateTime {
+        year: civil.0,
+        month: civil.1,
+        day: civil.2,
+        weekday: civil.3,
+        hour: (rem / 3600).to_u64(),
+        minute: ((rem % 3600) / 60).to_u64(),
+        second: (rem % 60).to_u64(),
+        offset_seconds: offset,
+        abbreviation: if dst { spec.dst_abbr.clone() } else { spec.std_abbr.clone() },
+        is_dst: dst,
+    })
+}
+
+pub fn format_unix_date_zone(locale: str, seconds: i64, zone: str) -> Result<str, str> {
+    let zoned = zoned_datetime(zone, seconds)
+    if zoned is .Err(msg) { return .Err(msg.clone()) }
+    let z = match zoned {
+        .Ok(v) => v,
+        .Err(_) => ZonedDateTime { year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0, second: 0, offset_seconds: 0, abbreviation: "".clone(), is_dst: false },
+    }
+    .Ok(format_date_long(locale, z.year, z.month, z.day))
+}
+
+pub fn format_unix_datetime_zone(locale: str, seconds: i64, zone: str) -> Result<str, str> {
+    let zoned = zoned_datetime(zone, seconds)
+    if zoned is .Err(msg) { return .Err(msg.clone()) }
+    let z = match zoned {
+        .Ok(v) => v,
+        .Err(_) => ZonedDateTime { year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0, second: 0, offset_seconds: 0, abbreviation: "".clone(), is_dst: false },
+    }
+    .Ok("${weekday_name(locale, z.weekday, false)}, ${format_date_long(locale, z.year, z.month, z.day)} ${format_time(locale, z.hour, z.minute, z.second)} ${z.abbreviation}")
+}
+
+// Wall-clock time in a named zone back to Unix seconds. A wall
+// time in the spring-forward gap is an error, and so is one in
+// the fall-back overlap; use unix_from_zoned_fold for the overlap.
+pub fn unix_from_zoned(zone: str, year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Result<i64, str> {
+    unix_from_zoned_inner(zone, year, month, day, hour, minute, second, false, false)
+}
+
+// As unix_from_zoned, with an explicit overlap choice:
+// second_occurrence false picks the daylight-time occurrence,
+// true picks the standard-time one an hour later. A wall time in
+// the spring-forward gap is still an error.
+pub fn unix_from_zoned_fold(zone: str, year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64, second_occurrence: bool) -> Result<i64, str> {
+    unix_from_zoned_inner(zone, year, month, day, hour, minute, second, true, second_occurrence)
+}
+
+fn unix_from_zoned_inner(zone: str, year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64, allow_fold: bool, second_occurrence: bool) -> Result<i64, str> {
+    let spec_opt = zone_spec(zone.trim())
+    if spec_opt is .None {
+        return .Err("unknown time zone: ${zone}")
+    }
+    let spec = match spec_opt {
+        .Some(v) => v,
+        .None => ZoneSpec { std_offset: 0, dst_offset: 0, std_abbr: "".clone(), dst_abbr: "".clone(), rule: 0 },
+    }
+    if year < 2008 || year > 9999 || month < 1 || month > 12 ||
+        day < 1 || day > days_in_month(year, month) ||
+        hour > 23 || minute > 59 || second > 59 {
+        return .Err("invalid wall-clock time for ${zone}: ${year}-${month}-${day} ${hour}:${minute}:${second}")
+    }
+    let naive = days_from_civil(year, month, day) * 86400 +
+        hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+    // A candidate instant is real only when the zone offset at that
+    // instant is the offset the candidate assumed. Both real means
+    // the overlap; neither means the gap.
+    let std_candidate = naive - spec.std_offset
+    let dst_candidate = naive - spec.dst_offset
+    let std_real = offset_at(spec, std_candidate) == spec.std_offset
+    let dst_real = spec.dst_offset != spec.std_offset &&
+        offset_at(spec, dst_candidate) == spec.dst_offset
+    let chosen: i64 = 0
+    if std_real && dst_real {
+        if !allow_fold {
+            return .Err("wall-clock time occurs twice in ${zone}: ${year}-${month}-${day} ${hour}:${minute}:${second}")
+        }
+        chosen = if second_occurrence { std_candidate } else { dst_candidate }
+    } else if dst_real {
+        chosen = dst_candidate
+    } else if std_real {
+        chosen = std_candidate
+    } else {
+        return .Err("wall-clock time does not occur in ${zone}: ${year}-${month}-${day} ${hour}:${minute}:${second}")
+    }
+    if chosen < 1199145600 || chosen > 253402300799 {
+        return .Err("instant is outside the supported range for ${zone}: 2008-01-01 through 9999-12-31 UTC")
+    }
+    .Ok(chosen)
+}
+
+fn offset_at(spec: ZoneSpec, seconds: i64) -> i64 {
+    if spec_is_dst(spec, seconds) { spec.dst_offset } else { spec.std_offset }
+}
+
+// ---------- JSON catalogs ----------
+
+struct Parser {
+    src: str
+    pos: u64
+}
+
+fn p_peek(p: Parser) -> u8 {
+    if p.pos >= p.src.len() { 0 } else { p.src.byte(p.pos) }
+}
+
+fn p_skip_ws(mut p: Parser) {
+    loop {
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn hex_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    -1
+}
+
+fn push_utf8(mut buf: std.bytes.Bytes, code: u64) {
+    if code < 128 {
+        buf.push_byte(code.to_u8())
+    } else if code < 2048 {
+        buf.push_byte((192 + code / 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    } else if code < 65536 {
+        buf.push_byte((224 + code / 4096).to_u8())
+        buf.push_byte((128 + (code / 64) % 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    } else {
+        buf.push_byte((240 + code / 262144).to_u8())
+        buf.push_byte((128 + (code / 4096) % 64).to_u8())
+        buf.push_byte((128 + (code / 64) % 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    }
+}
+
+fn p_hex4(mut p: Parser) -> Result<u64, str> {
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        if p.pos >= p.src.len() { return .Err("truncated \\u escape at ${p.pos}") }
+        let digit = hex_value(p.src.byte(p.pos))
+        if digit < 0 { return .Err("bad hex digit at ${p.pos}") }
+        value = value * 16 + digit.to_u64()
+        p.pos = p.pos + 1
+        i = i + 1
+    }
+    .Ok(value)
+}
+
+fn p_string(mut p: Parser) -> Result<str, str> {
+    if p_peek(p) != 34 { return .Err("expected string at ${p.pos}") }
+    p.pos = p.pos + 1
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if p.pos >= p.src.len() { return .Err("unterminated string") }
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            p.pos = p.pos + 1
+            break
+        }
+        if b == 92 {
+            p.pos = p.pos + 1
+            if p.pos >= p.src.len() { return .Err("unterminated escape") }
+            let esc = p.src.byte(p.pos)
+            p.pos = p.pos + 1
+            if esc == 34 { buf.push_byte(34) }
+            else if esc == 92 { buf.push_byte(92) }
+            else if esc == 47 { buf.push_byte(47) }
+            else if esc == 98 { buf.push_byte(8) }
+            else if esc == 102 { buf.push_byte(12) }
+            else if esc == 110 { buf.push_byte(10) }
+            else if esc == 114 { buf.push_byte(13) }
+            else if esc == 116 { buf.push_byte(9) }
+            else if esc == 117 {
+                let first = p_hex4(mut p)
+                if first is .Err(msg) { return .Err(msg.clone()) }
+                let code = match first { .Ok(v) => v, .Err(_) => 0 }
+                if code >= 55296 && code <= 56319 &&
+                    p.pos + 1 < p.src.len() &&
+                    p.src.byte(p.pos) == 92 && p.src.byte(p.pos + 1) == 117 {
+                    p.pos = p.pos + 2
+                    let second = p_hex4(mut p)
+                    if second is .Err(msg) { return .Err(msg.clone()) }
+                    let low = match second { .Ok(v) => v, .Err(_) => 0 }
+                    if low >= 56320 && low <= 57343 {
+                        push_utf8(mut buf, 65536 + (code - 55296) * 1024 + (low - 56320))
+                    } else {
+                        push_utf8(mut buf, 65533)
+                    }
+                } else if code >= 55296 && code <= 57343 {
+                    push_utf8(mut buf, 65533)
+                } else {
+                    push_utf8(mut buf, code)
+                }
+            } else {
+                return .Err("bad escape at ${p.pos}")
+            }
+            continue
+        }
+        buf.push_byte(b)
+        p.pos = p.pos + 1
+    }
+    let text = try buf.to_str()
+    match text {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("catalog text is not valid UTF-8".clone()),
+    }
+}
+
+fn p_value(mut p: Parser, mut out: Map<str, str>, prefix: str) -> Result<u64, str> {
+    p_skip_ws(mut p)
+    let b = p_peek(p)
+    if b == 123 {
+        return p_object(mut p, mut out, prefix)
+    }
+    if b == 91 {
+        p.pos = p.pos + 1
+        let count: u64 = 0
+        let index: u64 = 0
+        p_skip_ws(mut p)
+        if p_peek(p) == 93 {
+            p.pos = p.pos + 1
+            return .Ok(0)
+        }
+        loop {
+            let child = if prefix.is_empty() { "${index}" } else { "${prefix}.${index}" }
+            let r = p_value(mut p, mut out, child)
+            if r is .Err(msg) { return .Err(msg.clone()) }
+            count = count + (match r { .Ok(v) => v, .Err(_) => 0 })
+            index = index + 1
+            p_skip_ws(mut p)
+            if p_peek(p) == 44 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p_peek(p) == 93 {
+                p.pos = p.pos + 1
+                break
+            }
+            return .Err("expected ',' or ']' at ${p.pos}")
+        }
+        return .Ok(count)
+    }
+    if b == 34 {
+        let r = p_string(mut p)
+        if r is .Err(msg) { return .Err(msg.clone()) }
+        let value = match r { .Ok(v) => v, .Err(_) => "".clone() }
+        if prefix.is_empty() { return .Err("catalog root must be an object".clone()) }
+        out.insert(prefix.clone(), value)
+        return .Ok(1)
+    }
+    // Numbers, true, false and null carry no message text; skip them.
+    let start = p.pos
+    loop {
+        if p.pos >= p.src.len() { break }
+        let c = p.src.byte(p.pos)
+        let part = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) ||
+            c == 45 || c == 43 || c == 46
+        if !part { break }
+        p.pos = p.pos + 1
+    }
+    if p.pos == start { return .Err("unexpected character at ${p.pos}") }
+    .Ok(0)
+}
+
+fn p_object(mut p: Parser, mut out: Map<str, str>, prefix: str) -> Result<u64, str> {
+    p.pos = p.pos + 1
+    let count: u64 = 0
+    p_skip_ws(mut p)
+    if p_peek(p) == 125 {
+        p.pos = p.pos + 1
+        return .Ok(0)
+    }
+    loop {
+        p_skip_ws(mut p)
+        let key_r = p_string(mut p)
+        if key_r is .Err(msg) { return .Err(msg.clone()) }
+        let key = match key_r { .Ok(v) => v, .Err(_) => "".clone() }
+        p_skip_ws(mut p)
+        if p_peek(p) != 58 { return .Err("expected ':' at ${p.pos}") }
+        p.pos = p.pos + 1
+        let child = if prefix.is_empty() { key.clone() } else { "${prefix}.${key}" }
+        let r = p_value(mut p, mut out, child)
+        if r is .Err(msg) { return .Err(msg.clone()) }
+        count = count + (match r { .Ok(v) => v, .Err(_) => 0 })
+        p_skip_ws(mut p)
+        if p_peek(p) == 44 {
+            p.pos = p.pos + 1
+            continue
+        }
+        if p_peek(p) == 125 {
+            p.pos = p.pos + 1
+            break
+        }
+        return .Err("expected ',' or '}' at ${p.pos}")
+    }
+    .Ok(count)
+}
+
+// Parse a JSON catalog into flat dot keys. Nested objects and arrays
+// flatten: {"cart": {"items": {"one": "1 item"}}} gives the key
+// "cart.items.one". Non-string leaves are skipped.
+pub fn parse_catalog(json: str) -> Result<Map<str, str>, str> {
+    let p = Parser { src: json.clone(), pos: 0 }
+    p_skip_ws(mut p)
+    if p_peek(p) != 123 {
+        return .Err("catalog root must be a JSON object".clone())
+    }
+    let out = Map.new<str, str>()
+    let r = p_object(mut p, mut out, "")
+    if r is .Err(msg) { return .Err(msg.clone()) }
+    p_skip_ws(mut p)
+    if p.pos < p.src.len() {
+        return .Err("trailing content at ${p.pos}")
+    }
+    .Ok(out)
+}
+
+fn json_escape(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let rep = if b == 34 { "\\\"" }
+            else if b == 92 { "\\\\" }
+            else if b == 10 { "\\n" }
+            else if b == 13 { "\\r" }
+            else if b == 9 { "\\t" }
+            else { "" }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+// Flat entries back out as a pretty JSON object, insertion order kept.
+pub fn catalog_to_json(entries: Map<str, str>) -> str {
+    if entries.is_empty() { return "{}".clone() }
+    let lines = Vec.new<str>()
+    entries.for_each({ k, v =>
+        lines.push("  \"${json_escape(k)}\": \"${json_escape(v)}\"")
+    })
+    "{\n${std.text.join(lines, ",\n")}\n}"
+}

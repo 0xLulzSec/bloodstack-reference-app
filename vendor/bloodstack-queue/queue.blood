@@ -1,0 +1,794 @@
+namespace bloodstack_queue
+
+// bloodstack-queue: a persistent job queue in pure Blood Lang.
+//
+// Persistence is an append-only write-ahead log (WAL) file: every state
+// change appends one tab-separated, checksummed record to the log (only
+// that record is written, then flushed) before the in-memory state
+// changes, and opening a queue replays the log to rebuild state. A torn
+// final record (a crash mid-write) fails its checksum on replay and is
+// truncated away along with anything after it, so the queue always
+// recovers to the last fully written record. Jobs that were leased but
+// never acked when the process stopped become ready again on reopen:
+// delivery is at-least-once.
+//
+// Multiple Queue instances, in one process or several, may share one WAL
+// file. Every mutating operation takes an exclusive advisory file lock
+// (std.sys.Fs.lock_path on the WAL path) and, under that lock, refreshes
+// its in-memory state from the log if another writer changed it, so ids
+// are never duplicated, records are never lost or interleaved, and a job
+// leased by one writer is not leased again by another. The lock is held
+// only for the operation itself, never while a work() handler runs.
+// Inspection counts are a snapshot as of the last operation or reload().
+// Opening with the default options is the crash-recovery act: it makes
+// unacked leases ready again, which is right for a sole owner restarting
+// but would steal leases from live writers, so multi-writer setups open
+// with open_shared() (recover_leases: false) and call recover_leases()
+// explicitly once a lease holder is known to be gone.
+//
+// Time is explicit: callers pass `now_ms` (milliseconds, any epoch) to
+// enqueue/dequeue/fail/work, which keeps delayed jobs and retry backoff
+// deterministic and testable without a clock dependency.
+
+pub struct Job {
+    pub id: u64
+    pub kind: str
+    pub payload: str
+    pub attempts: u64
+    pub max_attempts: u64
+    pub run_at_ms: u64
+    pub last_error: str
+    state: u64
+}
+
+@derive(Copy)
+pub enum Outcome {
+    Retrying
+    DeadLettered
+    Unknown
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub processed: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub dead_lettered: u64
+}
+
+pub struct Queue {
+    path: str
+    // The valid WAL text this instance last saw or wrote. Compared
+    // against the file under the lock to detect other writers.
+    log: str
+    jobs: Vec<Job>
+    next_id: u64
+    base_backoff_ms: u64
+    max_backoff_ms: u64
+    // Stamp of the WAL file as last seen, for a stat-only fast path
+    // when nothing changed. Zero inode/mtime means "unknown, re-read".
+    stamp_len: u64
+    stamp_inode: u64
+    stamp_modified_ns: i64
+    stamp_changed_ns: i64
+    // True when in-memory state differs from replaying the log (leases
+    // recovered at open), which disables incremental refresh.
+    diverged: bool
+    // True to flush every record to stable storage before returning.
+    durable: bool
+}
+
+pub struct QueueOptions {
+    pub base_backoff_ms: u64
+    pub max_backoff_ms: u64
+    // Flush every record to stable storage before the operation returns.
+    pub durable: bool
+    // Make unacked leases ready again at open (sole-owner restart).
+    // Turn off when other writers may hold leases: use open_shared().
+    pub recover_leases: bool
+}
+
+// Default options: 1s backoff doubling to a 60s cap, operating-system
+// flushing, lease recovery at open.
+pub fn queue_options() -> QueueOptions {
+    QueueOptions {
+        base_backoff_ms: 1000,
+        max_backoff_ms: 60000,
+        durable: false,
+        recover_leases: true,
+    }
+}
+
+const READY: u64 = 0
+const LEASED: u64 = 1
+const DONE: u64 = 2
+const DEAD: u64 = 3
+
+// ---------- backoff ----------
+
+// Exponential backoff for the given delivery attempt (1-based):
+// base, 2*base, 4*base, ... capped at max_ms.
+pub fn backoff_ms(base_ms: u64, max_ms: u64, attempt: u64) -> u64 {
+    let delay = base_ms
+    let i: u64 = 1
+    loop {
+        if i >= attempt || delay >= max_ms { break }
+        delay = delay * 2
+        i = i + 1
+    }
+    if delay > max_ms { max_ms } else { delay }
+}
+
+// ---------- log encoding ----------
+
+fn escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 37 { buf.push_str("%25") }
+        else if b == 9 { buf.push_str("%09") }
+        else if b == 10 { buf.push_str("%0A") }
+        else if b == 13 { buf.push_str("%0D") }
+        else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn unescape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == 37 && i + 2 < s.len() {
+            let code = s[i + 1..i + 3]
+            if code == "25" { buf.push_byte(37); i = i + 3; continue }
+            if code == "09" { buf.push_byte(9); i = i + 3; continue }
+            if code == "0A" { buf.push_byte(10); i = i + 3; continue }
+            if code == "0D" { buf.push_byte(13); i = i + 3; continue }
+        }
+        buf.push_byte(s.byte(i))
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn checksum(s: str) -> u64 {
+    let h: u64 = 5381
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        h = (h * 33 + s.byte(i).to_u64()) % 1000000007
+        i = i + 1
+    }
+    h
+}
+
+fn record(fields: Vec<str>) -> str {
+    let body = std.text.join(fields, "\t")
+    "${body}\t#${checksum(body)}\n"
+}
+
+// Returns the record fields, or None when the line is torn/corrupt.
+fn parse_record(line: str) -> Option<Vec<str>> {
+    let parts = line.split("\t")
+    if parts.len() < 2 { return .None }
+    let tag = parts[parts.len() - 1]
+    if !tag.starts_with("#") { return .None }
+    let want = std.num.parse_u64(tag[1..tag.len()]) ?? 18446744073709551615
+    let fields = parts.slice(0, parts.len() - 1)
+    if checksum(std.text.join(fields, "\t")) != want { return .None }
+    .Some(fields)
+}
+
+fn num(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+// ---------- queue lifecycle ----------
+
+// Open (or create) the queue stored in the WAL file at `path`, replaying
+// the log. An empty path gives a volatile in-memory queue.
+// Default backoff: 1s base, doubling, capped at 60s.
+pub fn Queue.open(path: str) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Queue.open_with(path, 1000, 60000)?
+}
+
+pub fn Queue.open_with(path: str, base_backoff_ms: u64, max_backoff_ms: u64) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Queue.open_full(path, QueueOptions {
+        base_backoff_ms: base_backoff_ms,
+        max_backoff_ms: max_backoff_ms,
+        durable: false,
+        recover_leases: true,
+    })?
+}
+
+// Open for sharing one WAL file between writers: unacked leases are
+// left leased, so a starting writer never steals work from a live one.
+// If a writer dies holding leases, call recover_leases() to release
+// them once it is known to be gone.
+pub fn Queue.open_shared(path: str) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let options = queue_options()
+    options.recover_leases = false
+    Queue.open_full(path, options)?
+}
+
+pub fn Queue.open_with_options(path: str, options: QueueOptions) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Queue.open_full(path, options)?
+}
+
+// Open with a stable-storage flush after every record: an operation
+// that returns has its record on disk, at the cost of one flush per
+// operation. The default open is process-crash safe but leaves flushing
+// to the operating system, so a power loss can drop recent records
+// (a torn tail is still detected and truncated on recovery).
+pub fn Queue.open_durable(path: str) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let options = queue_options()
+    options.durable = true
+    Queue.open_full(path, options)?
+}
+
+pub fn Queue.open_with_durable(path: str, base_backoff_ms: u64, max_backoff_ms: u64) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Queue.open_full(path, QueueOptions {
+        base_backoff_ms: base_backoff_ms,
+        max_backoff_ms: max_backoff_ms,
+        durable: true,
+        recover_leases: true,
+    })?
+}
+
+priv fn Queue.open_full(path: str, options: QueueOptions) -> Queue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let q = Queue {
+        path: path.clone(),
+        log: "",
+        jobs: Vec.new<Job>(),
+        next_id: 1,
+        base_backoff_ms: options.base_backoff_ms,
+        max_backoff_ms: options.max_backoff_ms,
+        stamp_len: 0,
+        stamp_inode: 0,
+        stamp_modified_ns: 0,
+        stamp_changed_ns: 0,
+        diverged: false,
+        durable: options.durable,
+    }
+    if path.is_empty() { return q }
+    let lock = std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if std.sys.Fs.exists(path)? {
+        let raw = std.sys.Fs.read(path)?
+        let (valid_len, valid_text) = q.replay(raw)
+        if valid_len < raw.len() {
+            // Drop the torn/corrupt tail from the file itself, so later
+            // appends are not stranded behind an unreadable record.
+            truncate_wal(path, valid_len, options.durable)?
+        }
+        q.log = valid_text
+        q.refresh_stamp()
+    }
+    if options.recover_leases {
+        // Crash recovery: a lease that was never acked is delivered again.
+        let recovered = Vec.new<Job>()
+        for j in q.jobs {
+            let job = j.clone()
+            if job.state == LEASED { job.state = READY; q.diverged = true }
+            recovered.push(job)
+        }
+        q.jobs = recovered
+    }
+    q
+}
+
+// Replay raw WAL bytes into jobs/next_id from scratch. Returns the byte
+// length and text of the valid prefix. Replay stops at the first record
+// that is incomplete (no trailing newline), not valid UTF-8, fails its
+// checksum, or does not apply; everything from there on is a torn tail.
+priv fn Queue.replay(mut q: Queue, raw: Vec<u8>) -> (u64, str) {
+    q.jobs = Vec.new<Job>()
+    q.next_id = 1
+    let offset = q.apply_raw(raw, 0)
+    let valid_text = match try std.bytes.to_str(raw.slice(0, offset)) {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+    (offset, valid_text)
+}
+
+// Apply records from raw starting at byte offset `start`, stopping at
+// the first incomplete or corrupt record. Returns the offset just past
+// the last valid record.
+priv fn Queue.apply_raw(mut q: Queue, raw: Vec<u8>, start: u64) -> u64 {
+    let offset = start
+    loop {
+        if offset >= raw.len() { break }
+        // Find the end of this line.
+        let end = offset
+        loop {
+            if end >= raw.len() || raw[end] == 10 { break }
+            end = end + 1
+        }
+        if end >= raw.len() { break }  // no newline: torn final record
+        let line = match try std.bytes.to_str(raw.slice(offset, end)) {
+            .Ok(text) => text,
+            .Err(_) => break,
+        }
+        if !line.is_empty() {
+            let fields = parse_record(line)
+            if fields is .None { break }
+            if !q.apply(fields ?? Vec.new<str>()) { break }
+        }
+        offset = end + 1
+    }
+    offset
+}
+
+fn truncate_wal(path: str, len: u64, durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, len)?
+    if durable { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+}
+
+// Record the WAL file's stamp as last seen. Any failure leaves the
+// stamp unknown, which forces a re-read on the next operation.
+priv fn Queue.refresh_stamp(mut q: Queue) needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(q.path) {
+        .Ok(st) => {
+            q.stamp_len = st.len
+            q.stamp_inode = st.inode
+            q.stamp_modified_ns = st.modified.ns
+            q.stamp_changed_ns = st.changed.ns
+        },
+        .Err(_) => {
+            q.stamp_len = q.log.len()
+            q.stamp_inode = 0
+            q.stamp_modified_ns = 0
+            q.stamp_changed_ns = 0
+        },
+    }
+}
+
+// Bring in-memory state up to date with the WAL file. The caller must
+// hold the file lock. Unlike open(), this does not recover leases: a
+// job leased by another live writer stays leased.
+priv fn Queue.refresh_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.path.is_empty() { return }
+    if !std.sys.Fs.exists(q.path)? {
+        if q.log.is_empty() { return }
+        fail std.sys.IoError { kind: .NotFound, path: q.path.clone() }
+    }
+    let st = std.sys.Fs.stat(q.path)?
+    let stamp_known = q.stamp_inode != 0 || q.stamp_modified_ns != 0
+    if stamp_known && st.len == q.stamp_len && st.inode == q.stamp_inode
+        && st.modified.ns == q.stamp_modified_ns
+        && st.changed.ns == q.stamp_changed_ns {
+        return
+    }
+    let raw = std.sys.Fs.read(q.path)?
+    let text = match try std.bytes.to_str(raw) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+    if !text.is_empty() || raw.is_empty() {
+        if text == q.log {
+            q.refresh_stamp()
+            return
+        }
+        // Fast path: other writers only appended. Apply just the new
+        // suffix records instead of replaying the whole log. A torn or
+        // corrupt suffix falls through to a full rebuild, which also
+        // truncates the tail.
+        if !q.diverged && text.len() > q.log.len() && text.starts_with(q.log) {
+            let end = q.apply_raw(raw, q.log.len())
+            if end == raw.len() {
+                q.log = text
+                q.refresh_stamp()
+                return
+            }
+        }
+    }
+    let (valid_len, valid_text) = q.replay(raw)
+    if valid_len < raw.len() {
+        truncate_wal(q.path, valid_len, q.durable)?
+    }
+    q.log = valid_text
+    q.diverged = false
+    q.refresh_stamp()
+}
+
+// Refresh this instance's snapshot from the WAL file, picking up jobs
+// enqueued, leased, acked or compacted by other writers. Mutating
+// operations already do this under the lock; call reload() before
+// trusting the inspection counts in a multi-writer setup.
+pub fn Queue.reload(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.path.is_empty() { return }
+    let lock = std.sys.Fs.lock_path(q.path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    q.refresh_locked()?
+}
+
+// Release every outstanding lease back to ready, due at `now_ms`, and
+// return how many were recovered. This is the multi-writer crash
+// recovery path: call it when a lease holder is known to be gone (or
+// its leases have outlived a caller-chosen timeout), never while the
+// holder may still be working, or the job will be delivered twice.
+// Attempts and last_error are preserved, so a repeatedly crashing job
+// still dead-letters through fail().
+pub fn Queue.recover_leases(mut q: Queue, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !q.path.is_empty() {
+        let lock = std.sys.Fs.lock_path(q.path)?
+        defer std.sys.Fs.Lock.release(move lock)
+        q.refresh_locked()?
+        return q.recover_leases_locked(now_ms)?
+    }
+    q.recover_leases_locked(now_ms)?
+}
+
+priv fn Queue.recover_leases_locked(mut q: Queue, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let leased = Vec.new<u64>()
+    for j in q.jobs {
+        if j.state == LEASED { leased.push(j.id) }
+    }
+    for id in leased {
+        q.append_locked(["V", "${id}", "${now_ms}"])?
+        let _ = q.mutate(id, READY, false, now_ms, "", false)
+    }
+    leased.len()
+}
+
+priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
+    if f.is_empty() { return false }
+    let op = f[0]
+    if op == "N" && f.len() == 2 {
+        q.next_id = num(f[1])
+        return true
+    }
+    if op == "E" && f.len() == 6 {
+        let id = num(f[1])
+        q.jobs.push(Job {
+            id: id,
+            kind: unescape(f[2]),
+            payload: unescape(f[3]),
+            attempts: 0,
+            max_attempts: num(f[4]),
+            run_at_ms: num(f[5]),
+            last_error: "",
+            state: READY,
+        })
+        if id >= q.next_id { q.next_id = id + 1 }
+        return true
+    }
+    if op == "S" && f.len() == 9 {
+        let id = num(f[1])
+        q.jobs.push(Job {
+            id: id,
+            kind: unescape(f[2]),
+            payload: unescape(f[3]),
+            attempts: num(f[4]),
+            max_attempts: num(f[5]),
+            run_at_ms: num(f[6]),
+            last_error: unescape(f[7]),
+            state: num(f[8]),
+        })
+        if id >= q.next_id { q.next_id = id + 1 }
+        return true
+    }
+    if op == "L" && f.len() == 2 {
+        return q.mutate(num(f[1]), LEASED, true, 0, "", false)
+    }
+    if op == "A" && f.len() == 2 {
+        return q.mutate(num(f[1]), DONE, false, 0, "", false)
+    }
+    if op == "F" && f.len() == 4 {
+        return q.mutate(num(f[1]), READY, false, num(f[2]), unescape(f[3]), true)
+    }
+    if op == "D" && f.len() == 3 {
+        return q.mutate(num(f[1]), DEAD, false, 0, unescape(f[2]), true)
+    }
+    if op == "V" && f.len() == 3 {
+        // Lease recovery: back to ready, attempts and error preserved.
+        return q.mutate(num(f[1]), READY, false, num(f[2]), "", false)
+    }
+    if op == "R" && f.len() == 3 {
+        let ok = q.mutate(num(f[1]), READY, false, num(f[2]), "", true)
+        if ok { q.reset_attempts(num(f[1])) }
+        return ok
+    }
+    false
+}
+
+priv fn Queue.mutate(mut q: Queue, id: u64, state: u64, bump_attempt: bool, run_at_ms: u64, error: str, set_error: bool) -> bool {
+    let out = Vec.new<Job>()
+    let found = false
+    for j in q.jobs {
+        let job = j.clone()
+        if job.id == id {
+            found = true
+            job.state = state
+            if bump_attempt { job.attempts = job.attempts + 1 }
+            if state == READY { job.run_at_ms = run_at_ms }
+            if set_error { job.last_error = error.clone() }
+        }
+        out.push(job)
+    }
+    q.jobs = out
+    found
+}
+
+priv fn Queue.reset_attempts(mut q: Queue, id: u64) {
+    let out = Vec.new<Job>()
+    for j in q.jobs {
+        let job = j.clone()
+        if job.id == id { job.attempts = 0 }
+        out.push(job)
+    }
+    q.jobs = out
+}
+
+priv fn Queue.find(q: Queue, id: u64) -> Option<Job> {
+    for j in q.jobs {
+        if j.id == id { return .Some(j.clone()) }
+    }
+    .None
+}
+
+// Append one record to the WAL before applying it in memory, so a failed
+// write leaves the in-memory queue unchanged. Only the new record is
+// written (append mode, then a stable flush), never the whole log; the
+// caller must hold the file lock and have refreshed first. If the write
+// or flush fails part-way, a torn tail may remain in the file: the next
+// refresh truncates it, and a record that did reach the file is picked
+// up by that refresh even though this operation reported an error.
+priv fn Queue.append_locked(mut q: Queue, fields: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = record(fields)
+    if !q.path.is_empty() {
+        let fd = std.sys.Fs.open(q.path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+        if q.durable { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+    }
+    q.log.push(line)
+    if !q.path.is_empty() { q.refresh_stamp() }
+}
+
+// ---------- producer / consumer API ----------
+
+// Enqueue a job due immediately at `now_ms`. Returns the job id.
+pub fn Queue.enqueue(mut q: Queue, kind: str, payload: str, max_attempts: u64, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.path.is_empty() { return q.enqueue_locked(kind, payload, max_attempts, now_ms)? }
+    let lock = std.sys.Fs.lock_path(q.path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    q.refresh_locked()?
+    q.enqueue_locked(kind, payload, max_attempts, now_ms)?
+}
+
+priv fn Queue.enqueue_locked(mut q: Queue, kind: str, payload: str, max_attempts: u64, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    q.enqueue_at_locked(kind, payload, max_attempts, now_ms)?
+}
+
+// Enqueue a job due at `run_at_ms` (a delayed job when that is in the future).
+pub fn Queue.enqueue_at(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.path.is_empty() { return q.enqueue_at_locked(kind, payload, max_attempts, run_at_ms)? }
+    let lock = std.sys.Fs.lock_path(q.path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    q.refresh_locked()?
+    q.enqueue_at_locked(kind, payload, max_attempts, run_at_ms)?
+}
+
+priv fn Queue.enqueue_at_locked(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = q.next_id
+    let tries = if max_attempts == 0 { 1 } else { max_attempts }
+    q.append_locked(["E", "${id}", escape(kind), escape(payload), "${tries}", "${run_at_ms}"])?
+    q.jobs.push(Job {
+        id: id,
+        kind: kind.clone(),
+        payload: payload.clone(),
+        attempts: 0,
+        max_attempts: tries,
+        run_at_ms: run_at_ms,
+        last_error: "",
+        state: READY,
+    })
+    q.next_id = id + 1
+    id
+}
+
+// Lease the oldest due job (FIFO among jobs due at `now_ms`), counting
+// this delivery as an attempt. Returns None when nothing is due.
+pub fn Queue.dequeue(mut q: Queue, now_ms: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.path.is_empty() { return q.dequeue_locked(now_ms)? }
+    let lock = std.sys.Fs.lock_path(q.path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    q.refresh_locked()?
+    q.dequeue_locked(now_ms)?
+}
+
+priv fn Queue.dequeue_locked(mut q: Queue, now_ms: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let best = 0
+    let found = false
+    let i: u64 = 0
+    loop {
+        if i >= q.jobs.len() { break }
+        let j = q.jobs[i]
+        if j.state == READY && j.run_at_ms <= now_ms {
+            if !found || j.id < q.jobs[best].id {
+                best = i
+                found = true
+            }
+        }
+        i = i + 1
+    }
+    if !found { return .None }
+    let id = q.jobs[best].id
+    q.append_locked(["L", "${id}"])?
+    let _ = q.mutate(id, LEASED, true, 0, "", false)
+    q.find(id)
+}
+
+// Acknowledge successful completion. False when the id is unknown or the
+// job was already acked.
+pub fn Queue.ack(mut q: Queue, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.path.is_empty() { return q.ack_locked(id)? }
+    let lock = std.sys.Fs.lock_path(q.path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    q.refresh_locked()?
+    q.ack_locked(id)?
+}
+
+priv fn Queue.ack_locked(mut q: Queue, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let job = q.find(id)
+    if job is .None { return false }
+    if (job ?? q.jobs[0].clone()).state == DONE { return false }
+    q.append_locked(["A", "${id}"])?
+    q.mutate(id, DONE, false, 0, "", false)
+}
+
+// Report a failed delivery. The job is retried after exponential backoff
+// until its attempts reach max_attempts, then it moves to the dead-letter
+// set with `error` recorded.
+pub fn Queue.fail(mut q: Queue, id: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.path.is_empty() { return q.fail_locked(id, now_ms, error)? }
+    let lock = std.sys.Fs.lock_path(q.path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    q.refresh_locked()?
+    q.fail_locked(id, now_ms, error)?
+}
+
+priv fn Queue.fail_locked(mut q: Queue, id: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = q.find(id)
+    if found is .None { return .Unknown }
+    let job = found ?? q.jobs[0].clone()
+    if job.state == DONE || job.state == DEAD { return .Unknown }
+    if job.attempts >= job.max_attempts {
+        q.append_locked(["D", "${id}", escape(error)])?
+        let _ = q.mutate(id, DEAD, false, 0, error, true)
+        return .DeadLettered
+    }
+    let run_at = now_ms + backoff_ms(q.base_backoff_ms, q.max_backoff_ms, job.attempts)
+    q.append_locked(["F", "${id}", "${run_at}", escape(error)])?
+    let _ = q.mutate(id, READY, false, run_at, error, true)
+    .Retrying
+}
+
+// Move a dead-lettered job back to ready with its attempt count reset.
+pub fn Queue.requeue_dead(mut q: Queue, id: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.path.is_empty() { return q.requeue_dead_locked(id, now_ms)? }
+    let lock = std.sys.Fs.lock_path(q.path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    q.refresh_locked()?
+    q.requeue_dead_locked(id, now_ms)?
+}
+
+priv fn Queue.requeue_dead_locked(mut q: Queue, id: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = q.find(id)
+    if found is .None { return false }
+    if (found ?? q.jobs[0].clone()).state != DEAD { return false }
+    q.append_locked(["R", "${id}", "${now_ms}"])?
+    let ok = q.mutate(id, READY, false, now_ms, "", true)
+    q.reset_attempts(id)
+    ok
+}
+
+// ---------- inspection ----------
+
+pub fn Queue.dead_letters(q: Queue) -> Vec<Job> {
+    let out = Vec.new<Job>()
+    for j in q.jobs {
+        if j.state == DEAD { out.push(j.clone()) }
+    }
+    out
+}
+
+pub fn Queue.pending_count(q: Queue) -> u64 {
+    let n: u64 = 0
+    for j in q.jobs {
+        if j.state == READY || j.state == LEASED { n = n + 1 }
+    }
+    n
+}
+
+pub fn Queue.due_count(q: Queue, now_ms: u64) -> u64 {
+    let n: u64 = 0
+    for j in q.jobs {
+        if j.state == READY && j.run_at_ms <= now_ms { n = n + 1 }
+    }
+    n
+}
+
+pub fn Queue.leased_count(q: Queue) -> u64 {
+    let n: u64 = 0
+    for j in q.jobs {
+        if j.state == LEASED { n = n + 1 }
+    }
+    n
+}
+
+// ---------- worker loop ----------
+
+// Drain up to `max_jobs` due jobs through `handler`. The handler returns
+// "" on success (the job is acked) or an error message (the job is failed
+// and retried / dead-lettered per its attempt budget).
+pub fn Queue.work(mut q: Queue, now_ms: u64, max_jobs: u64, handler: (Job) -> str) -> Stats needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stats = Stats { processed: 0, succeeded: 0, failed: 0, dead_lettered: 0 }
+    loop {
+        if stats.processed >= max_jobs { break }
+        let next = q.dequeue(now_ms)?
+        if next is .None { break }
+        let job = next ?? q.jobs[0].clone()
+        stats.processed = stats.processed + 1
+        let error = handler(job)
+        if error.is_empty() {
+            let _ = q.ack(job.id)?
+            stats.succeeded = stats.succeeded + 1
+        } else {
+            let outcome = q.fail(job.id, now_ms, error)?
+            stats.failed = stats.failed + 1
+            if outcome is .DeadLettered { stats.dead_lettered = stats.dead_lettered + 1 }
+        }
+    }
+    stats
+}
+
+// ---------- compaction ----------
+
+// Rewrite the WAL as a snapshot of live jobs plus the id counter,
+// dropping acked jobs and superseded records.
+pub fn Queue.compact(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.path.is_empty() { q.compact_locked()?; return }
+    let lock = std.sys.Fs.lock_path(q.path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    q.refresh_locked()?
+    q.compact_locked()?
+}
+
+priv fn Queue.compact_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    out.push(record(["N", "${q.next_id}"]))
+    let live = Vec.new<Job>()
+    for j in q.jobs {
+        if j.state != DONE {
+            live.push(j.clone())
+            out.push(record([
+                "S", "${j.id}", escape(j.kind), escape(j.payload),
+                "${j.attempts}", "${j.max_attempts}", "${j.run_at_ms}",
+                escape(j.last_error), "${j.state}",
+            ]))
+        }
+    }
+    if !q.path.is_empty() {
+        // Atomic replace under the lock, so a crash mid-compaction
+        // leaves either the old log or the snapshot; durable queues
+        // also flush it to stable storage.
+        if q.durable {
+            std.sys.Fs.write_durable(q.path, std.bytes.of_str(out), std.os.SyncMode.Stable)?
+        } else {
+            std.sys.Fs.write_atomic(q.path, std.bytes.of_str(out))?
+        }
+    }
+    q.log = out
+    q.jobs = live
+    q.diverged = false
+    if !q.path.is_empty() { q.refresh_stamp() }
+}

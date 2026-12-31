@@ -1,0 +1,980 @@
+namespace bloodstack_auth
+
+// Pure-Blood public-key verification: RSA PKCS#1 v1.5 (RS256,
+// RS384, RS512), ECDSA over NIST P-256/P-384/P-521 (ES256, ES384,
+// ES512), and SHA-384/SHA-512. The standard library crypto module
+// offers SHA-256, HMAC, and Ed25519 but no RSA or ECDSA, so the
+// bignum arithmetic here is implemented from scratch on 26-bit
+// limbs with Montgomery multiplication (CIOS). 26-bit limbs keep
+// every intermediate product and carry sum far inside u64, so no
+// wrapping arithmetic is needed anywhere in the bignum code.
+//
+// Everything verified here is public data (public keys, signatures,
+// messages), so the scalar multiplication and modexp are not
+// constant-time and must never be reused with secret exponents or
+// private keys. There is deliberately no signing or key generation.
+//
+// RSA keys are accepted from 2048 to 4096 bits with an odd public
+// exponent of at most 64 bits. The encoded message is compared in
+// full, in constant time, against the expected EMSA-PKCS1-v1_5
+// encoding, so no prefix-parsing shortcut exists. ECDSA public
+// points are checked on-curve, r and s must lie in [1, n-1], and
+// the hash is truncated to the order bit length per FIPS 186-4.
+
+// ---------- SHA-384 / SHA-512 (FIPS 180-4) ----------
+
+priv fn add64(a: u64, b: u64) -> u64 {
+    // Wrapping addition without relying on overflow behaviour.
+    if b > 18446744073709551615 - a {
+        a - (18446744073709551615 - b) - 1
+    } else {
+        a + b
+    }
+}
+
+priv fn rotr64(x: u64, n: u64) -> u64 {
+    (x >> n) | (x << (64 - n))
+}
+
+priv fn sha512_k() -> Vec<u64> {
+    [
+        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+        0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0xfc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x6ca6351e003826f, 0x142929670a0e6e70,
+        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+        0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+        0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+        0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+        0x6f067aa72176fba, 0xa637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+    ]
+}
+
+priv fn sha512_family(message: Vec<u8>, is_384: bool) -> Vec<u8> {
+    let h: Vec<u64> = if is_384 {
+        [
+            0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+            0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+        ]
+    } else {
+        [
+            0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+            0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+        ]
+    }
+    let padded = message.clone()
+    let bit_len_lo = message.len() * 8
+    let bit_len_hi = message.len() >> 61
+    padded.push(0x80)
+    loop {
+        if padded.len() % 128 == 112 { break }
+        padded.push(0)
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        padded.push((bit_len_hi >> (56 - i * 8)).to_u8())
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= 8 { break }
+        padded.push((bit_len_lo >> (56 - i * 8)).to_u8())
+        i = i + 1
+    }
+    let k = sha512_k()
+    let block_start: u64 = 0
+    loop {
+        if block_start >= padded.len() { break }
+        let w = Vec.new<u64>()
+        let t: u64 = 0
+        loop {
+            if t >= 80 { break }
+            if t < 16 {
+                let word: u64 = 0
+                let j: u64 = 0
+                loop {
+                    if j >= 8 { break }
+                    word = (word << 8) | padded[block_start + t * 8 + j].to_u64()
+                    j = j + 1
+                }
+                w.push(word)
+            } else {
+                let s0 = rotr64(w[t - 15], 1) ^ rotr64(w[t - 15], 8) ^ (w[t - 15] >> 7)
+                let s1 = rotr64(w[t - 2], 19) ^ rotr64(w[t - 2], 61) ^ (w[t - 2] >> 6)
+                w.push(add64(add64(w[t - 16], s0), add64(w[t - 7], s1)))
+            }
+            t = t + 1
+        }
+        let a = h[0]
+        let b = h[1]
+        let c = h[2]
+        let d = h[3]
+        let e = h[4]
+        let f = h[5]
+        let g = h[6]
+        let hh = h[7]
+        t = 0
+        loop {
+            if t >= 80 { break }
+            let big_s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41)
+            let ch = (e & f) ^ ((~e) & g)
+            let temp1 = add64(add64(add64(hh, big_s1), add64(ch, k[t])), w[t])
+            let big_s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = add64(big_s0, maj)
+            hh = g
+            g = f
+            f = e
+            e = add64(d, temp1)
+            d = c
+            c = b
+            b = a
+            a = add64(temp1, temp2)
+            t = t + 1
+        }
+        h[0] = add64(h[0], a)
+        h[1] = add64(h[1], b)
+        h[2] = add64(h[2], c)
+        h[3] = add64(h[3], d)
+        h[4] = add64(h[4], e)
+        h[5] = add64(h[5], f)
+        h[6] = add64(h[6], g)
+        h[7] = add64(h[7], hh)
+        block_start = block_start + 128
+    }
+    let out = Vec.new<u8>()
+    let words = if is_384 { 6 } else { 8 }
+    i = 0
+    loop {
+        if i >= words { break }
+        let j: u64 = 0
+        loop {
+            if j >= 8 { break }
+            out.push((h[i] >> (56 - j * 8)).to_u8())
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn sha512(message: Vec<u8>) -> Vec<u8> {
+    sha512_family(message, false)
+}
+
+pub fn sha384(message: Vec<u8>) -> Vec<u8> {
+    sha512_family(message, true)
+}
+
+// Hash by canonical name: "SHA-256", "SHA-384", or "SHA-512".
+// Any other name returns an empty vector; callers must refuse it.
+pub fn hash_digest(alg: str, message: Vec<u8>) -> Vec<u8> {
+    if alg == "SHA-256" { return sha256_digest(message) }
+    if alg == "SHA-384" { return sha384(message) }
+    if alg == "SHA-512" { return sha512(message) }
+    Vec.new<u8>()
+}
+
+// ---------- bignum on 26-bit limbs, Montgomery multiplication ----------
+
+const LIMB_BITS: u64 = 26
+const LIMB_MASK: u64 = 67108863
+
+priv fn bn_zero(n: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out.push(0)
+        i = i + 1
+    }
+    out
+}
+
+priv fn bn_one(n: u64) -> Vec<u64> {
+    let out = bn_zero(n)
+    if n > 0 { out[0] = 1 }
+    out
+}
+
+priv fn bn_from_bytes(bs: Vec<u8>, n: u64) -> Vec<u64> {
+    let out = bn_zero(n)
+    let bi: u64 = 0
+    loop {
+        if bi >= bs.len() { break }
+        let carry = bs[bi].to_u64()
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let v = out[i] * 256 + carry
+            out[i] = v & LIMB_MASK
+            carry = v >> LIMB_BITS
+            i = i + 1
+        }
+        bi = bi + 1
+    }
+    out
+}
+
+priv fn bn_to_bytes(limbs_in: Vec<u64>, nbytes: u64) -> Vec<u8> {
+    let limbs = limbs_in.clone()
+    let out = bn_zero(nbytes)
+    let pos = nbytes
+    loop {
+        if pos == 0 { break }
+        pos = pos - 1
+        let rem: u64 = 0
+        let i = limbs.len()
+        loop {
+            if i == 0 { break }
+            i = i - 1
+            let cur = rem * 67108864 + limbs[i]
+            limbs[i] = cur / 256
+            rem = cur % 256
+        }
+        out[pos] = rem
+    }
+    let bytes = Vec.new<u8>()
+    for v in out { bytes.push(v.to_u8()) }
+    bytes
+}
+
+priv fn bn_cmp(a: Vec<u64>, b: Vec<u64>) -> i64 {
+    let i = a.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if a[i] > b[i] { return 1 }
+        if a[i] < b[i] { return -1 }
+    }
+    0
+}
+
+priv fn bn_is_zero(a: Vec<u64>) -> bool {
+    for v in a {
+        if v != 0 { return false }
+    }
+    true
+}
+
+// a - b, requiring a >= b, same limb count.
+priv fn bn_sub(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out = bn_zero(a.len())
+    let borrow: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        let need = b[i] + borrow
+        if a[i] >= need {
+            out[i] = a[i] - need
+            borrow = 0
+        } else {
+            out[i] = a[i] + 67108864 - need
+            borrow = 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+// a + b, requiring the sum to fit the limb count.
+priv fn bn_add(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out = bn_zero(a.len())
+    let carry: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        let v = a[i] + b[i] + carry
+        out[i] = v & LIMB_MASK
+        carry = v >> LIMB_BITS
+        i = i + 1
+    }
+    out
+}
+
+priv struct MontCtx {
+    m: Vec<u64>
+    n: u64
+    mprime: u64
+    r_mod: Vec<u64>
+    r2_mod: Vec<u64>
+}
+
+priv fn mont_addmod(ctx: MontCtx, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    if bn_is_zero(b) { return a.clone() }
+    let m_minus_b = bn_sub(ctx.m, b)
+    if bn_cmp(a, m_minus_b) >= 0 {
+        bn_sub(a, m_minus_b)
+    } else {
+        bn_add(a, b)
+    }
+}
+
+priv fn mont_submod(ctx: MontCtx, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    if bn_cmp(a, b) >= 0 {
+        bn_sub(a, b)
+    } else {
+        bn_add(a, bn_sub(ctx.m, b))
+    }
+}
+
+// Montgomery context for an odd modulus given big-endian. The
+// caller has already range-checked the modulus.
+priv fn mont_ctx(modulus: Vec<u8>) -> MontCtx {
+    let bit_len = modulus.len() * 8
+    let n = (bit_len + LIMB_BITS - 1) / LIMB_BITS
+    let m = bn_from_bytes(modulus, n)
+    // mprime = -m^{-1} mod 2^26 by Newton iteration.
+    let inv: u64 = 1
+    let iter: u64 = 0
+    loop {
+        if iter >= 5 { break }
+        let t = (m[0] * inv) & LIMB_MASK
+        let diff = (2 + 67108864 - t) & LIMB_MASK
+        inv = (inv * diff) & LIMB_MASK
+        iter = iter + 1
+    }
+    let mprime = (67108864 - inv) & LIMB_MASK
+    let ctx = MontCtx {
+        m: m,
+        n: n,
+        mprime: mprime,
+        r_mod: bn_one(n),
+        r2_mod: bn_one(n),
+    }
+    // r_mod = 2^(26n) mod m, r2_mod = 2^(52n) mod m, by doubling.
+    let r = bn_one(n)
+    let i: u64 = 0
+    loop {
+        if i >= LIMB_BITS * n { break }
+        r = mont_addmod(ctx, r, r)
+        i = i + 1
+    }
+    ctx.r_mod = r.clone()
+    i = 0
+    loop {
+        if i >= LIMB_BITS * n { break }
+        r = mont_addmod(ctx, r, r)
+        i = i + 1
+    }
+    ctx.r2_mod = r
+    ctx
+}
+
+// CIOS Montgomery multiplication: returns a*b*R^{-1} mod m for
+// a, b < m. All intermediates fit u64 with wide margin: limb
+// products are below 2^52 and carry stays below 2^27.
+priv fn mont_mul(ctx: MontCtx, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let n = ctx.n
+    let t = bn_zero(n + 2)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let carry: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= n { break }
+            let sum = t[j] + a[j] * b[i] + carry
+            t[j] = sum & LIMB_MASK
+            carry = sum >> LIMB_BITS
+            j = j + 1
+        }
+        let sum = t[n] + carry
+        t[n] = sum & LIMB_MASK
+        t[n + 1] = sum >> LIMB_BITS
+        let q = (t[0] * ctx.mprime) & LIMB_MASK
+        carry = 0
+        j = 0
+        loop {
+            if j >= n { break }
+            let s = t[j] + q * ctx.m[j] + carry
+            carry = s >> LIMB_BITS
+            if j > 0 { t[j - 1] = s & LIMB_MASK }
+            j = j + 1
+        }
+        let s = t[n] + carry
+        t[n - 1] = s & LIMB_MASK
+        t[n] = t[n + 1] + (s >> LIMB_BITS)
+        t[n + 1] = 0
+        i = i + 1
+    }
+    let out = bn_zero(n)
+    let j: u64 = 0
+    loop {
+        if j >= n { break }
+        out[j] = t[j]
+        j = j + 1
+    }
+    if t[n] > 0 || bn_cmp(out, ctx.m) >= 0 {
+        out = bn_sub(out, ctx.m)
+    }
+    out
+}
+
+priv fn mont_to(ctx: MontCtx, a: Vec<u64>) -> Vec<u64> {
+    mont_mul(ctx, a, ctx.r2_mod)
+}
+
+priv fn mont_from(ctx: MontCtx, a: Vec<u64>) -> Vec<u64> {
+    mont_mul(ctx, a, bn_one(ctx.n))
+}
+
+// base_mont ^ exp in Montgomery form; exp is big-endian bytes.
+// Public exponents only: this is square-and-multiply, not
+// constant-time.
+priv fn mont_pow(ctx: MontCtx, base_mont: Vec<u64>, exp: Vec<u8>) -> Vec<u64> {
+    let result = ctx.r_mod.clone()
+    let bi: u64 = 0
+    loop {
+        if bi >= exp.len() { break }
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 { break }
+            result = mont_mul(ctx, result, result)
+            if (exp[bi] >> (7 - bit).to_u8()) & 1 == 1 {
+                result = mont_mul(ctx, result, base_mont)
+            }
+            bit = bit + 1
+        }
+        bi = bi + 1
+    }
+    result
+}
+
+priv fn bytes_bit_len(bs: Vec<u8>) -> u64 {
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        if bs[i] != 0 {
+            let top = bs[i]
+            let bits: u64 = 0
+            loop {
+                if top == 0 { break }
+                bits = bits + 1
+                top = top >> 1
+            }
+            return (bs.len() - i - 1) * 8 + bits
+        }
+        i = i + 1
+    }
+    0
+}
+
+// ---------- RSA PKCS#1 v1.5 verification (RS256/384/512) ----------
+
+priv fn digest_info_prefix(hash_alg: str) -> Vec<u8> {
+    let hex = if hash_alg == "SHA-256" {
+        "3031300d060960864801650304020105000420"
+    } else if hash_alg == "SHA-384" {
+        "3041300d060960864801650304020205000430"
+    } else if hash_alg == "SHA-512" {
+        "3051300d060960864801650304020305000440"
+    } else { "" }
+    match hex_decode(hex) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+// Verifies an RSASSA-PKCS1-v1_5 signature. modulus and exponent
+// are big-endian without leading zero bytes; hash_alg is
+// "SHA-256", "SHA-384", or "SHA-512". Returns false for every
+// malformed key, signature, or mismatch: no error oracle.
+pub fn rsa_pkcs1_v15_verify(modulus: Vec<u8>, exponent: Vec<u8>, hash_alg: str, message: Vec<u8>, signature: Vec<u8>) -> bool {
+    if modulus.is_empty() || modulus[0] == 0 { return false }
+    let mod_bits = bytes_bit_len(modulus)
+    if mod_bits < 2048 || mod_bits > 4096 { return false }
+    if modulus[modulus.len() - 1] & 1 == 0 { return false }
+    // Exponent capped at 32 bits: larger exponents are a
+    // verification-cost amplifier with no legitimate use here.
+    if exponent.is_empty() || exponent.len() > 4 || exponent[0] == 0 {
+        return false
+    }
+    if exponent[exponent.len() - 1] & 1 == 0 { return false }
+    if exponent.len() == 1 && exponent[0] < 3 { return false }
+    let digest = hash_digest(hash_alg, message)
+    if digest.is_empty() { return false }
+    let k = modulus.len()
+    if signature.len() != k { return false }
+    let ctx = mont_ctx(modulus)
+    let sig_bn = bn_from_bytes(signature, ctx.n)
+    if bn_cmp(sig_bn, ctx.m) >= 0 { return false }
+    let m_mont = mont_pow(ctx, mont_to(ctx, sig_bn), exponent)
+    let em = bn_to_bytes(mont_from(ctx, m_mont), k)
+    // Expected EMSA-PKCS1-v1_5 encoding, compared in full.
+    let prefix = digest_info_prefix(hash_alg)
+    let t_len = prefix.len() + digest.len()
+    if k < t_len + 11 { return false }
+    let expected = Vec.new<u8>()
+    expected.push(0)
+    expected.push(1)
+    let i: u64 = 0
+    loop {
+        if i >= k - t_len - 3 { break }
+        expected.push(0xff)
+        i = i + 1
+    }
+    expected.push(0)
+    for b in prefix { expected.push(b) }
+    for b in digest { expected.push(b) }
+    constant_time_eq(em, expected)
+}
+
+// ---------- ECDSA verification (P-256, P-384, P-521) ----------
+
+priv struct EcCurve {
+    coord_len: u64
+    p: Vec<u8>
+    b: Vec<u8>
+    gx: Vec<u8>
+    gy: Vec<u8>
+    order: Vec<u8>
+}
+
+priv fn ec_hex(s: str) -> Vec<u8> {
+    match hex_decode(s) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+priv fn ec_curve(name: str) -> EcCurve {
+    if name == "P-384" {
+        return EcCurve {
+            coord_len: 48,
+            p: ec_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"),
+            b: ec_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"),
+            gx: ec_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+            gy: ec_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+            order: ec_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"),
+        }
+    }
+    if name == "P-521" {
+        return EcCurve {
+            coord_len: 66,
+            p: ec_hex("01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            b: ec_hex("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00"),
+            gx: ec_hex("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66"),
+            gy: ec_hex("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"),
+            order: ec_hex("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"),
+        }
+    }
+    // P-256 is the default; callers validate the name first.
+    EcCurve {
+        coord_len: 32,
+        p: ec_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+        b: ec_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"),
+        gx: ec_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+        gy: ec_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+        order: ec_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+    }
+}
+
+priv struct EcPoint {
+    x: Vec<u64>
+    y: Vec<u64>
+    z: Vec<u64>
+    infinity: bool
+}
+
+priv fn ec_infinity(ctx: MontCtx) -> EcPoint {
+    EcPoint {
+        x: bn_zero(ctx.n),
+        y: bn_one(ctx.n),
+        z: bn_zero(ctx.n),
+        infinity: true,
+    }
+}
+
+// Jacobian doubling for a = -3 curves (all three NIST curves here).
+priv fn ec_double(ctx: MontCtx, pt: EcPoint) -> EcPoint {
+    if pt.infinity || bn_is_zero(pt.y) { return ec_infinity(ctx) }
+    let delta = mont_mul(ctx, pt.z, pt.z)
+    let gamma = mont_mul(ctx, pt.y, pt.y)
+    let beta = mont_mul(ctx, pt.x, gamma)
+    let alpha = mont_mul(ctx,
+        mont_submod(ctx, pt.x, delta),
+        mont_addmod(ctx, pt.x, delta))
+    alpha = mont_addmod(ctx, mont_addmod(ctx, alpha, alpha), alpha)
+    let beta4 = mont_addmod(ctx, mont_addmod(ctx, beta, beta),
+        mont_addmod(ctx, beta, beta))
+    let beta8 = mont_addmod(ctx, beta4, beta4)
+    let x3 = mont_submod(ctx, mont_mul(ctx, alpha, alpha), beta8)
+    let yz = mont_addmod(ctx, pt.y, pt.z)
+    let z3 = mont_submod(ctx,
+        mont_submod(ctx, mont_mul(ctx, yz, yz), gamma), delta)
+    let gamma2 = mont_mul(ctx, gamma, gamma)
+    let gamma8 = mont_addmod(ctx,
+        mont_addmod(ctx, mont_addmod(ctx, gamma2, gamma2),
+            mont_addmod(ctx, gamma2, gamma2)),
+        mont_addmod(ctx, mont_addmod(ctx, gamma2, gamma2),
+            mont_addmod(ctx, gamma2, gamma2)))
+    let y3 = mont_submod(ctx,
+        mont_mul(ctx, alpha, mont_submod(ctx, beta4, x3)), gamma8)
+    EcPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+priv fn ec_add(ctx: MontCtx, p1: EcPoint, p2: EcPoint) -> EcPoint {
+    if p1.infinity { return p2.clone() }
+    if p2.infinity { return p1.clone() }
+    let z1z1 = mont_mul(ctx, p1.z, p1.z)
+    let z2z2 = mont_mul(ctx, p2.z, p2.z)
+    let u1 = mont_mul(ctx, p1.x, z2z2)
+    let u2 = mont_mul(ctx, p2.x, z1z1)
+    let s1 = mont_mul(ctx, mont_mul(ctx, p1.y, p2.z), z2z2)
+    let s2 = mont_mul(ctx, mont_mul(ctx, p2.y, p1.z), z1z1)
+    if bn_cmp(u1, u2) == 0 {
+        if bn_cmp(s1, s2) != 0 { return ec_infinity(ctx) }
+        return ec_double(ctx, p1)
+    }
+    let h = mont_submod(ctx, u2, u1)
+    let h2 = mont_addmod(ctx, h, h)
+    let i = mont_mul(ctx, h2, h2)
+    let j = mont_mul(ctx, h, i)
+    let r = mont_submod(ctx, s2, s1)
+    r = mont_addmod(ctx, r, r)
+    let v = mont_mul(ctx, u1, i)
+    let v2 = mont_addmod(ctx, v, v)
+    let x3 = mont_submod(ctx,
+        mont_submod(ctx, mont_mul(ctx, r, r), j), v2)
+    let s1j = mont_mul(ctx, s1, j)
+    let y3 = mont_submod(ctx,
+        mont_mul(ctx, r, mont_submod(ctx, v, x3)),
+        mont_addmod(ctx, s1j, s1j))
+    let zsum = mont_addmod(ctx, p1.z, p2.z)
+    let z3 = mont_mul(ctx,
+        mont_submod(ctx,
+            mont_submod(ctx, mont_mul(ctx, zsum, zsum), z1z1), z2z2),
+        h)
+    EcPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+priv fn ec_scalar_mul(ctx: MontCtx, pt: EcPoint, scalar: Vec<u8>) -> EcPoint {
+    let result = ec_infinity(ctx)
+    let bi: u64 = 0
+    loop {
+        if bi >= scalar.len() { break }
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 { break }
+            result = ec_double(ctx, result)
+            if (scalar[bi] >> (7 - bit).to_u8()) & 1 == 1 {
+                result = ec_add(ctx, result, pt)
+            }
+            bit = bit + 1
+        }
+        bi = bi + 1
+    }
+    result
+}
+
+priv fn ec_point_from_affine(ctx: MontCtx, curve: EcCurve, x_bytes: Vec<u8>, y_bytes: Vec<u8>) -> EcPoint {
+    EcPoint {
+        x: mont_to(ctx, bn_from_bytes(x_bytes, ctx.n)),
+        y: mont_to(ctx, bn_from_bytes(y_bytes, ctx.n)),
+        z: ctx.r_mod.clone(),
+        infinity: false,
+    }
+}
+
+// Checks that (x, y) is a point on the named curve with
+// coordinates in range. Registration paths that accept a public
+// key without a signature (WebAuthn "none" attestation) must run
+// this before storing the key.
+pub fn ec_public_key_valid(curve_name: str, x: Vec<u8>, y: Vec<u8>) -> bool {
+    if curve_name != "P-256" && curve_name != "P-384" && curve_name != "P-521" {
+        return false
+    }
+    let curve = ec_curve(curve_name)
+    if x.len() != curve.coord_len || y.len() != curve.coord_len {
+        return false
+    }
+    let ctx = mont_ctx(curve.p)
+    let x_bn = bn_from_bytes(x, ctx.n)
+    let y_bn = bn_from_bytes(y, ctx.n)
+    if bn_cmp(x_bn, ctx.m) >= 0 || bn_cmp(y_bn, ctx.m) >= 0 {
+        return false
+    }
+    let xm = mont_to(ctx, x_bn)
+    let ym = mont_to(ctx, y_bn)
+    let lhs = mont_mul(ctx, ym, ym)
+    let x3 = mont_mul(ctx, mont_mul(ctx, xm, xm), xm)
+    let three_x = mont_addmod(ctx, mont_addmod(ctx, xm, xm), xm)
+    let rhs = mont_addmod(ctx, mont_submod(ctx, x3, three_x),
+        mont_to(ctx, bn_from_bytes(curve.b, ctx.n)))
+    bn_cmp(lhs, rhs) == 0
+}
+
+// Verifies an ECDSA signature in raw r||s form (JWS and XMLDSig
+// encoding). curve is "P-256", "P-384", or "P-521"; x and y are
+// the public point coordinates at the curve's coordinate length;
+// hash_alg is "SHA-256", "SHA-384", or "SHA-512". WebAuthn
+// signatures are DER-encoded: convert with ecdsa_der_to_raw first.
+pub fn ecdsa_verify(curve_name: str, x: Vec<u8>, y: Vec<u8>, hash_alg: str, message: Vec<u8>, signature: Vec<u8>) -> bool {
+    if curve_name != "P-256" && curve_name != "P-384" && curve_name != "P-521" {
+        return false
+    }
+    let curve = ec_curve(curve_name)
+    if x.len() != curve.coord_len || y.len() != curve.coord_len {
+        return false
+    }
+    if signature.len() != curve.coord_len * 2 { return false }
+    let digest = hash_digest(hash_alg, message)
+    if digest.is_empty() { return false }
+    let ctx = mont_ctx(curve.p)
+    let x_bn = bn_from_bytes(x, ctx.n)
+    let y_bn = bn_from_bytes(y, ctx.n)
+    if bn_cmp(x_bn, ctx.m) >= 0 || bn_cmp(y_bn, ctx.m) >= 0 {
+        return false
+    }
+    // On-curve check: y^2 == x^3 - 3x + b (mod p), in Montgomery form.
+    let xm = mont_to(ctx, x_bn)
+    let ym = mont_to(ctx, y_bn)
+    let lhs = mont_mul(ctx, ym, ym)
+    let x3 = mont_mul(ctx, mont_mul(ctx, xm, xm), xm)
+    let three_x = mont_addmod(ctx, mont_addmod(ctx, xm, xm), xm)
+    let rhs = mont_addmod(ctx, mont_submod(ctx, x3, three_x),
+        mont_to(ctx, bn_from_bytes(curve.b, ctx.n)))
+    if bn_cmp(lhs, rhs) != 0 { return false }
+    // r, s in [1, n-1].
+    let r_bytes = bytes_slice(signature, 0, curve.coord_len)
+    let s_bytes = bytes_slice(signature, curve.coord_len, curve.coord_len * 2)
+    let n_ctx = mont_ctx(curve.order)
+    let r_bn = bn_from_bytes(r_bytes, n_ctx.n)
+    let s_bn = bn_from_bytes(s_bytes, n_ctx.n)
+    if bn_is_zero(r_bn) || bn_is_zero(s_bn) { return false }
+    if bn_cmp(r_bn, n_ctx.m) >= 0 || bn_cmp(s_bn, n_ctx.m) >= 0 {
+        return false
+    }
+    // e = leftmost bitlen(n) bits of the hash.
+    let order_bits = bytes_bit_len(curve.order)
+    let e_bytes = digest.clone()
+    if e_bytes.len() * 8 > order_bits {
+        let keep = (order_bits + 7) / 8
+        e_bytes = bytes_slice(e_bytes, 0, keep)
+        let excess = keep * 8 - order_bits
+        if excess > 0 {
+            // Shift the kept prefix right by the excess bit count.
+            let carry: u8 = 0
+            let i: u64 = 0
+            loop {
+                if i >= keep { break }
+                let next_carry = e_bytes[i] << (8 - excess).to_u8()
+                e_bytes[i] = (e_bytes[i] >> excess.to_u8()) | carry
+                carry = next_carry
+                i = i + 1
+            }
+        }
+    }
+    let e_bn = bn_from_bytes(e_bytes, n_ctx.n)
+    if bn_cmp(e_bn, n_ctx.m) >= 0 {
+        e_bn = bn_sub(e_bn, n_ctx.m)
+    }
+    // w = s^{-1} mod n by Fermat (n is prime): s^(n-2).
+    let n_minus_2 = curve.order.clone()
+    let last = n_minus_2.len() - 1
+    n_minus_2[last] = n_minus_2[last] - 2
+    let w_mont = mont_pow(n_ctx, mont_to(n_ctx, s_bn), n_minus_2)
+    let u1 = bn_to_bytes(
+        mont_from(n_ctx, mont_mul(n_ctx, mont_to(n_ctx, e_bn), w_mont)),
+        curve.coord_len)
+    let u2 = bn_to_bytes(
+        mont_from(n_ctx, mont_mul(n_ctx, mont_to(n_ctx, r_bn), w_mont)),
+        curve.coord_len)
+    let g = ec_point_from_affine(ctx, curve, curve.gx, curve.gy)
+    let q = EcPoint { x: xm, y: ym, z: ctx.r_mod.clone(), infinity: false }
+    let pt = ec_add(ctx,
+        ec_scalar_mul(ctx, g, u1),
+        ec_scalar_mul(ctx, q, u2))
+    if pt.infinity { return false }
+    // x_affine = X / Z^2; inverse by Fermat over p.
+    let p_minus_2 = curve.p.clone()
+    let plast = p_minus_2.len() - 1
+    p_minus_2[plast] = p_minus_2[plast] - 2
+    let z_inv = mont_pow(ctx, pt.z, p_minus_2)
+    let z_inv2 = mont_mul(ctx, z_inv, z_inv)
+    let x_affine = mont_from(ctx, mont_mul(ctx, pt.x, z_inv2))
+    let v = x_affine
+    if bn_cmp(v, n_ctx.m) >= 0 {
+        // x < p < 2n on these curves, but compare limb counts first:
+        // v has ctx.n limbs, n_ctx.m may have fewer.
+        let v_trim = bn_zero(n_ctx.n)
+        let i: u64 = 0
+        loop {
+            if i >= n_ctx.n { break }
+            v_trim[i] = v[i]
+            i = i + 1
+        }
+        v = bn_sub(v_trim, n_ctx.m)
+        return bn_cmp(v, r_bn) == 0
+    }
+    let v_trim = bn_zero(n_ctx.n)
+    let i: u64 = 0
+    loop {
+        if i >= n_ctx.n { break }
+        v_trim[i] = v[i]
+        i = i + 1
+    }
+    bn_cmp(v_trim, r_bn) == 0
+}
+
+// Strict ASN.1 DER ECDSA signature (WebAuthn encoding) to raw
+// r||s at coord_len each. Non-minimal integers, negative integers,
+// and trailing bytes are refused.
+pub fn ecdsa_der_to_raw(der: Vec<u8>, coord_len: u64) -> Result<Vec<u8>, str> {
+    if coord_len == 0 || coord_len > 1024 {
+        return .Err("ecdsa: coordinate length is out of range")
+    }
+    if der.len() < 8 || der.len() > coord_len * 2 + 16 {
+        return .Err("ecdsa: DER signature size is out of range")
+    }
+    if der[0] != 0x30 { return .Err("ecdsa: DER signature must be a SEQUENCE") }
+    let pos: u64 = 2
+    if der[1] & 0x80 != 0 {
+        let len_bytes = (der[1] & 0x7f).to_u64()
+        if len_bytes == 0 || len_bytes > 2 || pos + len_bytes > der.len() {
+            return .Err("ecdsa: DER length is malformed")
+        }
+        let total: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= len_bytes { break }
+            total = total * 256 + der[pos + i].to_u64()
+            i = i + 1
+        }
+        if der[pos] == 0 { return .Err("ecdsa: DER length is not minimal") }
+        if total < 128 { return .Err("ecdsa: DER length is not minimal") }
+        if pos + len_bytes + total != der.len() {
+            return .Err("ecdsa: DER length does not match the input")
+        }
+        pos = pos + len_bytes
+    } else {
+        if der[1].to_u64() + 2 != der.len() {
+            return .Err("ecdsa: DER length does not match the input")
+        }
+    }
+    let out = Vec.new<u8>()
+    let part: u64 = 0
+    loop {
+        if part >= 2 { break }
+        if pos + 2 > der.len() || der[pos] != 0x02 {
+            return .Err("ecdsa: DER integer expected")
+        }
+        let int_len = der[pos + 1].to_u64()
+        if int_len == 0 || int_len > coord_len + 1 {
+            return .Err("ecdsa: DER integer length is out of range")
+        }
+        pos = pos + 2
+        if pos + int_len > der.len() {
+            return .Err("ecdsa: DER integer is truncated")
+        }
+        if der[pos] & 0x80 != 0 {
+            return .Err("ecdsa: DER integer must not be negative")
+        }
+        let start = pos
+        if int_len > 1 && der[pos] == 0 {
+            if der[pos + 1] & 0x80 == 0 {
+                return .Err("ecdsa: DER integer is not minimal")
+            }
+            start = pos + 1
+        }
+        let value_len = pos + int_len - start
+        if value_len > coord_len {
+            return .Err("ecdsa: DER integer exceeds the coordinate length")
+        }
+        let pad: u64 = 0
+        loop {
+            if pad >= coord_len - value_len { break }
+            out.push(0)
+            pad = pad + 1
+        }
+        let i = start
+        loop {
+            if i >= pos + int_len { break }
+            out.push(der[i])
+            i = i + 1
+        }
+        pos = pos + int_len
+        part = part + 1
+    }
+    if pos != der.len() { return .Err("ecdsa: DER signature has trailing bytes") }
+    .Ok(out)
+}
+
+// ---------- Ed25519 point/signature canonicality ----------
+// std.crypto.ed25519_verify_bytes decides the verification
+// equation; these checks pin the parts that differ between
+// strict RFC 8032 and ZIP-215 style verifiers, so a small-order
+// or non-canonical public key, R, or S >= L is refused here
+// regardless of the std variant. The blacklist is the standard
+// set of small-order point encodings (including sign-bit and
+// non-canonical y variants).
+
+pub fn ed25519_point_valid(enc: Vec<u8>) -> bool {
+    if enc.len() != 32 { return false }
+    // y (sign bit masked) must be canonical: y < 2^255 - 19.
+    let top = enc[31] & 0x7f
+    if top == 0x7f {
+        let all_ff = true
+        let i: u64 = 0
+        loop {
+            if i >= 31 { break }
+            if enc[i] != 0xff { all_ff = false }
+            i = i + 1
+        }
+        // y >= 2^255 - 19 exactly when the low bytes are all
+        // 0xff and byte 0 is at least 0xed.
+        if all_ff && enc[0] >= 0xed { return false }
+        if enc[0] >= 0xed {
+            let rest_ff = true
+            let j: u64 = 1
+            loop {
+                if j >= 31 { break }
+                if enc[j] != 0xff { rest_ff = false }
+                j = j + 1
+            }
+            if rest_ff { return false }
+        }
+    }
+    let hex = hex_encode(enc)
+    for bad in [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "5866666666666666666666666666666666666666666666666666666666666666",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "58666666666666666666666666666666666666666666666666666666666666e6",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ] {
+        if hex == bad { return false }
+    }
+    true
+}
+
+pub fn ed25519_signature_canonical(sig: Vec<u8>) -> bool {
+    if sig.len() != 64 { return false }
+    if !ed25519_point_valid(bytes_slice(sig, 0, 32)) { return false }
+    // S must be below the group order L (little-endian compare
+    // from the most significant byte).
+    let order = hex_decode("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    let l = match order { .Ok(v) => v, .Err(_) => return false }
+    let i: u64 = 32
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if sig[32 + i] < l[i] { return true }
+        if sig[32 + i] > l[i] { return false }
+    }
+    false
+}

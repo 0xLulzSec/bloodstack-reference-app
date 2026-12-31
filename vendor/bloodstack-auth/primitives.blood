@@ -1,0 +1,96 @@
+namespace bloodstack_auth
+
+// Canonical cryptographic primitives: the single implementation
+// every other file in this package goes through. SHA-256,
+// HMAC-SHA256, and constant-time comparison are the standard
+// library's (std.crypto); randomness is the operating system's
+// (std.sys.Random) and fails closed on error. No file in this
+// package implements its own hash, MAC, secret comparison, or
+// random source, and no other file calls std.crypto.sha256,
+// std.crypto.hmac_sha256, std.crypto.ct_eq, or
+// std.sys.Random.bytes directly. SHA-384/SHA-512 and the RSA/ECDSA
+// verification in crypto.blood exist because std.crypto offers
+// neither; they are verification of public data only.
+
+priv fn vec_of_32(a: [u8; 32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in a { out.push(b) }
+    out
+}
+
+pub fn sha256_digest(data: Vec<u8>) -> Vec<u8> {
+    vec_of_32(std.crypto.sha256(data))
+}
+
+pub fn hmac_sha256_digest(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    vec_of_32(std.crypto.hmac_sha256(key, data))
+}
+
+// Constant-time equality. Length itself is not hidden; content
+// comparison does not short-circuit.
+pub fn constant_time_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+pub fn constant_time_eq_str(a: str, b: str) -> bool {
+    std.crypto.ct_eq(bytes_of(a), bytes_of(b))
+}
+
+// Operating-system randomness. An OS error propagates; there is
+// no weaker fallback source.
+pub fn secure_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(n)?
+}
+
+// ---------- header values and log fields ----------
+
+// A value safe to place after "Name: " in one HTTP header line:
+// printable ASCII only, no CR/LF or other controls (header
+// splitting / response smuggling), no DEL, no non-ASCII bytes
+// (obs-text smuggling), no leading/trailing space, bounded length.
+// Empty is valid (a header may carry an empty value); callers that
+// require a value check that separately.
+pub fn valid_header_value(s: str) -> bool {
+    if s.len() > 8192 { return false }
+    if s.starts_with(" ") || s.ends_with(" ") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b > 126 { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn hex_upper_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+// Escape a value for one field of a single audit/log line. CR, LF,
+// TAB, backslash, every other C0 control, and DEL become visible
+// escapes (\\r, \\n, \\t, \\\\, \\xNN), so a value can never forge
+// an extra log line, move the cursor, or hide behind terminal
+// escape sequences. Printable text and UTF-8 pass through
+// unchanged. The output contains no raw control byte.
+pub fn sanitize_log_field(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 92 { buf.push_str("\\\\") }
+        else if b == 13 { buf.push_str("\\r") }
+        else if b == 10 { buf.push_str("\\n") }
+        else if b == 9 { buf.push_str("\\t") }
+        else if b < 32 || b == 127 {
+            buf.push_str("\\x")
+            buf.push_byte(hex_upper_digit(b >> 4))
+            buf.push_byte(hex_upper_digit(b & 15))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}

@@ -1,0 +1,202 @@
+namespace bloodstack_otel
+
+// OTLP/JSON (protobuf JSON mapping) payload builders for the three
+// signals, plus endpoint/header helpers. The caller POSTs the returned
+// string to <collector>/v1/traces|metrics|logs with Content-Type
+// application/json. 64-bit integers are strings, per protobuf JSON.
+
+fn resource_json(r: Resource) -> str {
+    "{\"attributes\":${attrs_json(r.attrs)},\"droppedAttributesCount\":0}"
+}
+
+fn scope_json(s: Scope) -> str {
+    "{\"name\":${json_str(s.name)},\"version\":${json_str(s.version)}}"
+}
+
+fn span_json(s: Span) -> str {
+    let out = "{\"traceId\":${json_str(s.context.trace_id)},\"spanId\":${json_str(s.context.span_id)}"
+    if !s.parent_span_id.is_empty() {
+        out.push(",\"parentSpanId\":${json_str(s.parent_span_id)}")
+    }
+    if !s.context.tracestate.is_empty() {
+        out.push(",\"traceState\":${json_str(s.context.tracestate)}")
+    }
+    out.push(",\"name\":${json_str(s.name)},\"kind\":${s.kind}")
+    out.push(",\"startTimeUnixNano\":\"${s.start_ns}\",\"endTimeUnixNano\":\"${s.end_ns}\"")
+    out.push(",\"attributes\":${attrs_json(s.attrs)},\"droppedAttributesCount\":${s.dropped_attrs}")
+    out.push(",\"events\":[")
+    let i: u64 = 0
+    loop {
+        if i >= s.events.len() { break }
+        if i > 0 { out.push(",") }
+        let e = s.events[i]
+        out.push("{\"timeUnixNano\":\"${e.time_ns}\",\"name\":${json_str(e.name)},\"attributes\":${attrs_json(e.attrs)},\"droppedAttributesCount\":0}")
+        i = i + 1
+    }
+    out.push("],\"droppedEventsCount\":${s.dropped_events},\"links\":[")
+    let j: u64 = 0
+    loop {
+        if j >= s.links.len() { break }
+        if j > 0 { out.push(",") }
+        let l = s.links[j]
+        out.push("{\"traceId\":${json_str(l.context.trace_id)},\"spanId\":${json_str(l.context.span_id)}")
+        if !l.context.tracestate.is_empty() {
+            out.push(",\"traceState\":${json_str(l.context.tracestate)}")
+        }
+        out.push(",\"attributes\":${attrs_json(l.attrs)},\"droppedAttributesCount\":0}")
+        j = j + 1
+    }
+    out.push("],\"droppedLinksCount\":${s.dropped_links}")
+    out.push(",\"status\":{\"code\":${s.status_code}")
+    if !s.status_message.is_empty() {
+        out.push(",\"message\":${json_str(s.status_message)}")
+    }
+    out.push("}}")
+    out
+}
+
+pub fn otlp_traces_json(resource: Resource, scope: Scope, spans: Vec<Span>) -> str {
+    let out = "{\"resourceSpans\":[{\"resource\":${resource_json(resource)},\"scopeSpans\":[{\"scope\":${scope_json(scope)},\"spans\":["
+    let i: u64 = 0
+    loop {
+        if i >= spans.len() { break }
+        if i > 0 { out.push(",") }
+        out.push(span_json(spans[i]))
+        i = i + 1
+    }
+    out.push("]}]}]}")
+    out
+}
+
+// Convenience: drain a tracer straight into a payload.
+pub fn Tracer.export_json(mut t: Tracer) -> str {
+    otlp_traces_json(t.resource, t.scope, t.drain())
+}
+
+fn exemplar_json(trace_id: str, span_id: str, value: f64, time_ns: u64) -> str {
+    if trace_id.is_empty() { return "" }
+    ",\"exemplars\":[{\"filteredAttributes\":[],\"timeUnixNano\":\"${time_ns}\",\"asDouble\":${json_f64(value)},\"spanId\":${json_str(span_id)},\"traceId\":${json_str(trace_id)}}]"
+}
+
+fn point_json(p: MetricPoint) -> str {
+    let out = "{\"attributes\":${attrs_json(p.attrs)},\"startTimeUnixNano\":\"${p.start_ns}\",\"timeUnixNano\":\"${p.time_ns}\",\"asDouble\":${json_f64(p.value)}"
+    out.push(exemplar_json(p.exemplar_trace_id, p.exemplar_span_id, p.exemplar_value, p.exemplar_time_ns))
+    out.push("}")
+    out
+}
+
+fn points_json(points: Vec<MetricPoint>) -> str {
+    let out = "["
+    let i: u64 = 0
+    loop {
+        if i >= points.len() { break }
+        if i > 0 { out.push(",") }
+        out.push(point_json(points[i]))
+        i = i + 1
+    }
+    out.push("]")
+    out
+}
+
+fn f64_list_json(xs: Vec<f64>) -> str {
+    let out = "["
+    let i: u64 = 0
+    loop {
+        if i >= xs.len() { break }
+        if i > 0 { out.push(",") }
+        out.push(json_f64(xs[i]))
+        i = i + 1
+    }
+    out.push("]")
+    out
+}
+
+fn u64_str_list_json(xs: Vec<u64>) -> str {
+    let out = "["
+    let i: u64 = 0
+    loop {
+        if i >= xs.len() { break }
+        if i > 0 { out.push(",") }
+        out.push("\"${xs[i]}\"")
+        i = i + 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn otlp_metrics_json(m: Meter) -> str {
+    let metrics = Vec.new<str>()
+    for c in m.counters {
+        metrics.push("{\"name\":${json_str(c.name)},\"description\":${json_str(c.description)},\"unit\":${json_str(c.unit)},\"sum\":{\"dataPoints\":${points_json(c.points)},\"aggregationTemporality\":2,\"isMonotonic\":${c.monotonic}}}")
+    }
+    for g in m.gauges {
+        metrics.push("{\"name\":${json_str(g.name)},\"description\":${json_str(g.description)},\"unit\":${json_str(g.unit)},\"gauge\":{\"dataPoints\":${points_json(g.points)}}}")
+    }
+    for h in m.histograms {
+        let pts = "["
+        let i: u64 = 0
+        loop {
+            if i >= h.points.len() { break }
+            if i > 0 { pts.push(",") }
+            let p = h.points[i]
+            pts.push("{\"attributes\":${attrs_json(p.attrs)},\"startTimeUnixNano\":\"${p.start_ns}\",\"timeUnixNano\":\"${p.time_ns}\",\"count\":\"${p.count}\",\"sum\":${json_f64(p.sum)},\"bucketCounts\":${u64_str_list_json(p.bucket_counts)},\"explicitBounds\":${f64_list_json(h.bounds)},\"min\":${json_f64(p.min)},\"max\":${json_f64(p.max)}")
+            pts.push(exemplar_json(p.exemplar_trace_id, p.exemplar_span_id, p.exemplar_value, p.exemplar_time_ns))
+            pts.push("}")
+            i = i + 1
+        }
+        pts.push("]")
+        metrics.push("{\"name\":${json_str(h.name)},\"description\":${json_str(h.description)},\"unit\":${json_str(h.unit)},\"histogram\":{\"dataPoints\":${pts},\"aggregationTemporality\":2}}")
+    }
+    let joined = std.text.join(metrics, ",")
+    "{\"resourceMetrics\":[{\"resource\":${resource_json(m.resource)},\"scopeMetrics\":[{\"scope\":${scope_json(m.scope)},\"metrics\":[${joined}]}]}]}"
+}
+
+pub fn otlp_logs_json(resource: Resource, scope: Scope, records: Vec<LogRecord>) -> str {
+    let out = "{\"resourceLogs\":[{\"resource\":${resource_json(resource)},\"scopeLogs\":[{\"scope\":${scope_json(scope)},\"logRecords\":["
+    let i: u64 = 0
+    loop {
+        if i >= records.len() { break }
+        if i > 0 { out.push(",") }
+        let r = records[i]
+        out.push("{\"timeUnixNano\":\"${r.time_ns}\",\"observedTimeUnixNano\":\"${r.observed_ns}\"")
+        out.push(",\"severityNumber\":${r.severity_number},\"severityText\":${json_str(severity_name(r.severity_number))}")
+        out.push(",\"body\":{\"stringValue\":${json_str(r.body)}},\"attributes\":${attrs_json(r.attrs)},\"droppedAttributesCount\":0")
+        if !r.trace_id.is_empty() {
+            let flags: u64 = if r.sampled { 1 } else { 0 }
+            out.push(",\"traceId\":${json_str(r.trace_id)},\"spanId\":${json_str(r.span_id)},\"flags\":${flags}")
+        }
+        out.push("}")
+        i = i + 1
+    }
+    out.push("]}]}]}")
+    out
+}
+
+pub fn Logger.export_json(mut l: Logger) -> str {
+    otlp_logs_json(l.resource, l.scope, l.drain())
+}
+
+// ---------- collector addressing ----------
+
+// signal: "traces" | "metrics" | "logs". Trailing slashes on the base
+// are trimmed; an unknown signal returns "".
+pub fn otlp_endpoint(base: str, signal: str) -> str {
+    if signal != "traces" && signal != "metrics" && signal != "logs" { return "" }
+    let b = base.trim()
+    loop {
+        if b.len() <= 1 || !b.ends_with("/") { break }
+        b = b[0..b.len() - 1].clone()
+    }
+    "${b}/v1/${signal}"
+}
+
+// Headers for an OTLP/HTTP JSON POST. A non-empty api_key is sent as a
+// Bearer token; pass "" for an unauthenticated local collector.
+pub fn otlp_headers(api_key: str) -> Vec<Header> {
+    let out = Vec.new<Header>()
+    out.push(header("Content-Type", "application/json"))
+    if !api_key.is_empty() {
+        out.push(header("Authorization", "Bearer ${api_key}"))
+    }
+    out
+}

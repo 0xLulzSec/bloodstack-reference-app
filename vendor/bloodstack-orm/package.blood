@@ -1,0 +1,6 @@
+Package {
+    name: "bloodstack_orm"
+    version: "0.2.0"
+    caps: []
+    deps: []
+}

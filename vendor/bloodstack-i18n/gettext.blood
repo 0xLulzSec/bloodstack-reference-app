@@ -1,0 +1,1771 @@
+namespace bloodstack_i18n
+
+// Gettext support: PO text catalogs, MO binary catalogs, plural
+// selection from the Plural-Forms header expression, and msgctxt
+// contexts. Catalog text is read as UTF-8.
+
+// ---------- plural forms ----------
+
+pub struct PluralForms {
+    nplurals: u64
+    expression: str
+}
+
+pub fn PluralForms.count(f: PluralForms) -> u64 { f.nplurals }
+
+pub fn PluralForms.expression_text(f: PluralForms) -> str { f.expression.clone() }
+
+// The gettext default when a catalog carries no Plural-Forms header.
+pub fn default_plural_forms() -> PluralForms {
+    PluralForms { nplurals: 2, expression: "(n != 1)".clone() }
+}
+
+// Parse a Plural-Forms header value such as
+// "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 ? 1 : 2);"
+pub fn parse_plural_forms(value: str) -> Result<PluralForms, str> {
+    let nplurals: u64 = 0
+    let expression = "".clone()
+    for piece in value.split(";") {
+        let part = piece.trim()
+        if part.is_empty() { continue }
+        if part.starts_with("nplurals") {
+            let eq = find_opt(part, "=", 0)
+            if eq is .None { return .Err("bad Plural-Forms header: ${value}") }
+            let at = eq ?? 0
+            let parsed: Option<u64> = try std.num.parse_u64(part[at + 1..part.len()].trim())
+            if parsed is .None {
+                return .Err("bad nplurals in Plural-Forms header: ${value}")
+            }
+            nplurals = parsed ?? 0
+        } else if part.starts_with("plural") {
+            let eq = find_opt(part, "=", 0)
+            if eq is .None { return .Err("bad Plural-Forms header: ${value}") }
+            let at = eq ?? 0
+            expression = part[at + 1..part.len()].trim().clone()
+        } else {
+            return .Err("bad Plural-Forms header: ${value}")
+        }
+    }
+    if nplurals < 1 || nplurals > 16 {
+        return .Err("nplurals out of range in Plural-Forms header: ${value}")
+    }
+    if expression.is_empty() {
+        return .Err("plural expression absent in Plural-Forms header: ${value}")
+    }
+    // Reject a malformed expression now rather than at lookup time.
+    let probe = eval_plural_expression(expression, 1)
+    if probe is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(PluralForms { nplurals: nplurals, expression: expression })
+}
+
+// Index of the plural form for `n`, clamped into 0..nplurals-1.
+// A malformed expression (only possible when built by hand, since
+// parse_plural_forms validates) selects form 0.
+pub fn PluralForms.index(f: PluralForms, n: i64) -> u64 {
+    let count = if n < 0 { 0 } else { n }
+    let r = eval_plural_expression(f.expression, count)
+    let value = match r { .Ok(v) => v, .Err(_) => 0 }
+    if value < 0 { return 0 }
+    let idx = value.to_u64()
+    if idx >= f.nplurals { f.nplurals - 1 } else { idx }
+}
+
+// Evaluate a gettext plural expression: the C subset used in
+// Plural-Forms headers — n, integer literals, parentheses, unary
+// ! and -, * / %, + -, comparisons, &&, ||, and ?:.
+pub fn eval_plural_expression(expression: str, n: i64) -> Result<i64, str> {
+    let p = ExprParser { src: expression.clone(), pos: 0, n: n, failed: false }
+    let value = expr_ternary(mut p)
+    expr_skip_ws(mut p)
+    if p.failed || p.pos < p.src.len() {
+        return .Err("bad plural expression: ${expression}")
+    }
+    .Ok(value)
+}
+
+struct ExprParser {
+    src: str
+    pos: u64
+    n: i64
+    failed: bool
+}
+
+fn expr_skip_ws(mut p: ExprParser) {
+    loop {
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn expr_peek(mut p: ExprParser) -> u8 {
+    expr_skip_ws(mut p)
+    if p.pos >= p.src.len() { 0 } else { p.src.byte(p.pos) }
+}
+
+fn expr_eat(mut p: ExprParser, text: str) -> bool {
+    expr_skip_ws(mut p)
+    if p.pos + text.len() > p.src.len() { return false }
+    if p.src[p.pos..p.pos + text.len()] != text { return false }
+    p.pos = p.pos + text.len()
+    true
+}
+
+fn expr_ternary(mut p: ExprParser) -> i64 {
+    let cond = expr_or(mut p)
+    if expr_peek(mut p) == 63 {
+        p.pos = p.pos + 1
+        let then_value = expr_ternary(mut p)
+        if expr_peek(mut p) != 58 {
+            p.failed = true
+            return 0
+        }
+        p.pos = p.pos + 1
+        let else_value = expr_ternary(mut p)
+        if cond != 0 { return then_value }
+        return else_value
+    }
+    cond
+}
+
+fn expr_or(mut p: ExprParser) -> i64 {
+    let value = expr_and(mut p)
+    loop {
+        if !expr_eat(mut p, "||") { break }
+        let rhs = expr_and(mut p)
+        value = if value != 0 || rhs != 0 { 1 } else { 0 }
+    }
+    value
+}
+
+fn expr_and(mut p: ExprParser) -> i64 {
+    let value = expr_bitor(mut p)
+    loop {
+        if !expr_eat(mut p, "&&") { break }
+        let rhs = expr_bitor(mut p)
+        value = if value != 0 && rhs != 0 { 1 } else { 0 }
+    }
+    value
+}
+
+// C precedence below &&: | then ^ then &, above equality. A single
+// & or | is bitwise; && and || were handled by the levels above.
+fn expr_bitor(mut p: ExprParser) -> i64 {
+    let value = expr_bitxor(mut p)
+    loop {
+        expr_skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 124 { break }
+        if p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 124 { break }
+        p.pos = p.pos + 1
+        value = value | expr_bitxor(mut p)
+    }
+    value
+}
+
+fn expr_bitxor(mut p: ExprParser) -> i64 {
+    let value = expr_bitand(mut p)
+    loop {
+        if !expr_eat(mut p, "^") { break }
+        value = value ^ expr_bitand(mut p)
+    }
+    value
+}
+
+fn expr_bitand(mut p: ExprParser) -> i64 {
+    let value = expr_equality(mut p)
+    loop {
+        expr_skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 38 { break }
+        if p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 38 { break }
+        p.pos = p.pos + 1
+        value = value & expr_equality(mut p)
+    }
+    value
+}
+
+fn expr_equality(mut p: ExprParser) -> i64 {
+    let value = expr_relational(mut p)
+    loop {
+        if expr_eat(mut p, "==") {
+            let rhs = expr_relational(mut p)
+            value = if value == rhs { 1 } else { 0 }
+        } else if expr_eat(mut p, "!=") {
+            let rhs = expr_relational(mut p)
+            value = if value != rhs { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    value
+}
+
+fn expr_relational(mut p: ExprParser) -> i64 {
+    let value = expr_shift(mut p)
+    loop {
+        if expr_eat(mut p, "<=") {
+            let rhs = expr_shift(mut p)
+            value = if value <= rhs { 1 } else { 0 }
+        } else if expr_eat(mut p, ">=") {
+            let rhs = expr_shift(mut p)
+            value = if value >= rhs { 1 } else { 0 }
+        } else if expr_eat(mut p, "<") {
+            let rhs = expr_shift(mut p)
+            value = if value < rhs { 1 } else { 0 }
+        } else if expr_eat(mut p, ">") {
+            let rhs = expr_shift(mut p)
+            value = if value > rhs { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    value
+}
+
+fn expr_shift(mut p: ExprParser) -> i64 {
+    let value = expr_additive(mut p)
+    loop {
+        if expr_eat(mut p, "<<") {
+            let rhs = expr_additive(mut p)
+            value = if rhs < 0 || rhs >= 63 { 0 } else { value << rhs }
+        } else if expr_eat(mut p, ">>") {
+            let rhs = expr_additive(mut p)
+            value = if rhs < 0 || rhs >= 63 { if value < 0 { -1 } else { 0 } } else { value >> rhs }
+        } else {
+            break
+        }
+    }
+    value
+}
+
+fn expr_additive(mut p: ExprParser) -> i64 {
+    let value = expr_multiplicative(mut p)
+    loop {
+        let b = expr_peek(mut p)
+        if b == 43 {
+            p.pos = p.pos + 1
+            value = value + expr_multiplicative(mut p)
+        } else if b == 45 {
+            p.pos = p.pos + 1
+            value = value - expr_multiplicative(mut p)
+        } else {
+            break
+        }
+    }
+    value
+}
+
+fn expr_multiplicative(mut p: ExprParser) -> i64 {
+    let value = expr_unary(mut p)
+    loop {
+        let b = expr_peek(mut p)
+        if b == 42 {
+            p.pos = p.pos + 1
+            value = value * expr_unary(mut p)
+        } else if b == 47 {
+            p.pos = p.pos + 1
+            let rhs = expr_unary(mut p)
+            value = if rhs == 0 { 0 } else { value / rhs }
+        } else if b == 37 {
+            p.pos = p.pos + 1
+            let rhs = expr_unary(mut p)
+            value = if rhs == 0 { 0 } else { value % rhs }
+        } else {
+            break
+        }
+    }
+    value
+}
+
+fn expr_unary(mut p: ExprParser) -> i64 {
+    let b = expr_peek(mut p)
+    if b == 33 {
+        p.pos = p.pos + 1
+        let v = expr_unary(mut p)
+        return if v == 0 { 1 } else { 0 }
+    }
+    if b == 45 {
+        p.pos = p.pos + 1
+        return 0 - expr_unary(mut p)
+    }
+    if b == 43 {
+        p.pos = p.pos + 1
+        return expr_unary(mut p)
+    }
+    if b == 126 {
+        p.pos = p.pos + 1
+        return ~expr_unary(mut p)
+    }
+    expr_primary(mut p)
+}
+
+fn expr_primary(mut p: ExprParser) -> i64 {
+    let b = expr_peek(mut p)
+    if b == 40 {
+        p.pos = p.pos + 1
+        let value = expr_ternary(mut p)
+        if expr_peek(mut p) != 41 {
+            p.failed = true
+            return 0
+        }
+        p.pos = p.pos + 1
+        return value
+    }
+    if b == 110 {
+        p.pos = p.pos + 1
+        return p.n
+    }
+    if b >= 48 && b <= 57 {
+        let value: i64 = 0
+        loop {
+            if p.pos >= p.src.len() { break }
+            let d = p.src.byte(p.pos)
+            if d < 48 || d > 57 { break }
+            if value > 922337203685477580 {
+                p.failed = true
+                return 0
+            }
+            value = value * 10 + (d - 48).to_i64()
+            p.pos = p.pos + 1
+        }
+        return value
+    }
+    p.failed = true
+    0
+}
+
+// ---------- catalog entries ----------
+
+pub struct PoEntry {
+    context: str
+    has_context: bool
+    msgid: str
+    msgid_plural: str
+    has_plural: bool
+    forms: Vec<str>
+    fuzzy: bool
+    obsolete: bool
+    references: Vec<str>
+    flags: Vec<str>
+    comments: Vec<str>
+    extracted_comments: Vec<str>
+    previous_context: str
+    has_previous_context: bool
+    previous_id: str
+    has_previous_id: bool
+    previous_plural: str
+    has_previous_plural: bool
+}
+
+pub fn PoEntry.id(e: PoEntry) -> str { e.msgid.clone() }
+
+pub fn PoEntry.plural_id(e: PoEntry) -> Option<str> {
+    if e.has_plural { .Some(e.msgid_plural.clone()) } else { .None }
+}
+
+pub fn PoEntry.context(e: PoEntry) -> Option<str> {
+    if e.has_context { .Some(e.context.clone()) } else { .None }
+}
+
+pub fn PoEntry.forms(e: PoEntry) -> Vec<str> {
+    let out = Vec.new<str>()
+    for f in e.forms { out.push(f.clone()) }
+    out
+}
+
+pub fn PoEntry.form(e: PoEntry, index: u64) -> Option<str> {
+    if index >= e.forms.len() { return .None }
+    .Some(e.forms[index].clone())
+}
+
+pub fn PoEntry.is_fuzzy(e: PoEntry) -> bool { e.fuzzy }
+
+pub fn PoEntry.is_obsolete(e: PoEntry) -> bool { e.obsolete }
+
+pub fn PoEntry.references(e: PoEntry) -> Vec<str> {
+    let out = Vec.new<str>()
+    for r in e.references { out.push(r.clone()) }
+    out
+}
+
+pub fn PoEntry.flags(e: PoEntry) -> Vec<str> {
+    let out = Vec.new<str>()
+    for f in e.flags { out.push(f.clone()) }
+    out
+}
+
+pub fn PoEntry.comments(e: PoEntry) -> Vec<str> {
+    let out = Vec.new<str>()
+    for c in e.comments { out.push(c.clone()) }
+    out
+}
+
+// Comments extracted from source code (#. lines), as opposed to
+// translator comments (# lines) returned by comments().
+pub fn PoEntry.extracted_comments(e: PoEntry) -> Vec<str> {
+    let out = Vec.new<str>()
+    for c in e.extracted_comments { out.push(c.clone()) }
+    out
+}
+
+// The previous untranslated string recorded by #| lines, when the
+// entry was fuzzy-matched against an older msgid.
+pub fn PoEntry.previous_id(e: PoEntry) -> Option<str> {
+    if e.has_previous_id { .Some(e.previous_id.clone()) } else { .None }
+}
+
+pub fn PoEntry.previous_context(e: PoEntry) -> Option<str> {
+    if e.has_previous_context { .Some(e.previous_context.clone()) } else { .None }
+}
+
+pub fn PoEntry.previous_plural_id(e: PoEntry) -> Option<str> {
+    if e.has_previous_plural { .Some(e.previous_plural.clone()) } else { .None }
+}
+
+// Usable for lookup: translated, not fuzzy, not obsolete. This
+// mirrors what a compiled MO catalog contains. A plural entry is
+// usable when any form is translated, even if form 0 is empty.
+fn entry_usable(e: PoEntry) -> bool {
+    if e.fuzzy || e.obsolete { return false }
+    for form in e.forms {
+        if !form.is_empty() { return true }
+    }
+    false
+}
+
+fn entry_singular_usable(e: PoEntry) -> bool {
+    !e.fuzzy && !e.obsolete && !e.forms.is_empty() && !e.forms[0].is_empty()
+}
+
+pub struct PoCatalog {
+    header: Map<str, str>
+    entries: Vec<PoEntry>
+    plurals: PluralForms
+}
+
+pub fn PoCatalog.len(c: PoCatalog) -> u64 { c.entries.len() }
+
+pub fn PoCatalog.is_empty(c: PoCatalog) -> bool { c.entries.is_empty() }
+
+pub fn PoCatalog.entries(c: PoCatalog) -> Vec<PoEntry> {
+    let out = Vec.new<PoEntry>()
+    for e in c.entries { out.push(e.clone()) }
+    out
+}
+
+pub fn PoCatalog.header(c: PoCatalog) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    c.header.for_each({ k, v => out.insert(k.clone(), v.clone()) })
+    out
+}
+
+fn header_lookup(header: Map<str, str>, key: str) -> Option<str> {
+    let exact = header.lookup(key)
+    if exact is .Some(_) { return exact }
+    let wanted = ascii_lower(key)
+    let found: Option<str> = .None
+    header.for_each({ k, v =>
+        if ascii_lower(k) == wanted && found is .None {
+            found = .Some(v.clone())
+        }
+    })
+    found
+}
+
+pub fn PoCatalog.header_value(c: PoCatalog, key: str) -> Option<str> {
+    header_lookup(c.header, key)
+}
+
+pub fn PoCatalog.language(c: PoCatalog) -> str {
+    header_lookup(c.header, "Language") ?? "".clone()
+}
+
+// Charset named by the Content-Type header, lowercased; "" when the
+// header carries none.
+pub fn PoCatalog.charset(c: PoCatalog) -> str {
+    let content_type = header_lookup(c.header, "Content-Type") ?? "".clone()
+    for piece in content_type.split(";") {
+        let part = piece.trim()
+        if ascii_lower(part).starts_with("charset=") {
+            return ascii_lower(part[8..part.len()].trim())
+        }
+    }
+    "".clone()
+}
+
+pub fn PoCatalog.plural_forms(c: PoCatalog) -> PluralForms { c.plurals.clone() }
+
+pub fn PoCatalog.nplurals(c: PoCatalog) -> u64 { c.plurals.nplurals }
+
+pub fn PoCatalog.plural_index(c: PoCatalog, n: i64) -> u64 {
+    c.plurals.index(n)
+}
+
+fn catalog_find(c: PoCatalog, has_context: bool, context: str, msgid: str) -> Option<PoEntry> {
+    // An obsolete entry never shadows a live one with the same msgid.
+    let obsolete_match: Option<PoEntry> = .None
+    for e in c.entries {
+        if e.msgid == msgid && e.has_context == has_context &&
+            (!has_context || e.context == context) {
+            if !e.obsolete { return .Some(e.clone()) }
+            if obsolete_match is .None { obsolete_match = .Some(e.clone()) }
+        }
+    }
+    obsolete_match
+}
+
+pub fn PoCatalog.find(c: PoCatalog, msgid: str) -> Option<PoEntry> {
+    catalog_find(c, false, "", msgid)
+}
+
+pub fn PoCatalog.find_in_context(c: PoCatalog, context: str, msgid: str) -> Option<PoEntry> {
+    catalog_find(c, true, context, msgid)
+}
+
+fn catalog_translate(c: PoCatalog, has_context: bool, context: str, msgid: str) -> Option<str> {
+    let found = catalog_find(c, has_context, context, msgid)
+    if found is .Some(e) {
+        if entry_singular_usable(e) { return .Some(e.forms[0].clone()) }
+    }
+    .None
+}
+
+pub fn PoCatalog.translate(c: PoCatalog, msgid: str) -> Option<str> {
+    catalog_translate(c, false, "", msgid)
+}
+
+pub fn PoCatalog.translate_context(c: PoCatalog, context: str, msgid: str) -> Option<str> {
+    catalog_translate(c, true, context, msgid)
+}
+
+fn catalog_translate_plural(
+    c: PoCatalog, has_context: bool, context: str,
+    singular: str, n: i64,
+) -> Option<str> {
+    let found = catalog_find(c, has_context, context, singular)
+    if found is .Some(e) {
+        if e.fuzzy || e.obsolete { return .None }
+        if !e.has_plural {
+            if !e.forms.is_empty() && !e.forms[0].is_empty() {
+                return .Some(e.forms[0].clone())
+            }
+            return .None
+        }
+        let idx = c.plurals.index(n)
+        if idx < e.forms.len() && !e.forms[idx].is_empty() {
+            return .Some(e.forms[idx].clone())
+        }
+    }
+    .None
+}
+
+pub fn PoCatalog.translate_plural(c: PoCatalog, singular: str, n: i64) -> Option<str> {
+    catalog_translate_plural(c, false, "", singular, n)
+}
+
+pub fn PoCatalog.translate_plural_context(
+    c: PoCatalog, context: str, singular: str, n: i64,
+) -> Option<str> {
+    catalog_translate_plural(c, true, context, singular, n)
+}
+
+// ---------- header block ----------
+
+fn parse_header_block(text: str, mut header: Map<str, str>) {
+    for line in text.split("\n") {
+        let item = line.trim()
+        if item.is_empty() { continue }
+        let colon = find_opt(item, ":", 0)
+        if colon is .Some(at) {
+            let key = item[0..at].trim()
+            let value = item[at + 1..item.len()].trim()
+            if !key.is_empty() {
+                header.insert(key.clone(), value.clone())
+            }
+        }
+    }
+}
+
+fn catalog_from_parts(
+    header: Map<str, str>, entries: Vec<PoEntry>,
+) -> Result<PoCatalog, str> {
+    let plurals = default_plural_forms()
+    let declared = header_lookup(header, "Plural-Forms")
+    if declared is .Some(value) {
+        let parsed = parse_plural_forms(value)
+        if parsed is .Err(msg) { return .Err(msg.clone()) }
+        plurals = match parsed { .Ok(v) => v, .Err(_) => default_plural_forms() }
+    }
+    let charset = PoCatalog {
+        header: header.clone(),
+        entries: Vec.new<PoEntry>(),
+        plurals: plurals.clone(),
+    }.charset()
+    if !charset.is_empty() && !is_supported_charset(charset) {
+        return .Err("unsupported catalog charset: ${charset}")
+    }
+    // Duplicate live entries and impossible plural form counts are
+    // errors, matching msgfmt. Obsolete entries may repeat a msgid.
+    let seen = Vec.new<str>()
+    for e in entries {
+        if e.has_plural && e.forms.len() > plurals.nplurals {
+            return .Err("entry has ${e.forms.len()} plural forms but the catalog declares ${plurals.nplurals}: ${e.msgid}")
+        }
+        if !e.has_plural && e.forms.len() > 1 {
+            return .Err("singular entry has ${e.forms.len()} msgstr forms: ${e.msgid}")
+        }
+        if !e.obsolete {
+            let key = if e.has_context {
+                "${e.context}${context_separator()}${e.msgid}"
+            } else {
+                e.msgid.clone()
+            }
+            if seen.contains(key) {
+                return .Err("duplicate entry: ${e.msgid}")
+            }
+            seen.push(key)
+        }
+    }
+    .Ok(PoCatalog { header: header.clone(), entries: entries.clone(), plurals: plurals })
+}
+
+// Charsets catalog text can be decoded from. PO text arrives as a
+// Blood str (already UTF-8), so other charsets matter for MO bytes
+// and parse_po_bytes, which transcode ISO-8859-1 / windows-1252.
+fn normalize_charset(charset: str) -> str {
+    let c = ascii_lower(charset.trim())
+    if c == "utf8" { return "utf-8".clone() }
+    if c == "ascii" { return "us-ascii".clone() }
+    if c == "latin1" || c == "iso8859-1" || c == "iso88591" || c == "iso-8859" {
+        return "iso-8859-1".clone()
+    }
+    if c == "cp1252" || c == "windows1252" { return "windows-1252".clone() }
+    c
+}
+
+fn is_supported_charset(charset: str) -> bool {
+    let c = normalize_charset(charset)
+    c == "utf-8" || c == "us-ascii" || c == "iso-8859-1" || c == "windows-1252"
+}
+
+// ---------- PO parser ----------
+
+// One C-style string literal at the start of `text` (leading space
+// allowed). Returns the decoded text; trailing non-space content is
+// an error.
+fn po_string_literal(text: str, line_no: u64) -> Result<str, str> {
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 32 || b == 9 { i = i + 1 } else { break }
+    }
+    if i >= text.len() || text.byte(i) != 34 {
+        return .Err("expected string at line ${line_no}")
+    }
+    i = i + 1
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if i >= text.len() {
+            return .Err("unterminated string at line ${line_no}")
+        }
+        let b = text.byte(i)
+        if b == 34 {
+            i = i + 1
+            break
+        }
+        if b == 92 {
+            i = i + 1
+            if i >= text.len() {
+                return .Err("unterminated escape at line ${line_no}")
+            }
+            let esc = text.byte(i)
+            i = i + 1
+            if esc == 110 { buf.push_byte(10) }
+            else if esc == 116 { buf.push_byte(9) }
+            else if esc == 114 { buf.push_byte(13) }
+            else if esc == 97 { buf.push_byte(7) }
+            else if esc == 98 { buf.push_byte(8) }
+            else if esc == 102 { buf.push_byte(12) }
+            else if esc == 118 { buf.push_byte(11) }
+            else if esc == 34 { buf.push_byte(34) }
+            else if esc == 92 { buf.push_byte(92) }
+            else if esc == 39 { buf.push_byte(39) }
+            else if esc >= 48 && esc <= 55 {
+                let value: u64 = (esc - 48).to_u64()
+                let digits: u64 = 1
+                loop {
+                    if digits >= 3 || i >= text.len() { break }
+                    let d = text.byte(i)
+                    if d < 48 || d > 55 { break }
+                    value = value * 8 + (d - 48).to_u64()
+                    i = i + 1
+                    digits = digits + 1
+                }
+                buf.push_byte((value % 256).to_u8())
+            } else if esc == 120 {
+                let value: u64 = 0
+                let any = false
+                loop {
+                    if i >= text.len() { break }
+                    let digit = hex_value(text.byte(i))
+                    if digit < 0 { break }
+                    value = value * 16 + digit.to_u64()
+                    i = i + 1
+                    any = true
+                }
+                if any {
+                    buf.push_byte((value % 256).to_u8())
+                } else {
+                    buf.push_byte(120)
+                }
+            } else {
+                // Unknown escape: keep the escaped character itself.
+                buf.push_byte(esc)
+            }
+            continue
+        }
+        buf.push_byte(b)
+        i = i + 1
+    }
+    if !text[i..text.len()].trim().is_empty() {
+        return .Err("trailing content after string at line ${line_no}")
+    }
+    let decoded = try buf.to_str()
+    match decoded {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("catalog text is not valid UTF-8 at line ${line_no}"),
+    }
+}
+
+struct PoBuilder {
+    header: Map<str, str>
+    entries: Vec<PoEntry>
+    // Current entry under construction.
+    context: str
+    has_context: bool
+    msgid: str
+    has_msgid: bool
+    msgid_plural: str
+    has_plural: bool
+    forms: Vec<str>
+    has_msgstr: bool
+    fuzzy: bool
+    obsolete: bool
+    references: Vec<str>
+    flags: Vec<str>
+    comments: Vec<str>
+    extracted_comments: Vec<str>
+    previous_context: str
+    has_previous_context: bool
+    previous_id: str
+    has_previous_id: bool
+    previous_plural: str
+    has_previous_plural: bool
+    forms_seen: Vec<u64>
+    // Continuation target: 0 none, 1 context, 2 msgid, 3 plural,
+    // 4 form, 5 previous context, 6 previous id, 7 previous plural.
+    target: u64
+    target_index: u64
+}
+
+fn po_builder_new() -> PoBuilder {
+    PoBuilder {
+        header: Map.new<str, str>(),
+        entries: Vec.new<PoEntry>(),
+        context: "".clone(),
+        has_context: false,
+        msgid: "".clone(),
+        has_msgid: false,
+        msgid_plural: "".clone(),
+        has_plural: false,
+        forms: Vec.new<str>(),
+        has_msgstr: false,
+        fuzzy: false,
+        obsolete: false,
+        references: Vec.new<str>(),
+        flags: Vec.new<str>(),
+        comments: Vec.new<str>(),
+        extracted_comments: Vec.new<str>(),
+        previous_context: "".clone(),
+        has_previous_context: false,
+        previous_id: "".clone(),
+        has_previous_id: false,
+        previous_plural: "".clone(),
+        has_previous_plural: false,
+        forms_seen: Vec.new<u64>(),
+        target: 0,
+        target_index: 0,
+    }
+}
+
+fn po_reset_current(mut b: PoBuilder) {
+    b.context = "".clone()
+    b.has_context = false
+    b.msgid = "".clone()
+    b.has_msgid = false
+    b.msgid_plural = "".clone()
+    b.has_plural = false
+    b.forms = Vec.new<str>()
+    b.has_msgstr = false
+    b.fuzzy = false
+    b.obsolete = false
+    b.references = Vec.new<str>()
+    b.flags = Vec.new<str>()
+    b.comments = Vec.new<str>()
+    b.extracted_comments = Vec.new<str>()
+    b.previous_context = "".clone()
+    b.has_previous_context = false
+    b.previous_id = "".clone()
+    b.has_previous_id = false
+    b.previous_plural = "".clone()
+    b.has_previous_plural = false
+    b.forms_seen = Vec.new<u64>()
+    b.target = 0
+    b.target_index = 0
+}
+
+fn po_flush(mut b: PoBuilder, line_no: u64) -> Result<u64, str> {
+    if !b.has_msgid {
+        // Comments alone do not make an entry, but they belong to the
+        // next one, so keep them unless a blank line already passed.
+        b.target = 0
+        return .Ok(0)
+    }
+    if !b.has_msgstr && !b.obsolete {
+        return .Err("entry without msgstr near line ${line_no}")
+    }
+    if b.msgid.is_empty() && !b.has_context && !b.has_plural && !b.obsolete {
+        if !b.forms.is_empty() {
+            parse_header_block(b.forms[0], mut b.header)
+        }
+    } else {
+        b.entries.push(PoEntry {
+            context: b.context.clone(),
+            has_context: b.has_context,
+            msgid: b.msgid.clone(),
+            msgid_plural: b.msgid_plural.clone(),
+            has_plural: b.has_plural,
+            forms: b.forms.clone(),
+            fuzzy: b.fuzzy,
+            obsolete: b.obsolete,
+            references: b.references.clone(),
+            flags: b.flags.clone(),
+            comments: b.comments.clone(),
+            extracted_comments: b.extracted_comments.clone(),
+            previous_context: b.previous_context.clone(),
+            has_previous_context: b.has_previous_context,
+            previous_id: b.previous_id.clone(),
+            has_previous_id: b.has_previous_id,
+            previous_plural: b.previous_plural.clone(),
+            has_previous_plural: b.has_previous_plural,
+        })
+    }
+    po_reset_current(mut b)
+    .Ok(1)
+}
+
+fn po_set_form(mut b: PoBuilder, index: u64, value: str) {
+    loop {
+        if b.forms.len() > index { break }
+        b.forms.push("".clone())
+    }
+    b.forms[index] = value.clone()
+    b.has_msgstr = true
+    b.target = 4
+    b.target_index = index
+}
+
+fn po_append(mut b: PoBuilder, value: str, line_no: u64) -> Result<u64, str> {
+    if b.target == 1 {
+        b.context.push(value)
+    } else if b.target == 2 {
+        b.msgid.push(value)
+    } else if b.target == 3 {
+        b.msgid_plural.push(value)
+    } else if b.target == 4 {
+        let joined = b.forms[b.target_index].clone()
+        joined.push(value)
+        b.forms[b.target_index] = joined
+    } else if b.target == 5 {
+        b.previous_context.push(value)
+    } else if b.target == 6 {
+        b.previous_id.push(value)
+    } else if b.target == 7 {
+        b.previous_plural.push(value)
+    } else {
+        return .Err("string continuation without a directive at line ${line_no}")
+    }
+    .Ok(1)
+}
+
+// Parse PO catalog text. Handles the header entry, msgctxt,
+// msgid_plural with msgstr[n] forms, multiline strings, C escapes,
+// #, flags (fuzzy), #: references, and #~ obsolete entries. The
+// header entry feeds PoCatalog.header and the plural rule instead
+// of appearing in entries.
+pub fn parse_po(text: str) -> Result<PoCatalog, str> {
+    let src = text.clone()
+    // Strip a UTF-8 byte order mark.
+    if src.len() >= 3 && src.byte(0) == 239 && src.byte(1) == 187 &&
+        src.byte(2) == 191 {
+        src = src[3..src.len()].clone()
+    }
+    let b = po_builder_new()
+    let line_no: u64 = 0
+    for raw_line in src.split("
+") {
+        line_no = line_no + 1
+        let line = raw_line.trim()
+        if line.is_empty() {
+            let flushed = po_flush(mut b, line_no)
+            if flushed is .Err(msg) { return .Err(msg.clone()) }
+            // A blank line also ends comment attachment.
+            po_reset_current(mut b)
+            continue
+        }
+        let directive = line.clone()
+        let obsolete_line = false
+        if directive.starts_with("#~|") || directive.starts_with("#|") {
+            // Previous-untranslated record (#|), also in its obsolete
+            // form (#~|) after an obsolete entry.
+            let rest = directive[if directive.starts_with("#~|") { 3 } else { 2 }..directive.len()].trim()
+            if rest.is_empty() { continue }
+            if b.has_msgid && b.has_msgstr && !directive.starts_with("#~|") {
+                let flushed = po_flush(mut b, line_no)
+                if flushed is .Err(msg) { return .Err(msg.clone()) }
+                po_reset_current(mut b)
+            }
+            let handled = po_previous_line(mut b, rest, line_no)
+            if handled is .Err(msg) { return .Err(msg.clone()) }
+            continue
+        }
+        if directive.starts_with("#~") {
+            let rest = directive[2..directive.len()].trim()
+            if rest.is_empty() { continue }
+            // An obsolete entry following a complete entry starts a
+            // new entry; the flush below happens on its msgid line.
+            obsolete_line = true
+            directive = rest.clone()
+        } else if directive.starts_with("#") {
+            // Comments after a complete entry belong to the next one.
+            if b.has_msgid && b.has_msgstr {
+                let flushed = po_flush(mut b, line_no)
+                if flushed is .Err(msg) { return .Err(msg.clone()) }
+                po_reset_current(mut b)
+            }
+            if directive.starts_with("#,") {
+                for piece in directive[2..directive.len()].clone().split(",") {
+                    let flag = piece.trim()
+                    if !flag.is_empty() {
+                        if flag == "fuzzy" { b.fuzzy = true }
+                        b.flags.push(flag.clone())
+                    }
+                }
+            } else if directive.starts_with("#:") {
+                for piece in directive[2..directive.len()].clone().split(" ") {
+                    let reference = piece.trim()
+                    if !reference.is_empty() {
+                        b.references.push(reference.clone())
+                    }
+                }
+            } else if directive.starts_with("#.") {
+                let comment = directive[2..directive.len()].trim()
+                if !comment.is_empty() {
+                    b.extracted_comments.push(comment.clone())
+                }
+            } else {
+                let comment = directive[1..directive.len()].trim()
+                if !comment.is_empty() {
+                    b.comments.push(comment.clone())
+                }
+            }
+            continue
+        }
+        if directive.starts_with("\"") {
+            let parsed = po_string_literal(directive, line_no)
+            if parsed is .Err(msg) { return .Err(msg.clone()) }
+            let value = match parsed { .Ok(v) => v, .Err(_) => "".clone() }
+            let appended = po_append(mut b, value, line_no)
+            if appended is .Err(msg) { return .Err(msg.clone()) }
+            continue
+        }
+        // Keyword directives. Longer names first so prefixes do not
+        // shadow them, and a keyword must be followed by whitespace
+        // (or [ for msgstr[n]).
+        let keyword = "".clone()
+        let rest = "".clone()
+        let form_index: u64 = 0
+        if directive.starts_with("msgctxt") {
+            keyword = "msgctxt".clone()
+            rest = directive[7..directive.len()].clone()
+        } else if directive.starts_with("msgid_plural") {
+            keyword = "msgid_plural".clone()
+            rest = directive[12..directive.len()].clone()
+        } else if directive.starts_with("msgid") {
+            keyword = "msgid".clone()
+            rest = directive[5..directive.len()].clone()
+        } else if directive.starts_with("msgstr[") {
+            let close = find_opt(directive, "]", 7)
+            if close is .None {
+                return .Err("bad msgstr index at line ${line_no}")
+            }
+            let at = close ?? 0
+            let parsed_index: Option<u64> = try std.num.parse_u64(directive[7..at].trim())
+            if parsed_index is .None {
+                return .Err("bad msgstr index at line ${line_no}")
+            }
+            form_index = parsed_index ?? 0
+            if form_index > 15 {
+                return .Err("msgstr index out of range at line ${line_no}")
+            }
+            keyword = "msgstr_n".clone()
+            rest = directive[at + 1..directive.len()].clone()
+        } else if directive.starts_with("msgstr") {
+            keyword = "msgstr".clone()
+            rest = directive[6..directive.len()].clone()
+        } else {
+            return .Err("unexpected content at line ${line_no}: ${directive}")
+        }
+        if !rest.is_empty() && rest.byte(0) != 32 && rest.byte(0) != 9 {
+            return .Err("unexpected content at line ${line_no}: ${directive}")
+        }
+        // A fresh context or id after a complete entry starts the
+        // next entry even without a separating blank line. Comments
+        // and flags already collected belong to the new entry, so
+        // they survive the flush of the old one.
+        if (keyword == "msgctxt" && (b.has_context || b.has_msgid)) ||
+            (keyword == "msgid" && b.has_msgid) {
+            let flushed = po_flush(mut b, line_no)
+            if flushed is .Err(msg) { return .Err(msg.clone()) }
+            po_reset_current(mut b)
+        }
+        if obsolete_line { b.obsolete = true }
+        let parsed = po_string_literal(rest, line_no)
+        if parsed is .Err(msg) { return .Err(msg.clone()) }
+        let value = match parsed { .Ok(v) => v, .Err(_) => "".clone() }
+        if keyword == "msgctxt" {
+            if b.has_context {
+                return .Err("duplicate msgctxt at line ${line_no}")
+            }
+            b.context = value
+            b.has_context = true
+            b.target = 1
+        } else if keyword == "msgid" {
+            b.msgid = value
+            b.has_msgid = true
+            b.target = 2
+        } else if keyword == "msgid_plural" {
+            if !b.has_msgid {
+                return .Err("msgid_plural without msgid at line ${line_no}")
+            }
+            if b.has_plural {
+                return .Err("duplicate msgid_plural at line ${line_no}")
+            }
+            b.msgid_plural = value
+            b.has_plural = true
+            b.target = 3
+        } else {
+            if !b.has_msgid {
+                return .Err("msgstr without msgid at line ${line_no}")
+            }
+            if b.forms_seen.contains(form_index) {
+                return .Err("duplicate msgstr[${form_index}] at line ${line_no}")
+            }
+            b.forms_seen.push(form_index)
+            po_set_form(mut b, form_index, value)
+        }
+    }
+    let flushed = po_flush(mut b, line_no)
+    if flushed is .Err(msg) { return .Err(msg.clone()) }
+    catalog_from_parts(b.header, b.entries)
+}
+
+// One #| previous-untranslated line: msgctxt, msgid, msgid_plural,
+// or a string continuation of one of those.
+fn po_previous_line(mut b: PoBuilder, rest: str, line_no: u64) -> Result<u64, str> {
+    if rest.starts_with("\"") {
+        let parsed = po_string_literal(rest, line_no)
+        if parsed is .Err(msg) { return .Err(msg.clone()) }
+        let value = match parsed { .Ok(v) => v, .Err(_) => "".clone() }
+        return po_append(mut b, value, line_no)
+    }
+    let keyword = "".clone()
+    let tail = "".clone()
+    if rest.starts_with("msgctxt") {
+        keyword = "msgctxt".clone()
+        tail = rest[7..rest.len()].clone()
+    } else if rest.starts_with("msgid_plural") {
+        keyword = "msgid_plural".clone()
+        tail = rest[12..rest.len()].clone()
+    } else if rest.starts_with("msgid") {
+        keyword = "msgid".clone()
+        tail = rest[5..rest.len()].clone()
+    } else {
+        return .Err("unexpected previous-entry content at line ${line_no}: ${rest}")
+    }
+    if !tail.is_empty() && tail.byte(0) != 32 && tail.byte(0) != 9 {
+        return .Err("unexpected previous-entry content at line ${line_no}: ${rest}")
+    }
+    let parsed = po_string_literal(tail, line_no)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let value = match parsed { .Ok(v) => v, .Err(_) => "".clone() }
+    if keyword == "msgctxt" {
+        b.previous_context = value
+        b.has_previous_context = true
+        b.target = 5
+    } else if keyword == "msgid" {
+        b.previous_id = value
+        b.has_previous_id = true
+        b.target = 6
+    } else {
+        b.previous_plural = value
+        b.has_previous_plural = true
+        b.target = 7
+    }
+    .Ok(1)
+}
+
+// ---------- MO binary catalogs ----------
+
+fn mo_u32(bytes: Vec<u8>, offset: u64, little_endian: bool) -> u64 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1].to_u64()
+    let b2 = bytes[offset + 2].to_u64()
+    let b3 = bytes[offset + 3].to_u64()
+    if little_endian {
+        b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+    } else {
+        b3 + b2 * 256 + b1 * 65536 + b0 * 16777216
+    }
+}
+
+fn mo_string_bytes(
+    bytes: Vec<u8>, offset: u64, length: u64,
+) -> Result<Vec<u8>, str> {
+    if offset + length >= bytes.len() {
+        return .Err("MO string table points past the end of the file")
+    }
+    if bytes[offset + length] != 0 {
+        return .Err("MO string is not NUL-terminated")
+    }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= length { break }
+        out.push(bytes[offset + i])
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+// windows-1252 codepoint for a byte in 0x80..0x9F, where it differs
+// from ISO-8859-1 control codes.
+fn cp1252_codepoint(b: u8) -> u64 {
+    if b == 128 { return 8364 }
+    if b == 130 { return 8218 }
+    if b == 131 { return 402 }
+    if b == 132 { return 8222 }
+    if b == 133 { return 8230 }
+    if b == 134 { return 8224 }
+    if b == 135 { return 8225 }
+    if b == 136 { return 710 }
+    if b == 137 { return 8240 }
+    if b == 138 { return 352 }
+    if b == 139 { return 8249 }
+    if b == 140 { return 338 }
+    if b == 142 { return 381 }
+    if b == 145 { return 8216 }
+    if b == 146 { return 8217 }
+    if b == 147 { return 8220 }
+    if b == 148 { return 8221 }
+    if b == 149 { return 8226 }
+    if b == 150 { return 8211 }
+    if b == 151 { return 8212 }
+    if b == 152 { return 732 }
+    if b == 153 { return 8482 }
+    if b == 154 { return 353 }
+    if b == 155 { return 8250 }
+    if b == 156 { return 339 }
+    if b == 158 { return 382 }
+    if b == 159 { return 376 }
+    b.to_u64()
+}
+
+// Decode catalog bytes in the declared charset to UTF-8 text.
+fn decode_catalog_bytes(bytes: Vec<u8>, charset: str) -> Result<str, str> {
+    let normalized = normalize_charset(charset)
+    if normalized.is_empty() || normalized == "utf-8" || normalized == "us-ascii" {
+        let buf = std.bytes.Bytes.new()
+        for b in bytes { buf.push_byte(b) }
+        let decoded = try buf.to_str()
+        return match decoded {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err("catalog text is not valid UTF-8".clone()),
+        }
+    }
+    if normalized == "iso-8859-1" || normalized == "windows-1252" {
+        let buf = std.bytes.Bytes.new()
+        for b in bytes {
+            let code = if normalized == "windows-1252" {
+                cp1252_codepoint(b)
+            } else {
+                b.to_u64()
+            }
+            push_utf8(mut buf, code)
+        }
+        let decoded = try buf.to_str()
+        return match decoded {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err("catalog text could not be transcoded".clone()),
+        }
+    }
+    .Err("unsupported catalog charset: ${charset}")
+}
+
+// Parse PO catalog bytes, transcoding from the charset named in the
+// header (UTF-8, ISO-8859-1, or windows-1252) before parsing.
+pub fn parse_po_bytes(bytes: Vec<u8>) -> Result<PoCatalog, str> {
+    // The header is ASCII in every supported charset, so a Latin-1
+    // reading is enough to find the declared charset.
+    let probe_r = decode_catalog_bytes(bytes, "iso-8859-1")
+    if probe_r is .Err(msg) { return .Err(msg.clone()) }
+    let probe = match probe_r { .Ok(v) => v, .Err(_) => "".clone() }
+    let charset = "".clone()
+    let at = find_opt(ascii_lower(probe), "charset=", 0)
+    if at is .Some(start) {
+        let rest = probe[start + 8..probe.len()]
+        let end: u64 = 0
+        loop {
+            if end >= rest.len() { break }
+            let b = rest.byte(end)
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+            if !ok { break }
+            end = end + 1
+        }
+        charset = rest[0..end].clone()
+    }
+    let decoded = decode_catalog_bytes(bytes, charset)
+    if decoded is .Err(msg) { return .Err(msg.clone()) }
+    parse_po(match decoded { .Ok(v) => v, .Err(_) => "".clone() })
+}
+
+fn context_separator() -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(4)
+    buf.to_str() ?? "".clone()
+}
+
+// Read an MO binary catalog, little- or big-endian. Contexts ride
+// in the original string as "context\x04msgid" and plural originals
+// and translations are NUL-separated, per the MO format.
+pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
+    if bytes.len() < 28 {
+        return .Err("MO catalog is shorter than its 28-byte header".clone())
+    }
+    let little_endian = bytes[0] == 222 && bytes[1] == 18 &&
+        bytes[2] == 4 && bytes[3] == 149
+    let big_endian = bytes[0] == 149 && bytes[1] == 4 &&
+        bytes[2] == 18 && bytes[3] == 222
+    if !little_endian && !big_endian {
+        return .Err("not an MO catalog: bad magic number".clone())
+    }
+    let revision = mo_u32(bytes, 4, little_endian)
+    if revision / 65536 > 1 {
+        return .Err("unsupported MO revision ${revision / 65536}")
+    }
+    let count = mo_u32(bytes, 8, little_endian)
+    let originals_at = mo_u32(bytes, 12, little_endian)
+    let translations_at = mo_u32(bytes, 16, little_endian)
+    if count > 1000000 {
+        return .Err("MO catalog claims an implausible entry count".clone())
+    }
+    if originals_at + count * 8 > bytes.len() ||
+        translations_at + count * 8 > bytes.len() {
+        return .Err("MO string tables point past the end of the file".clone())
+    }
+    // First pass: raw string bytes, so the header can name the
+    // charset the rest of the catalog is decoded with.
+    let raw_pairs = Vec.new<(Vec<u8>, Vec<u8>)>()
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        let o_len = mo_u32(bytes, originals_at + i * 8, little_endian)
+        let o_at = mo_u32(bytes, originals_at + i * 8 + 4, little_endian)
+        let t_len = mo_u32(bytes, translations_at + i * 8, little_endian)
+        let t_at = mo_u32(bytes, translations_at + i * 8 + 4, little_endian)
+        let original_r = mo_string_bytes(bytes, o_at, o_len)
+        if original_r is .Err(msg) { return .Err(msg.clone()) }
+        let translated_r = mo_string_bytes(bytes, t_at, t_len)
+        if translated_r is .Err(msg) { return .Err(msg.clone()) }
+        raw_pairs.push((
+            match original_r { .Ok(v) => v, .Err(_) => Vec.new<u8>() },
+            match translated_r { .Ok(v) => v, .Err(_) => Vec.new<u8>() },
+        ))
+        i = i + 1
+    }
+    let charset = "".clone()
+    for pair in raw_pairs {
+        if pair.0.is_empty() {
+            let header_probe = decode_catalog_bytes(pair.1, "iso-8859-1")
+            let header_text = match header_probe { .Ok(v) => v, .Err(_) => "".clone() }
+            let probe_header = Map.new<str, str>()
+            parse_header_block(header_text, mut probe_header)
+            let probe_catalog = PoCatalog {
+                header: probe_header,
+                entries: Vec.new<PoEntry>(),
+                plurals: default_plural_forms(),
+            }
+            charset = probe_catalog.charset()
+        }
+    }
+    let header = Map.new<str, str>()
+    let entries = Vec.new<PoEntry>()
+    let sep = context_separator()
+    for pair in raw_pairs {
+        let original_r = decode_catalog_bytes(pair.0, charset)
+        if original_r is .Err(msg) { return .Err(msg.clone()) }
+        let original = match original_r { .Ok(v) => v, .Err(_) => "".clone() }
+        let translated_r = decode_catalog_bytes(pair.1, charset)
+        if translated_r is .Err(msg) { return .Err(msg.clone()) }
+        let translated = match translated_r { .Ok(v) => v, .Err(_) => "".clone() }
+        // NUL bytes inside the decoded strings separate the parts.
+        let nul = nul_separator()
+        let original_parts = original.split(nul)
+        let first = if original_parts.is_empty() {
+            "".clone()
+        } else {
+            original_parts[0].clone()
+        }
+        let context = "".clone()
+        let has_context = false
+        let msgid = first.clone()
+        let sep_at = find_opt(first, sep, 0)
+        if sep_at is .Some(at) {
+            context = first[0..at].clone()
+            has_context = true
+            msgid = first[at + 1..first.len()].clone()
+        }
+        let msgid_plural = "".clone()
+        let has_plural = false
+        if original_parts.len() > 1 {
+            msgid_plural = original_parts[1].clone()
+            has_plural = true
+        }
+        let forms = Vec.new<str>()
+        for form in translated.split(nul) { forms.push(form.clone()) }
+        if msgid.is_empty() && !has_context && !has_plural {
+            if !forms.is_empty() {
+                parse_header_block(forms[0], mut header)
+            }
+        } else {
+            entries.push(PoEntry {
+                context: context,
+                has_context: has_context,
+                msgid: msgid,
+                msgid_plural: msgid_plural,
+                has_plural: has_plural,
+                forms: forms,
+                fuzzy: false,
+                obsolete: false,
+                references: Vec.new<str>(),
+                flags: Vec.new<str>(),
+                comments: Vec.new<str>(),
+                extracted_comments: Vec.new<str>(),
+                previous_context: "".clone(),
+                has_previous_context: false,
+                previous_id: "".clone(),
+                has_previous_id: false,
+                previous_plural: "".clone(),
+                has_previous_plural: false,
+            })
+        }
+    }
+    catalog_from_parts(header, entries)
+}
+
+fn nul_separator() -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0)
+    buf.to_str() ?? "".clone()
+}
+
+fn str_compare(a: str, b: str) -> i64 {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    loop {
+        if i >= shared { break }
+        if a.byte(i) != b.byte(i) {
+            return a.byte(i).to_i64() - b.byte(i).to_i64()
+        }
+        i = i + 1
+    }
+    a.len().to_i64() - b.len().to_i64()
+}
+
+// Compile the catalog to MO bytes (little-endian, originals sorted).
+// Fuzzy, obsolete, and untranslated entries are left out, matching
+// a compiled catalog. The header entry is rebuilt from the header
+// map, with Plural-Forms filled in from the plural rule when the
+// map carries none.
+pub fn PoCatalog.to_mo(c: PoCatalog) -> Vec<u8> {
+    let sep = context_separator()
+    let nul = nul_separator()
+    let pairs = Vec.new<(str, str)>()
+    let header_text = "".clone()
+    let saw_plural_forms = false
+    c.header.for_each({ k, v =>
+        if k == "Plural-Forms" { saw_plural_forms = true }
+        header_text.push("${k}: ${v}\n")
+    })
+    if !saw_plural_forms {
+        header_text.push(
+            "Plural-Forms: nplurals=${c.plurals.nplurals}; plural=${c.plurals.expression};\n")
+    }
+    pairs.push(("".clone(), header_text))
+    for e in c.entries {
+        if !entry_usable(e) { continue }
+        let key = if e.has_context {
+            "${e.context}${sep}${e.msgid}"
+        } else {
+            e.msgid.clone()
+        }
+        if e.has_plural {
+            key.push(nul)
+            key.push(e.msgid_plural)
+        }
+        let forms = Vec.new<str>()
+        for form in e.forms { forms.push(form.clone()) }
+        if e.has_plural {
+            loop {
+                if forms.len() >= c.plurals.nplurals { break }
+                forms.push("".clone())
+            }
+        }
+        let value = std.text.join(forms, nul)
+        pairs.push((key, value))
+    }
+    // Insertion sort by original string, as MO readers expect.
+    let i: u64 = 1
+    loop {
+        if i >= pairs.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if str_compare(pairs[j].0, pairs[j - 1].0) >= 0 { break }
+            let tmp = pairs[j].clone()
+            pairs[j] = pairs[j - 1].clone()
+            pairs[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    let count = pairs.len()
+    let originals_at: u64 = 28
+    let translations_at = originals_at + count * 8
+    let strings_at = translations_at + count * 8
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(2500072158)
+    out.push_u32_le(0)
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(originals_at.to_u32())
+    out.push_u32_le(translations_at.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    let offset = strings_at
+    for pair in pairs {
+        out.push_u32_le(pair.0.len().to_u32())
+        out.push_u32_le(offset.to_u32())
+        offset = offset + pair.0.len() + 1
+    }
+    for pair in pairs {
+        out.push_u32_le(pair.1.len().to_u32())
+        out.push_u32_le(offset.to_u32())
+        offset = offset + pair.1.len() + 1
+    }
+    for pair in pairs {
+        out.push_str(pair.0)
+        out.push_byte(0)
+    }
+    for pair in pairs {
+        out.push_str(pair.1)
+        out.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+// Escape a string as a PO string literal body.
+fn po_escape(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 9 { out.push("\\t") }
+        else if b == 13 { out.push("\\r") }
+        else if b < 32 {
+            out.push("\\")
+            out.push("${b / 64}${(b / 8) % 8}${b % 8}")
+        } else {
+            // Copy the whole UTF-8 character.
+            let width: u64 = 1
+            loop {
+                if i + width >= s.len() || s.is_char_boundary(i + width) { break }
+                width = width + 1
+            }
+            out.push(s[i..i + width])
+            i = i + width - 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn po_directive(out: str, prefix: str, keyword: str, value: str) -> str {
+    let result = out.clone()
+    result.push("${prefix}${keyword} \"${po_escape(value)}\"\n")
+    result
+}
+
+// Write the catalog back out as PO text: header, translator and
+// extracted comments, references, flags, previous-untranslated
+// records, contexts, plural forms, and obsolete entries. Parsing
+// the result reproduces the catalog's lookups.
+pub fn PoCatalog.to_po(c: PoCatalog) -> str {
+    let out = "".clone()
+    out.push("msgid \"\"\n")
+    let header_text = "".clone()
+    let saw_plural_forms = false
+    c.header.for_each({ k, v =>
+        if ascii_lower(k) == "plural-forms" { saw_plural_forms = true }
+        header_text.push("${k}: ${v}\n")
+    })
+    if !saw_plural_forms {
+        header_text.push(
+            "Plural-Forms: nplurals=${c.plurals.nplurals}; plural=${c.plurals.expression};\n")
+    }
+    out.push("msgstr \"\"\n")
+    for line in header_text.split("\n") {
+        if !line.is_empty() {
+            out.push("\"${po_escape(line)}\\n\"\n")
+        }
+    }
+    for e in c.entries {
+        out.push("\n")
+        for comment in e.comments {
+            out.push("# ${comment}\n")
+        }
+        for comment in e.extracted_comments {
+            out.push("#. ${comment}\n")
+        }
+        if !e.references.is_empty() {
+            out.push("#: ${std.text.join(e.references, " ")}\n")
+        }
+        if !e.flags.is_empty() {
+            out.push("#, ${std.text.join(e.flags, ", ")}\n")
+        }
+        let prefix = if e.obsolete { "#~ " } else { "".clone() }
+        let previous_prefix = if e.obsolete { "#~| " } else { "#| ".clone() }
+        if e.has_previous_context {
+            out = po_directive(out, previous_prefix, "msgctxt", e.previous_context)
+        }
+        if e.has_previous_id {
+            out = po_directive(out, previous_prefix, "msgid", e.previous_id)
+        }
+        if e.has_previous_plural {
+            out = po_directive(out, previous_prefix, "msgid_plural", e.previous_plural)
+        }
+        if e.has_context {
+            out = po_directive(out, prefix, "msgctxt", e.context)
+        }
+        out = po_directive(out, prefix, "msgid", e.msgid)
+        if e.has_plural {
+            out = po_directive(out, prefix, "msgid_plural", e.msgid_plural)
+            let i: u64 = 0
+            for form in e.forms {
+                out = po_directive(out, prefix, "msgstr[${i}]", form)
+                i = i + 1
+            }
+            if e.forms.is_empty() {
+                out = po_directive(out, prefix, "msgstr[0]", "")
+            }
+        } else {
+            let form = if e.forms.is_empty() { "".clone() } else { e.forms[0].clone() }
+            out = po_directive(out, prefix, "msgstr", form)
+        }
+    }
+    out
+}
+
+// ---------- translator integration ----------
+
+// Merge a parsed gettext catalog into `locale`. Singular usable
+// entries also land in the plain message catalog under their msgid
+// (context entries under "context\x04msgid"), so translate() finds
+// them too. Returns how many entries the catalog held.
+pub fn Translator.add_gettext_catalog(
+    mut t: Translator, locale: str, catalog: PoCatalog,
+) -> u64 {
+    let loc = normalize_locale(locale)
+    let count = catalog.entries.len()
+    for e in catalog.entries {
+        if entry_singular_usable(e) {
+            let key = if e.has_context {
+                "${e.context}${context_separator()}${e.msgid}"
+            } else {
+                e.msgid.clone()
+            }
+            t.add_entry(loc, key, e.forms[0])
+        }
+    }
+    // Loading the same locale twice merges, later entries winning,
+    // the same way JSON catalogs merge.
+    let existing = t.gettext_catalogs.lookup(loc)
+    if existing is .Some(previous) {
+        let merged_entries = Vec.new<PoEntry>()
+        for e in previous.entries {
+            let replaced = false
+            for incoming in catalog.entries {
+                if !incoming.obsolete && !e.obsolete &&
+                    incoming.msgid == e.msgid &&
+                    incoming.has_context == e.has_context &&
+                    (!incoming.has_context || incoming.context == e.context) {
+                    replaced = true
+                }
+            }
+            if !replaced { merged_entries.push(e.clone()) }
+        }
+        for e in catalog.entries { merged_entries.push(e.clone()) }
+        let merged_header = Map.new<str, str>()
+        previous.header.for_each({ k, v => merged_header.insert(k.clone(), v.clone()) })
+        catalog.header.for_each({ k, v => merged_header.insert(k.clone(), v.clone()) })
+        let plurals = if header_lookup(catalog.header, "Plural-Forms").is_some() {
+            catalog.plurals.clone()
+        } else {
+            previous.plurals.clone()
+        }
+        t.gettext_catalogs.insert(loc, PoCatalog {
+            header: merged_header,
+            entries: merged_entries,
+            plurals: plurals,
+        })
+    } else {
+        t.gettext_catalogs.insert(loc, catalog.clone())
+    }
+    count
+}
+
+// Parse PO text and merge it into `locale`.
+pub fn Translator.add_po(
+    mut t: Translator, locale: str, text: str,
+) -> Result<u64, str> {
+    let parsed = parse_po(text)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let catalog = match parsed {
+        .Ok(v) => v,
+        .Err(_) => PoCatalog {
+            header: Map.new<str, str>(),
+            entries: Vec.new<PoEntry>(),
+            plurals: default_plural_forms(),
+        },
+    }
+    .Ok(t.add_gettext_catalog(locale, catalog))
+}
+
+// Parse PO bytes (transcoding the declared charset) and merge.
+pub fn Translator.add_po_bytes(
+    mut t: Translator, locale: str, bytes: Vec<u8>,
+) -> Result<u64, str> {
+    let parsed = parse_po_bytes(bytes)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let catalog = match parsed {
+        .Ok(v) => v,
+        .Err(_) => PoCatalog {
+            header: Map.new<str, str>(),
+            entries: Vec.new<PoEntry>(),
+            plurals: default_plural_forms(),
+        },
+    }
+    .Ok(t.add_gettext_catalog(locale, catalog))
+}
+
+// Read MO bytes and merge the catalog into `locale`.
+pub fn Translator.add_mo(
+    mut t: Translator, locale: str, bytes: Vec<u8>,
+) -> Result<u64, str> {
+    let parsed = parse_mo(bytes)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let catalog = match parsed {
+        .Ok(v) => v,
+        .Err(_) => PoCatalog {
+            header: Map.new<str, str>(),
+            entries: Vec.new<PoEntry>(),
+            plurals: default_plural_forms(),
+        },
+    }
+    .Ok(t.add_gettext_catalog(locale, catalog))
+}
+
+fn translator_gettext_lookup(
+    t: Translator, locale: str, has_context: bool, context: str, msgid: str,
+) -> Option<str> {
+    for loc in t.chain(locale) {
+        let catalog = t.gettext_catalogs.lookup(loc)
+        if catalog is .Some(c) {
+            let hit = catalog_translate(c, has_context, context, msgid)
+            if hit is .Some(v) { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+// Gettext lookup over the fallback chain. An entry found nowhere
+// comes back as the msgid itself.
+pub fn Translator.gettext(t: Translator, locale: str, msgid: str) -> str {
+    translator_gettext_lookup(t, locale, false, "", msgid) ?? msgid.clone()
+}
+
+// Gettext lookup with a msgctxt context.
+pub fn Translator.pgettext(
+    t: Translator, locale: str, context: str, msgid: str,
+) -> str {
+    translator_gettext_lookup(t, locale, true, context, msgid) ?? msgid.clone()
+}
+
+fn translator_ngettext(
+    t: Translator, locale: str, has_context: bool, context: str,
+    singular: str, plural: str, n: i64,
+) -> str {
+    for loc in t.chain(locale) {
+        let catalog = t.gettext_catalogs.lookup(loc)
+        if catalog is .Some(c) {
+            let hit = catalog_translate_plural(c, has_context, context, singular, n)
+            if hit is .Some(v) { return v.clone() }
+        }
+    }
+    if n == 1 { singular.clone() } else { plural.clone() }
+}
+
+// Plural gettext lookup. The form is chosen by each catalog's own
+// Plural-Forms rule; with no usable entry the singular serves n=1
+// and the plural serves every other count.
+pub fn Translator.ngettext(
+    t: Translator, locale: str, singular: str, plural: str, n: i64,
+) -> str {
+    translator_ngettext(t, locale, false, "", singular, plural, n)
+}
+
+// Plural gettext lookup with a msgctxt context.
+pub fn Translator.npgettext(
+    t: Translator, locale: str, context: str,
+    singular: str, plural: str, n: i64,
+) -> str {
+    translator_ngettext(t, locale, true, context, singular, plural, n)
+}

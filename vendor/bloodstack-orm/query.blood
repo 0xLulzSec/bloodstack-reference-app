@@ -1,0 +1,848 @@
+namespace bloodstack_orm
+
+// bloodstack-orm: SQLite query builder + model layer in Blood, with a
+// native FFI driver (sqlite.blood) executing against real database files.
+//
+// Security rule, enforced by construction: values are NEVER interpolated
+// into SQL text. Every value travels in Query.params and is bound by the
+// driver to a "?" placeholder. Identifiers (tables, columns) cannot be
+// bound as parameters in SQLite, so they are validated against a strict
+// allow-list pattern and double-quoted; anything else is an error.
+// Operators, sort directions, join kinds and DDL keywords are allow-listed.
+
+// ---------- values ----------
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+pub fn sql_null() -> Value { .Null }
+pub fn boolean(b: bool) -> Value { .Bool(b) }
+pub fn int(n: i64) -> Value { .Int(n) }
+pub fn float(f: f64) -> Value { .Float(f) }
+pub fn text(s: str) -> Value { .Text(s.clone()) }
+pub fn blob(bytes: Vec<u8>) -> Value { .Blob(bytes.clone()) }
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+pub fn Value.kind(v: Value) -> str {
+    match v {
+        .Null => "NULL",
+        .Bool(_) => "INTEGER",
+        .Int(_) => "INTEGER",
+        .Float(_) => "REAL",
+        .Text(_) => "TEXT",
+        .Blob(_) => "BLOB",
+    }
+}
+
+pub fn Value.as_text(v: Value) -> Option<str> {
+    match v { .Text(s) => .Some(s.clone()), _ => .None }
+}
+
+pub fn Value.as_int(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Bool(b) => .Some(if b { 1 } else { 0 }),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_float(v: Value) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f),
+        .Int(n) => .Some(n.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        .Int(n) => .Some(n != 0),
+        _ => .None,
+    }
+}
+
+// Human-readable form for logs and tests. Never use this to build SQL.
+pub fn Value.display(v: Value) -> str {
+    match v {
+        .Null => "NULL",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => "${n}",
+        .Float(f) => "${f}",
+        .Text(s) => s.clone(),
+        .Blob(xs) => "<blob ${xs.len()} bytes>",
+    }
+}
+
+pub fn values_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Blob(x), .Blob(y)) => {
+            if x.len() != y.len() { return false }
+            let i: u64 = 0
+            loop {
+                if i >= x.len() { break }
+                if x[i] != y[i] { return false }
+                i = i + 1
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---------- identifiers & operators (allow-lists) ----------
+
+fn ident_part_ok(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        let digit = b >= 48 && b <= 57
+        if i == 0 && !alpha { return false }
+        if i > 0 && !alpha && !digit { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Accepts "name" or "table.name" (each part [A-Za-z_][A-Za-z0-9_]*).
+pub fn valid_identifier(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() == 0 || parts.len() > 2 { return false }
+    for p in parts { if !ident_part_ok(p) { return false } }
+    true
+}
+
+// Like valid_identifier, plus "*" and "table.*" for select lists.
+pub fn valid_column_ref(name: str) -> bool {
+    if name == "*" { return true }
+    if name.ends_with(".*") { return ident_part_ok(name[0..name.len() - 2]) }
+    valid_identifier(name)
+}
+
+pub fn quote_identifier(name: str) -> Result<str, str> {
+    if !valid_identifier(name) { return .Err("invalid identifier: ${name}") }
+    let parts = name.split(".")
+    let out = Vec.new<str>()
+    for p in parts { out.push("\"${p}\"") }
+    .Ok(std.text.join(out, "."))
+}
+
+pub fn quote_column_ref(name: str) -> Result<str, str> {
+    if name == "*" { return .Ok("*") }
+    if name.ends_with(".*") {
+        let t = name[0..name.len() - 2]
+        if !ident_part_ok(t) { return .Err("invalid identifier: ${name}") }
+        return .Ok("\"${t}\".*")
+    }
+    quote_identifier(name)
+}
+
+pub fn valid_operator(op: str) -> bool {
+    for allowed in ["=", "!=", "<>", ">", "<", ">=", "<=", "LIKE", "NOT LIKE", "IS", "IS NOT"] {
+        if op == allowed { return true }
+    }
+    false
+}
+
+fn placeholders(n: u64) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        parts.push("?")
+        i = i + 1
+    }
+    std.text.join(parts, ", ")
+}
+
+fn ok_str(r: Result<str, str>, fallback: str) -> str {
+    match r { .Ok(v) => v.clone(), .Err(_) => fallback.clone() }
+}
+
+fn ok_query(r: Result<Query, str>) -> Query {
+    match r { .Ok(v) => v.clone(), .Err(_) => Query.new("", Vec.new<Value>()) }
+}
+
+// ---------- query ----------
+
+pub struct Query {
+    sql: str
+    params: Vec<Value>
+}
+
+pub fn Query.new(sql: str, params: Vec<Value>) -> Query {
+    Query { sql: sql.clone(), params: params.clone() }
+}
+
+pub fn Query.placeholder_count(q: Query) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= q.sql.len() { break }
+        if q.sql.byte(i) == 63 { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+// A query is well-formed when every "?" has exactly one bound value.
+pub fn Query.validate(q: Query) -> Result<Query, str> {
+    let marks = q.placeholder_count()
+    if marks != q.params.len() {
+        return .Err("placeholder count ${marks} does not match ${q.params.len()} params")
+    }
+    .Ok(q.clone())
+}
+
+// What a driver must bind, in order, e.g. ["1:TEXT", "2:INTEGER"].
+pub fn Query.bind_plan(q: Query) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    for p in q.params {
+        i = i + 1
+        out.push("${i}:${p.kind()}")
+    }
+    out
+}
+
+pub fn Query.debug(q: Query) -> str {
+    let parts = Vec.new<str>()
+    for p in q.params { parts.push(p.display()) }
+    "${q.sql} -- params: [${std.text.join(parts, ", ")}]"
+}
+
+// ---------- rows ----------
+
+pub struct Row {
+    columns: Vec<str>
+    values: Vec<Value>
+}
+
+pub fn Row.new(columns: Vec<str>, values: Vec<Value>) -> Row {
+    Row { columns: columns.clone(), values: values.clone() }
+}
+
+pub fn Row.len(r: Row) -> u64 { r.columns.len() }
+pub fn Row.has(r: Row, name: str) -> bool { r.get_opt(name).is_some() }
+
+pub fn Row.get_opt(r: Row, name: str) -> Option<Value> {
+    let i: u64 = 0
+    loop {
+        if i >= r.columns.len() { break }
+        if r.columns[i] == name {
+            if i < r.values.len() { return .Some(r.values[i].clone()) }
+            return .Some(.Null)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+// Absent column reads as NULL; use has()/get_opt() to tell them apart.
+pub fn Row.get(r: Row, name: str) -> Value { r.get_opt(name) ?? .Null }
+
+pub fn Row.text(r: Row, name: str) -> Option<str> { r.get(name).as_text() }
+pub fn Row.int(r: Row, name: str) -> Option<i64> { r.get(name).as_int() }
+pub fn Row.float(r: Row, name: str) -> Option<f64> { r.get(name).as_float() }
+pub fn Row.boolean(r: Row, name: str) -> Option<bool> { r.get(name).as_bool() }
+
+// ---------- WHERE clause accumulator (shared by select/update/delete) ----------
+
+pub struct Where {
+    connectors: Vec<str>
+    fragments: Vec<str>
+    params: Vec<Value>
+    error: str
+}
+
+pub fn Where.new() -> Where {
+    Where {
+        connectors: Vec.new<str>(),
+        fragments: Vec.new<str>(),
+        params: Vec.new<Value>(),
+        error: "",
+    }
+}
+
+pub fn Where.is_empty(w: Where) -> bool { w.fragments.is_empty() }
+
+fn Where.fail(mut w: Where, msg: str) {
+    if w.error.is_empty() { w.error = msg.clone() }
+}
+
+fn Where.push(mut w: Where, connector: str, fragment: str, vals: Vec<Value>) {
+    w.connectors.push(connector.clone())
+    w.fragments.push(fragment.clone())
+    for v in vals { w.params.push(v.clone()) }
+}
+
+pub fn Where.add_op(mut w: Where, connector: str, column: str, op: str, value: Value) {
+    if connector != "AND" && connector != "OR" { w.fail("invalid connector: ${connector}"); return }
+    if !valid_operator(op) { w.fail("invalid operator: ${op}"); return }
+    let col = match quote_identifier(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
+    if value is .Null && (op == "IS" || op == "IS NOT") {
+        w.push(connector, "${col} ${op} NULL", Vec.new<Value>())
+        return
+    }
+    let vals = Vec.new<Value>()
+    vals.push(value.clone())
+    w.push(connector, "${col} ${op} ?", vals)
+}
+
+pub fn Where.add_eq(mut w: Where, connector: str, column: str, value: Value) {
+    w.add_op(connector, column, "=", value)
+}
+
+pub fn Where.add_null(mut w: Where, connector: str, column: str, negated: bool) {
+    w.add_op(connector, column, if negated { "IS NOT" } else { "IS" }, .Null)
+}
+
+pub fn Where.add_in(mut w: Where, connector: str, column: str, values: Vec<Value>, negated: bool) {
+    let col = match quote_identifier(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
+    if values.is_empty() {
+        // IN () is a syntax error in SQLite; empty set matches nothing
+        // (or everything, when negated) without binding any value.
+        w.push(connector, if negated { "1 = 1" } else { "1 = 0" }, Vec.new<Value>())
+        return
+    }
+    let kw = if negated { "NOT IN" } else { "IN" }
+    w.push(connector, "${col} ${kw} (${placeholders(values.len())})", values)
+}
+
+pub fn Where.add_between(mut w: Where, connector: str, column: str, lo: Value, hi: Value) {
+    let col = match quote_identifier(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
+    let vals = Vec.new<Value>()
+    vals.push(lo.clone())
+    vals.push(hi.clone())
+    w.push(connector, "${col} BETWEEN ? AND ?", vals)
+}
+
+pub fn Where.add_like(mut w: Where, connector: str, column: str, pattern: str) {
+    w.add_op(connector, column, "LIKE", .Text(pattern.clone()))
+}
+
+// Raw fragments are deliberately not offered: every condition goes through
+// the allow-listed builders above so no caller text reaches the SQL.
+
+pub fn Where.sql(w: Where) -> str {
+    if w.fragments.is_empty() { return "" }
+    let out = " WHERE ".clone()
+    let i: u64 = 0
+    loop {
+        if i >= w.fragments.len() { break }
+        if i > 0 { out.push(" ${w.connectors[i]} ") }
+        out.push(w.fragments[i])
+        i = i + 1
+    }
+    out
+}
+
+// ---------- SELECT ----------
+
+pub struct Select {
+    table: str
+    columns: Vec<str>
+    distinct_flag: bool
+    joins: Vec<str>
+    wheres: Where
+    groups: Vec<str>
+    having_fragment: str
+    having_params: Vec<Value>
+    orders: Vec<str>
+    limit_n: Option<u64>
+    offset_n: Option<u64>
+    error: str
+}
+
+pub fn select(table: str) -> Select {
+    let err = if valid_identifier(table) { "" } else { "invalid identifier: ${table}" }
+    Select {
+        table: table.clone(),
+        columns: Vec.new<str>(),
+        distinct_flag: false,
+        joins: Vec.new<str>(),
+        wheres: Where.new(),
+        groups: Vec.new<str>(),
+        having_fragment: "",
+        having_params: Vec.new<Value>(),
+        orders: Vec.new<str>(),
+        limit_n: .None,
+        offset_n: .None,
+        error: err,
+    }
+}
+
+fn Select.fail(move s: Select, msg: str) -> Select {
+    if s.error.is_empty() { s.error = msg.clone() }
+    s
+}
+
+pub fn Select.column(move s: Select, name: str) -> Select {
+    if !valid_column_ref(name) { return s.fail("invalid identifier: ${name}") }
+    s.columns.push(name.clone())
+    s
+}
+
+pub fn Select.columns(move s: Select, names: Vec<str>) -> Select {
+    for n in names { s = s.column(n) }
+    s
+}
+
+pub fn Select.distinct(move s: Select) -> Select { s.distinct_flag = true; s }
+
+// Aggregate select item, e.g. aggregate("COUNT", "*", "total").
+// Function name is allow-listed; the column is a validated identifier.
+pub fn Select.aggregate(move s: Select, func: str, column: str, alias: str) -> Select {
+    let ok = func == "COUNT" || func == "SUM" || func == "AVG" || func == "MIN" || func == "MAX"
+    if !ok { return s.fail("invalid aggregate: ${func}") }
+    if !valid_column_ref(column) { return s.fail("invalid identifier: ${column}") }
+    if !valid_identifier(alias) { return s.fail("invalid identifier: ${alias}") }
+    let col = match quote_column_ref(column) { .Ok(c) => c, .Err(m) => return s.fail(m) }
+    s.columns.push("${func}(${col}) AS \"${alias}\"")
+    s
+}
+
+fn Select.add_join(move s: Select, kind: str, table: str, left: str, right: str) -> Select {
+    let t = match quote_identifier(table) { .Ok(c) => c, .Err(m) => return s.fail(m) }
+    let l = match quote_identifier(left) { .Ok(c) => c, .Err(m) => return s.fail(m) }
+    let r = match quote_identifier(right) { .Ok(c) => c, .Err(m) => return s.fail(m) }
+    s.joins.push(" ${kind} JOIN ${t} ON ${l} = ${r}")
+    s
+}
+
+pub fn Select.join(move s: Select, table: str, left: str, right: str) -> Select {
+    s.add_join("INNER", table, left, right)
+}
+
+pub fn Select.left_join(move s: Select, table: str, left: str, right: str) -> Select {
+    s.add_join("LEFT", table, left, right)
+}
+
+pub fn Select.where_eq(move s: Select, column: str, value: Value) -> Select {
+    s.wheres.add_eq("AND", column, value); s
+}
+pub fn Select.or_where_eq(move s: Select, column: str, value: Value) -> Select {
+    s.wheres.add_eq("OR", column, value); s
+}
+pub fn Select.where_op(move s: Select, column: str, op: str, value: Value) -> Select {
+    s.wheres.add_op("AND", column, op, value); s
+}
+pub fn Select.or_where_op(move s: Select, column: str, op: str, value: Value) -> Select {
+    s.wheres.add_op("OR", column, op, value); s
+}
+pub fn Select.where_null(move s: Select, column: str) -> Select {
+    s.wheres.add_null("AND", column, false); s
+}
+pub fn Select.where_not_null(move s: Select, column: str) -> Select {
+    s.wheres.add_null("AND", column, true); s
+}
+pub fn Select.where_in(move s: Select, column: str, values: Vec<Value>) -> Select {
+    s.wheres.add_in("AND", column, values, false); s
+}
+pub fn Select.where_not_in(move s: Select, column: str, values: Vec<Value>) -> Select {
+    s.wheres.add_in("AND", column, values, true); s
+}
+pub fn Select.where_between(move s: Select, column: str, lo: Value, hi: Value) -> Select {
+    s.wheres.add_between("AND", column, lo, hi); s
+}
+pub fn Select.where_like(move s: Select, column: str, pattern: str) -> Select {
+    s.wheres.add_like("AND", column, pattern); s
+}
+
+pub fn Select.group_by(move s: Select, column: str) -> Select {
+    if !valid_identifier(column) { return s.fail("invalid identifier: ${column}") }
+    s.groups.push(column.clone())
+    s
+}
+
+// HAVING COUNT(*) <op> ? — the only having form offered, fully bound.
+pub fn Select.having_count(move s: Select, op: str, n: i64) -> Select {
+    if !valid_operator(op) || op == "LIKE" || op == "NOT LIKE" || op == "IS" || op == "IS NOT" {
+        return s.fail("invalid operator: ${op}")
+    }
+    s.having_fragment = " HAVING COUNT(*) ${op} ?"
+    s.having_params = Vec.new<Value>()
+    s.having_params.push(.Int(n))
+    s
+}
+
+pub fn Select.order_by(move s: Select, column: str, direction: str) -> Select {
+    let dir = if direction == "asc" || direction == "ASC" { "ASC" }
+        else if direction == "desc" || direction == "DESC" { "DESC" }
+        else { "" }
+    if dir.is_empty() { return s.fail("invalid sort direction: ${direction}") }
+    let col = match quote_identifier(column) { .Ok(c) => c, .Err(m) => return s.fail(m) }
+    s.orders.push("${col} ${dir}")
+    s
+}
+
+pub fn Select.limit(move s: Select, n: u64) -> Select { s.limit_n = .Some(n); s }
+pub fn Select.offset(move s: Select, n: u64) -> Select { s.offset_n = .Some(n); s }
+
+// page is 1-based.
+pub fn Select.paginate(move s: Select, page: u64, per_page: u64) -> Select {
+    if page == 0 || per_page == 0 { return s.fail("page and per_page must be >= 1") }
+    s.limit_n = .Some(per_page)
+    s.offset_n = .Some((page - 1) * per_page)
+    s
+}
+
+fn Select.column_sql(s: Select) -> str {
+    if s.columns.is_empty() { return "*" }
+    let out = Vec.new<str>()
+    for c in s.columns {
+        // aggregate items were stored pre-quoted with a space; plain
+        // identifiers are quoted here.
+        if c.contains(" AS ") { out.push(c.clone()) }
+        else { out.push(ok_str(quote_column_ref(c), c)) }
+    }
+    std.text.join(out, ", ")
+}
+
+fn Select.base_sql(s: Select, cols: str) -> str {
+    let table = ok_str(quote_identifier(s.table), s.table)
+    let distinct = if s.distinct_flag { "DISTINCT " } else { "" }
+    let sql = "SELECT ${distinct}${cols} FROM ${table}".clone()
+    for j in s.joins { sql.push(j) }
+    sql.push(s.wheres.sql())
+    if !s.groups.is_empty() {
+        let gs = Vec.new<str>()
+        for g in s.groups { gs.push(ok_str(quote_identifier(g), g)) }
+        sql.push(" GROUP BY ${std.text.join(gs, ", ")}")
+    }
+    sql.push(s.having_fragment)
+    sql
+}
+
+fn Select.first_error(s: Select) -> str {
+    if !s.error.is_empty() { return s.error.clone() }
+    s.wheres.error.clone()
+}
+
+pub fn Select.build(s: Select) -> Result<Query, str> {
+    let err = s.first_error()
+    if !err.is_empty() { return .Err(err) }
+    let sql = s.base_sql(s.column_sql())
+    let params = s.wheres.params.clone()
+    for p in s.having_params { params.push(p.clone()) }
+    if !s.orders.is_empty() { sql.push(" ORDER BY ${std.text.join(s.orders, ", ")}") }
+    match (s.limit_n, s.offset_n) {
+        (.Some(lim), .Some(off)) => {
+            sql.push(" LIMIT ? OFFSET ?")
+            params.push(.Int(lim.to_i64()))
+            params.push(.Int(off.to_i64()))
+        },
+        (.Some(lim), .None) => {
+            sql.push(" LIMIT ?")
+            params.push(.Int(lim.to_i64()))
+        },
+        (.None, .Some(off)) => {
+            sql.push(" LIMIT -1 OFFSET ?")
+            params.push(.Int(off.to_i64()))
+        },
+        (.None, .None) => {},
+    }
+    Query.new(sql, params).validate()
+}
+
+pub fn Select.count_query(s: Select) -> Result<Query, str> {
+    let err = s.first_error()
+    if !err.is_empty() { return .Err(err) }
+    let params = s.wheres.params.clone()
+    for p in s.having_params { params.push(p.clone()) }
+    Query.new(s.base_sql("COUNT(*) AS \"count\""), params).validate()
+}
+
+pub fn Select.exists_query(s: Select) -> Result<Query, str> {
+    let err = s.first_error()
+    if !err.is_empty() { return .Err(err) }
+    let sql = s.base_sql("1")
+    sql.push(" LIMIT ?")
+    let params = s.wheres.params.clone()
+    for p in s.having_params { params.push(p.clone()) }
+    params.push(.Int(1))
+    Query.new(sql, params).validate()
+}
+
+// ---------- INSERT ----------
+
+pub struct Insert {
+    table: str
+    columns: Vec<str>
+    rows: Vec<Vec<Value>>
+    conflict: str
+    conflict_columns: Vec<str>
+    update_columns: Vec<str>
+    returning: Vec<str>
+    error: str
+}
+
+pub fn insert_into(table: str) -> Insert {
+    let err = if valid_identifier(table) { "" } else { "invalid identifier: ${table}" }
+    Insert {
+        table: table.clone(),
+        columns: Vec.new<str>(),
+        rows: Vec.new<Vec<Value>>(),
+        conflict: "",
+        conflict_columns: Vec.new<str>(),
+        update_columns: Vec.new<str>(),
+        returning: Vec.new<str>(),
+        error: err,
+    }
+}
+
+fn Insert.fail(move s: Insert, msg: str) -> Insert {
+    if s.error.is_empty() { s.error = msg.clone() }
+    s
+}
+
+pub fn Insert.columns(move s: Insert, names: Vec<str>) -> Insert {
+    for n in names {
+        if !valid_identifier(n) { return s.fail("invalid identifier: ${n}") }
+        s.columns.push(n.clone())
+    }
+    s
+}
+
+// Single-row convenience: set("name", text("Ana")).set("age", int(7))
+pub fn Insert.set(move s: Insert, column: str, value: Value) -> Insert {
+    if !valid_identifier(column) { return s.fail("invalid identifier: ${column}") }
+    if s.rows.len() > 1 { return s.fail("set() is for single-row inserts; use add_row()") }
+    if s.rows.is_empty() { s.rows.push(Vec.new<Value>()) }
+    s.columns.push(column.clone())
+    s.rows[0].push(value.clone())
+    s
+}
+
+pub fn Insert.add_row(move s: Insert, values: Vec<Value>) -> Insert {
+    s.rows.push(values.clone())
+    s
+}
+
+pub fn Insert.or_ignore(move s: Insert) -> Insert { s.conflict = "OR IGNORE"; s }
+pub fn Insert.or_replace(move s: Insert) -> Insert { s.conflict = "OR REPLACE"; s }
+
+pub fn Insert.on_conflict_do_nothing(move s: Insert, conflict_columns: Vec<str>) -> Insert {
+    for c in conflict_columns {
+        if !valid_identifier(c) { return s.fail("invalid identifier: ${c}") }
+    }
+    s.conflict = "DO_NOTHING"
+    s.conflict_columns = conflict_columns.clone()
+    s
+}
+
+pub fn Insert.on_conflict_do_update(move s: Insert, conflict_columns: Vec<str>, update_columns: Vec<str>) -> Insert {
+    for c in conflict_columns {
+        if !valid_identifier(c) { return s.fail("invalid identifier: ${c}") }
+    }
+    for c in update_columns {
+        if !valid_identifier(c) { return s.fail("invalid identifier: ${c}") }
+    }
+    s.conflict = "DO_UPDATE"
+    s.conflict_columns = conflict_columns.clone()
+    s.update_columns = update_columns.clone()
+    s
+}
+
+pub fn Insert.returning(move s: Insert, names: Vec<str>) -> Insert {
+    for n in names {
+        if !valid_column_ref(n) { return s.fail("invalid identifier: ${n}") }
+        s.returning.push(n.clone())
+    }
+    s
+}
+
+fn quoted_list(names: Vec<str>) -> str {
+    let out = Vec.new<str>()
+    for n in names { out.push(ok_str(quote_column_ref(n), n)) }
+    std.text.join(out, ", ")
+}
+
+pub fn Insert.build(s: Insert) -> Result<Query, str> {
+    if !s.error.is_empty() { return .Err(s.error.clone()) }
+    if s.columns.is_empty() { return .Err("insert has no columns") }
+    if s.rows.is_empty() { return .Err("insert has no rows") }
+    let table = ok_str(quote_identifier(s.table), s.table)
+    let verb = if s.conflict == "OR IGNORE" { "INSERT OR IGNORE" }
+        else if s.conflict == "OR REPLACE" { "INSERT OR REPLACE" }
+        else { "INSERT" }
+    let sql = "${verb} INTO ${table} (${quoted_list(s.columns)}) VALUES ".clone()
+    let params = Vec.new<Value>()
+    let groups = Vec.new<str>()
+    for row in s.rows {
+        if row.len() != s.columns.len() {
+            return .Err("row has ${row.len()} values for ${s.columns.len()} columns")
+        }
+        groups.push("(${placeholders(row.len())})")
+        for v in row { params.push(v.clone()) }
+    }
+    sql.push(std.text.join(groups, ", "))
+    if s.conflict == "DO_NOTHING" {
+        sql.push(" ON CONFLICT (${quoted_list(s.conflict_columns)}) DO NOTHING")
+    }
+    if s.conflict == "DO_UPDATE" {
+        if s.update_columns.is_empty() { return .Err("upsert has no update columns") }
+        let sets = Vec.new<str>()
+        for c in s.update_columns {
+            sets.push("\"${c}\" = excluded.\"${c}\"")
+        }
+        sql.push(" ON CONFLICT (${quoted_list(s.conflict_columns)}) DO UPDATE SET ${std.text.join(sets, ", ")}")
+    }
+    if !s.returning.is_empty() { sql.push(" RETURNING ${quoted_list(s.returning)}") }
+    Query.new(sql, params).validate()
+}
+
+// ---------- UPDATE ----------
+
+pub struct Update {
+    table: str
+    set_columns: Vec<str>
+    set_values: Vec<Value>
+    wheres: Where
+    returning: Vec<str>
+    allow_all: bool
+    error: str
+}
+
+pub fn update_table(table: str) -> Update {
+    let err = if valid_identifier(table) { "" } else { "invalid identifier: ${table}" }
+    Update {
+        table: table.clone(),
+        set_columns: Vec.new<str>(),
+        set_values: Vec.new<Value>(),
+        wheres: Where.new(),
+        returning: Vec.new<str>(),
+        allow_all: false,
+        error: err,
+    }
+}
+
+fn Update.fail(move s: Update, msg: str) -> Update {
+    if s.error.is_empty() { s.error = msg.clone() }
+    s
+}
+
+pub fn Update.set(move s: Update, column: str, value: Value) -> Update {
+    if !valid_identifier(column) { return s.fail("invalid identifier: ${column}") }
+    s.set_columns.push(column.clone())
+    s.set_values.push(value.clone())
+    s
+}
+
+pub fn Update.where_eq(move s: Update, column: str, value: Value) -> Update {
+    s.wheres.add_eq("AND", column, value); s
+}
+pub fn Update.where_op(move s: Update, column: str, op: str, value: Value) -> Update {
+    s.wheres.add_op("AND", column, op, value); s
+}
+pub fn Update.where_in(move s: Update, column: str, values: Vec<Value>) -> Update {
+    s.wheres.add_in("AND", column, values, false); s
+}
+pub fn Update.where_null(move s: Update, column: str) -> Update {
+    s.wheres.add_null("AND", column, false); s
+}
+
+// Explicit opt-in to touching every row; without it a WHERE is required.
+pub fn Update.allow_all_rows(move s: Update) -> Update { s.allow_all = true; s }
+
+pub fn Update.returning(move s: Update, names: Vec<str>) -> Update {
+    for n in names {
+        if !valid_column_ref(n) { return s.fail("invalid identifier: ${n}") }
+        s.returning.push(n.clone())
+    }
+    s
+}
+
+pub fn Update.build(s: Update) -> Result<Query, str> {
+    if !s.error.is_empty() { return .Err(s.error.clone()) }
+    if !s.wheres.error.is_empty() { return .Err(s.wheres.error.clone()) }
+    if s.set_columns.is_empty() { return .Err("update has no assignments") }
+    if s.wheres.is_empty() && !s.allow_all {
+        return .Err("refusing UPDATE without WHERE; call allow_all_rows() to opt in")
+    }
+    let table = ok_str(quote_identifier(s.table), s.table)
+    let sets = Vec.new<str>()
+    for c in s.set_columns { sets.push("\"${c}\" = ?") }
+    let sql = "UPDATE ${table} SET ${std.text.join(sets, ", ")}".clone()
+    sql.push(s.wheres.sql())
+    let params = s.set_values.clone()
+    for p in s.wheres.params { params.push(p.clone()) }
+    if !s.returning.is_empty() { sql.push(" RETURNING ${quoted_list(s.returning)}") }
+    Query.new(sql, params).validate()
+}
+
+// ---------- DELETE ----------
+
+pub struct Delete {
+    table: str
+    wheres: Where
+    returning: Vec<str>
+    allow_all: bool
+    error: str
+}
+
+pub fn delete_from(table: str) -> Delete {
+    let err = if valid_identifier(table) { "" } else { "invalid identifier: ${table}" }
+    Delete {
+        table: table.clone(),
+        wheres: Where.new(),
+        returning: Vec.new<str>(),
+        allow_all: false,
+        error: err,
+    }
+}
+
+fn Delete.fail(move s: Delete, msg: str) -> Delete {
+    if s.error.is_empty() { s.error = msg.clone() }
+    s
+}
+
+pub fn Delete.where_eq(move s: Delete, column: str, value: Value) -> Delete {
+    s.wheres.add_eq("AND", column, value); s
+}
+pub fn Delete.where_op(move s: Delete, column: str, op: str, value: Value) -> Delete {
+    s.wheres.add_op("AND", column, op, value); s
+}
+pub fn Delete.where_in(move s: Delete, column: str, values: Vec<Value>) -> Delete {
+    s.wheres.add_in("AND", column, values, false); s
+}
+pub fn Delete.where_null(move s: Delete, column: str) -> Delete {
+    s.wheres.add_null("AND", column, false); s
+}
+pub fn Delete.allow_all_rows(move s: Delete) -> Delete { s.allow_all = true; s }
+
+pub fn Delete.returning(move s: Delete, names: Vec<str>) -> Delete {
+    for n in names {
+        if !valid_column_ref(n) { return s.fail("invalid identifier: ${n}") }
+        s.returning.push(n.clone())
+    }
+    s
+}
+
+pub fn Delete.build(s: Delete) -> Result<Query, str> {
+    if !s.error.is_empty() { return .Err(s.error.clone()) }
+    if !s.wheres.error.is_empty() { return .Err(s.wheres.error.clone()) }
+    if s.wheres.is_empty() && !s.allow_all {
+        return .Err("refusing DELETE without WHERE; call allow_all_rows() to opt in")
+    }
+    let table = ok_str(quote_identifier(s.table), s.table)
+    let sql = "DELETE FROM ${table}".clone()
+    sql.push(s.wheres.sql())
+    if !s.returning.is_empty() { sql.push(" RETURNING ${quoted_list(s.returning)}") }
+    Query.new(sql, s.wheres.params.clone()).validate()
+}

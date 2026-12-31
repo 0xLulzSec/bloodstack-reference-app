@@ -1,0 +1,39 @@
+namespace bloodstack_reference_app
+
+// Demo run: render, sign in, add a note with the CSRF token from
+// the rendered form, drain the welcome-mail job, print traces.
+// Run with: blood run
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let secret = blood_security.bytes_of("reference-app-demo-secret-0123456789")
+    let app = App.new(secret, "/tmp/bloodstack-reference-app.wal", 1893456000)?
+
+    let home = handle(mut app, request("GET", "/", "id-ID", ""))?
+    std.sys.Stdio.write_out("GET / -> ${home.status}\n${home.body}\n\n")?
+
+    let anon_cookie = home.set_cookie.split(";")[0].clone()
+    let login_parts = home.body.split("name=\"csrf\" value=\"")
+    let login_csrf = if login_parts.len() > 1 { login_parts[1].split("\"")[0].clone() } else { "" }
+    let login_req = request("POST", "/login", "en-US", anon_cookie)
+    login_req.form.insert("csrf", login_csrf)
+    login_req.form.insert("email", "ana@example.com")
+    login_req.form.insert("password", "correct horse battery staple")
+    let login = handle(mut app, login_req)?
+    std.sys.Stdio.write_out("POST /login -> ${login.status}\nSet-Cookie: ${login.set_cookie}\n\n")?
+    let cookie = login.set_cookie.split(";")[0].clone()
+
+    let signed_home = handle(mut app, request("GET", "/", "en-US", cookie))?
+    let marker = "name=\"csrf\" value=\""
+    let parts = signed_home.body.split(marker)
+    let csrf = if parts.len() > 1 { parts[1].split("\"")[0].clone() } else { "" }
+
+    let note_req = request("POST", "/notes", "en-US", cookie)
+    note_req.form.insert("csrf", csrf)
+    note_req.form.insert("title", "Ship the reference app")
+    let note = handle(mut app, note_req)?
+    std.sys.Stdio.write_out("POST /notes -> ${note.status}\nsql: ${app.last_sql}\nselect: ${notes_select_sql("ana@example.com")}\n\n")?
+
+    let processed = drain_jobs(mut app, 0)?
+    std.sys.Stdio.write_out("jobs processed=${processed}\n")?
+    for line in app.mail_log { std.sys.Stdio.write_out("${line}\n")? }
+    std.sys.Stdio.write_out("\ntraces: ${traces_json(mut app)}\n")?
+}

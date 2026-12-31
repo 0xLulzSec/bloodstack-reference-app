@@ -1,0 +1,930 @@
+namespace bloodstack_reference_app
+
+fn test_app() -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    App.new(blood_security.bytes_of("reference-app-test-secret-0123456789"), "app.wal", 1893456000)?
+}
+
+// A second boot over the same durable files: restart simulation.
+fn restart_app() -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    test_app()?
+}
+
+fn login_attempt(mut app: App, email: str, password: str) -> Response needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let home = handle(mut app, request("GET", "/", "en-US", ""))?
+    let req = request("POST", "/login", "en-US", home.set_cookie.split(";")[0].clone())
+    req.form.insert("csrf", csrf_from(home.body))
+    req.form.insert("email", email.clone())
+    req.form.insert("password", password.clone())
+    handle(mut app, req)?
+}
+
+fn sign_in_as(mut app: App, email: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let r = login_attempt(mut app, email, "correct horse battery staple")?
+    assert r.status == 303
+    r.set_cookie.split(";")[0].clone()
+}
+
+fn sign_in(mut app: App) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    sign_in_as(mut app, "ana@example.com")?
+}
+
+fn add_note(mut app: App, cookie: str, title: str) -> i64 needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+    let req = request("POST", "/notes", "en-US", cookie)
+    req.form.insert("csrf", csrf_from(home.body))
+    req.form.insert("title", title.clone())
+    let r = handle(mut app, req)?
+    assert r.status == 303
+    app.notes[app.notes.len() - 1].id
+}
+
+
+// An OS randomness source that always fails: entropy must fail
+// closed (std.os.Errno propagates, nothing is issued), never fall
+// back to a deterministic stream.
+layer RandomDown: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+fn csrf_from(body: str) -> str {
+    let parts = body.split("name=\"csrf\" value=\"")
+    if parts.len() > 1 { parts[1].split("\"")[0].clone() } else { "" }
+}
+
+// Nth CSRF token rendered on a page (0 = primary form, 1 = logout).
+fn csrf_nth_from(body: str, n: u64) -> str {
+    let parts = body.split("name=\"csrf\" value=\"")
+    if parts.len() > n + 1 { parts[n + 1].split("\"")[0].clone() } else { "" }
+}
+
+fn long_str(n: u64) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out.push("x")
+        i = i + 1
+    }
+    out
+}
+
+test "home page renders with security headers" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let r = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert r.status == 200
+        assert r.body.contains("<h1>Hello, guest!</h1>")
+        assert r.body.contains("0 notes")
+        assert (r.headers.lookup("X-Content-Type-Options") ?? "") == "nosniff"
+        assert (r.headers.lookup("X-Frame-Options") ?? "") == "DENY"
+        assert (r.headers.lookup("Content-Security-Policy") ?? "").contains("default-src")
+    }
+}
+
+test "locale switch renders Indonesian catalog" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let r = handle(mut app, request("GET", "/", "id-ID", ""))?
+        assert r.status == 200
+        assert r.body.contains("Halo, guest!")
+        assert r.body.contains("0 catatan")
+        assert r.body.contains("<title>Catatan</title>")
+        let en = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert en.body.contains("<title>Notes</title>")
+    }
+}
+
+test "login issues a signed session cookie" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        assert cookie.starts_with("__Host-session=v1.")
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert home.body.contains("Hello, ana@example.com!")
+        assert csrf_from(home.body).starts_with("v1.")
+    }
+}
+
+test "wrong password is rejected" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let r = login_attempt(mut app, "ana@example.com", "wrong password")?
+        assert r.status == 401
+        assert r.set_cookie.is_empty()
+    }
+}
+
+test "tampered session cookie is treated as signed out" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", "${cookie}x"))?
+        assert home.body.contains("Hello, guest!")
+    }
+}
+
+test "note creation requires a session" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let req = request("POST", "/notes", "en-US", "")
+        req.form.insert("title", "Nope")
+        let r = handle(mut app, req)?
+        assert r.status == 401
+        assert app.notes.len() == 0
+    }
+}
+
+test "csrf token is required for note creation" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let req = request("POST", "/notes", "en-US", cookie)
+        req.form.insert("csrf", "v1.1893459600.forged.forged")
+        req.form.insert("title", "Forged")
+        let r = handle(mut app, req)?
+        assert r.status == 403
+        assert app.notes.len() == 0
+    }
+}
+
+test "signed-in note flow renders escaped title and builds sql" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let req = request("POST", "/notes", "en-US", cookie)
+        req.form.insert("csrf", csrf_from(home.body))
+        req.form.insert("title", "Plan <script>alert(1)</script>")
+        let r = handle(mut app, req)?
+        assert r.status == 303
+        assert app.notes.len() == 1
+        assert app.last_sql.contains("INSERT INTO")
+        assert app.last_sql.contains("notes")
+        let after = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert after.body.contains("1 note")
+        assert after.body.contains("Plan &lt;script&gt;")
+        assert !after.body.contains("<script>alert(1)</script>")
+    }
+}
+
+test "welcome mail job is queued on login and processed by worker" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = sign_in(mut app)?
+        assert app.mail_log.len() == 0
+        let processed = drain_jobs(mut app, 0)?
+        assert processed == 1
+        assert app.mail_log.len() == 1
+        assert app.mail_log[0].contains("ana@example.com")
+        let again = drain_jobs(mut app, 0)?
+        assert again == 0
+    }
+}
+
+test "request traces export as otlp json" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = handle(mut app, request("GET", "/", "en-US", ""))?
+        let json = traces_json(mut app)
+        assert json.contains("GET /")
+        assert json.contains("reference-app")
+        assert json.contains("http.response.status_code")
+    }
+}
+
+test "unknown route is 404 with security headers" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let r = handle(mut app, request("GET", "/nope", "en-US", ""))?
+        assert r.status == 404
+        assert (r.headers.lookup("Referrer-Policy") ?? "") == "no-referrer"
+    }
+}
+
+test "select sql builds from orm query builder" {
+    let sql = notes_select_sql("ana@example.com")
+    assert sql.contains("SELECT")
+    assert sql.contains("notes")
+    assert sql.contains("owner")
+}
+
+test "notes are listed only for their owner, never for guests or others" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let ana = sign_in(mut app)?
+        let bima = sign_in_as(mut app, "bima@example.com")?
+        let _ = add_note(mut app, ana, "Ana secret plan")?
+        let _ = add_note(mut app, bima, "Bima secret plan")?
+        let ana_home = handle(mut app, request("GET", "/", "en-US", ana))?
+        assert ana_home.body.contains("Ana secret plan")
+        assert !ana_home.body.contains("Bima secret plan")
+        assert ana_home.body.contains("1 note")
+        let bima_home = handle(mut app, request("GET", "/", "en-US", bima))?
+        assert bima_home.body.contains("Bima secret plan")
+        assert !bima_home.body.contains("Ana secret plan")
+        assert bima_home.body.contains("1 note")
+        let guest = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert !guest.body.contains("Ana secret plan")
+        assert !guest.body.contains("Bima secret plan")
+        assert guest.body.contains("0 notes")
+    }
+}
+
+test "cross-owner note detail is a uniform 404, owner gets 200, guest 401" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let ana = sign_in(mut app)?
+        let bima = sign_in_as(mut app, "bima@example.com")?
+        let id = add_note(mut app, ana, "Ana only")?
+        let own = handle(mut app, request("GET", "/notes/${id}", "en-US", ana))?
+        assert own.status == 200
+        assert own.body.contains("Ana only")
+        // IDOR attempt: valid session, someone else's id.
+        let other = handle(mut app, request("GET", "/notes/${id}", "en-US", bima))?
+        assert other.status == 404
+        assert !other.body.contains("Ana only")
+        // Indistinguishable from a genuinely missing id (no oracle).
+        let missing = handle(mut app, request("GET", "/notes/9999", "en-US", bima))?
+        assert missing.status == 404
+        assert other.body == missing.body
+        let guest = handle(mut app, request("GET", "/notes/${id}", "en-US", ""))?
+        assert guest.status == 401
+        assert !guest.body.contains("Ana only")
+        // Malformed / negative ids never match.
+        let bad = handle(mut app, request("GET", "/notes/abc", "en-US", ana))?
+        assert bad.status == 404
+        let neg = handle(mut app, request("GET", "/notes/-1", "en-US", ana))?
+        assert neg.status == 404
+    }
+}
+
+test "cross-owner delete is refused and keeps the note, owner delete works" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let ana = sign_in(mut app)?
+        let bima = sign_in_as(mut app, "bima@example.com")?
+        let id = add_note(mut app, ana, "Do not delete")?
+        let bima_home = handle(mut app, request("GET", "/", "en-US", bima))?
+        // Bima has no delete token bound to Ana's note (the
+        // detail page that mints one is a uniform 404 for him),
+        // so his create token is refused at the CSRF check.
+        let attack = request("POST", "/notes/${id}/delete", "en-US", bima)
+        attack.form.insert("csrf", csrf_from(bima_home.body))
+        let r = handle(mut app, attack)?
+        assert r.status == 403
+        assert app.notes.len() == 1
+        let guest = request("POST", "/notes/${id}/delete", "en-US", "")
+        let gr = handle(mut app, guest)?
+        assert gr.status == 401
+        assert app.notes.len() == 1
+        let ana_detail = handle(mut app, request("GET", "/notes/${id}", "en-US", ana))?
+        let own = request("POST", "/notes/${id}/delete", "en-US", ana)
+        own.form.insert("csrf", csrf_from(ana_detail.body))
+        let ok = handle(mut app, own)?
+        assert ok.status == 303
+        assert app.notes.len() == 0
+    }
+}
+
+test "client-supplied owner and id form fields are ignored on create" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let ana = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", ana))?
+        let req = request("POST", "/notes", "en-US", ana)
+        req.form.insert("csrf", csrf_from(home.body))
+        req.form.insert("title", "Spoof attempt")
+        req.form.insert("owner", "bima@example.com")
+        req.form.insert("id", "9999")
+        let r = handle(mut app, req)?
+        assert r.status == 303
+        assert app.notes.len() == 1
+        assert app.notes[0].owner == "ana@example.com"
+        assert app.notes[0].id == 1
+    }
+}
+
+test "login requires pre-login csrf bound to the anonymous session" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // No anonymous session / token at all.
+        let bare = request("POST", "/login", "en-US", "")
+        bare.form.insert("email", "ana@example.com")
+        bare.form.insert("password", "correct horse battery staple")
+        let r = handle(mut app, bare)?
+        assert r.status == 403
+        // Token minted for one anonymous session, cookie of another.
+        let home_a = handle(mut app, request("GET", "/", "en-US", ""))?
+        let home_b = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert home_a.set_cookie.starts_with("__Host-session=v1.")
+        let cross = request("POST", "/login", "en-US", home_b.set_cookie.split(";")[0].clone())
+        cross.form.insert("csrf", csrf_from(home_a.body))
+        cross.form.insert("email", "ana@example.com")
+        cross.form.insert("password", "correct horse battery staple")
+        let cr = handle(mut app, cross)?
+        assert cr.status == 403
+        // Anonymous session alone never authenticates note creation.
+        let note = request("POST", "/notes", "en-US", home_a.set_cookie.split(";")[0].clone())
+        note.form.insert("csrf", csrf_from(home_a.body))
+        note.form.insert("title", "Anon note")
+        let nr = handle(mut app, note)?
+        assert nr.status == 401
+        assert app.notes.len() == 0
+    }
+}
+
+test "unknown account and wrong password are indistinguishable" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let unknown = login_attempt(mut app, "nobody@example.com", "whatever")?
+        let wrong = login_attempt(mut app, "ana@example.com", "wrong password")?
+        assert unknown.status == 401
+        assert wrong.status == 401
+        assert unknown.body == wrong.body
+        assert blood_security.AuditLog.count(app.audit) == 2
+    }
+}
+
+test "login is rate limited per account after five attempts" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let i: i64 = 0
+        loop {
+            if i >= 5 { break }
+            let r = login_attempt(mut app, "ana@example.com", "wrong password")?
+            assert r.status == 401
+            i = i + 1
+        }
+        let blocked = login_attempt(mut app, "ana@example.com", "correct horse battery staple")?
+        assert blocked.status == 429
+        // Another account is unaffected.
+        let other = login_attempt(mut app, "bima@example.com", "correct horse battery staple")?
+        assert other.status == 303
+    }
+}
+
+test "logout clears the cookie and healthz answers" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let health = handle(mut app, request("GET", "/healthz", "en-US", ""))?
+        assert health.status == 200
+        assert health.body == "ok"
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let req = request("POST", "/logout", "en-US", cookie)
+        req.form.insert("csrf", csrf_nth_from(home.body, 1))
+        let r = handle(mut app, req)?
+        assert r.status == 303
+        assert r.set_cookie.starts_with("__Host-session=")
+        assert r.set_cookie.contains("Max-Age=0") || r.set_cookie.contains("Expires=")
+    }
+}
+
+test "seeded passwords are argon2id with distinct salts" {
+    assert demo_password_hash().starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+    assert second_demo_password_hash().starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+    assert demo_password_hash() != second_demo_password_hash()
+    assert dummy_password_hash() != demo_password_hash()
+    assert !blood_security.password_needs_rehash(demo_password_hash())
+    assert !blood_security.password_needs_rehash(second_demo_password_hash())
+    assert !blood_security.password_needs_rehash(dummy_password_hash())
+    assert blood_security.verify_password("correct horse battery staple", demo_password_hash())
+    assert blood_security.verify_password("correct horse battery staple", second_demo_password_hash())
+    assert !blood_security.verify_password("wrong password", demo_password_hash())
+    assert !blood_security.verify_password("correct horse battery staple", dummy_password_hash())
+}
+
+test "boot refuses short secret and empty queue path" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let short: i64 = try {
+            let _ = App.new(blood_security.bytes_of("short"), "app.wal", 1893456000)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert short == 599
+        let empty_path: i64 = try {
+            let _ = App.new(blood_security.bytes_of("reference-app-test-secret-0123456789"), "", 1893456000)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert empty_path == 599
+    }
+}
+
+test "session and csrf entropy is fresh os randomness" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let home_a = handle(mut app, request("GET", "/", "en-US", ""))?
+        let home_b = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert home_a.set_cookie != home_b.set_cookie
+        assert csrf_from(home_a.body) != csrf_from(home_b.body)
+        let first = sign_in(mut app)?
+        let second = sign_in(mut app)?
+        assert first != second
+    }
+}
+
+test "entropy failure fails closed and issues nothing" {
+    provide { std.sys.MemFs, RandomDown } {
+        let app = test_app()?
+        let outcome: i64 = try {
+            handle(mut app, request("GET", "/", "en-US", ""))?.status
+        } catch { std.os.Errno { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+}
+
+test "logout revokes the exact session, replay and restart included" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let other = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let req = request("POST", "/logout", "en-US", cookie)
+        req.form.insert("csrf", csrf_nth_from(home.body, 1))
+        let r = handle(mut app, req)?
+        assert r.status == 303
+        // Replay of the revoked cookie: signed out, cannot write.
+        let replay = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert replay.body.contains("Hello, guest!")
+        let note = request("POST", "/notes", "en-US", cookie)
+        note.form.insert("title", "Replay note")
+        let nr = handle(mut app, note)?
+        assert nr.status == 401
+        // The same account's other session is untouched.
+        let other_home = handle(mut app, request("GET", "/", "en-US", other))?
+        assert other_home.body.contains("Hello, ana@example.com!")
+        // Revocation is durable: a fresh boot still rejects it.
+        let restarted = restart_app()?
+        let after = handle(mut restarted, request("GET", "/", "en-US", cookie))?
+        assert after.body.contains("Hello, guest!")
+        let other_after = handle(mut restarted, request("GET", "/", "en-US", other))?
+        assert other_after.body.contains("Hello, ana@example.com!")
+    }
+}
+
+test "pre-login anonymous session cannot be replayed after login" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let home = handle(mut app, request("GET", "/", "en-US", ""))?
+        let anon = home.set_cookie.split(";")[0].clone()
+        let req = request("POST", "/login", "en-US", anon)
+        req.form.insert("csrf", csrf_from(home.body))
+        req.form.insert("email", "ana@example.com")
+        req.form.insert("password", "correct horse battery staple")
+        let r = handle(mut app, req)?
+        assert r.status == 303
+        let replay = request("POST", "/login", "en-US", anon)
+        replay.form.insert("csrf", csrf_from(home.body))
+        replay.form.insert("email", "ana@example.com")
+        replay.form.insert("password", "correct horse battery staple")
+        let rr = handle(mut app, replay)?
+        assert rr.status == 403
+    }
+}
+
+test "revocation cap fails closed instead of evicting" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        // Sign-in already revoked the anonymous session, so fill
+        // whatever room remains up to the cap.
+        let i: u64 = 0
+        loop {
+            if app.revoked.len() >= MAX_REVOKED_SESSIONS { break }
+            assert revoke_session(mut app, "filler-session-${i}", app.now + 3600)?
+            i = i + 1
+        }
+        assert !revoke_session(mut app, "one-too-many", app.now + 3600)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let req = request("POST", "/logout", "en-US", cookie)
+        req.form.insert("csrf", csrf_nth_from(home.body, 1))
+        let r = handle(mut app, req)?
+        assert r.status == 503
+        // Not pretended dead: the session is still valid.
+        let after = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert after.body.contains("Hello, ana@example.com!")
+    }
+}
+
+test "welcome mail is idempotent across logins, redelivery, restart" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = sign_in(mut app)?
+        let _ = sign_in(mut app)?
+        assert app.outbox.len() == 1
+        let processed = drain_jobs(mut app, 0)?
+        assert processed == 1
+        assert app.mail_log.len() == 1
+        // At-least-once redelivery of the same job: acked, no mail.
+        let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
+        let payload = "v1|${welcome_idempotency_key("ana@example.com")}|ana@example.com"
+        let _ = q.enqueue("welcome-mail", payload, 3, 0)?
+        let redelivered = drain_jobs(mut app, 0)?
+        assert redelivered == 1
+        assert app.mail_log.len() == 1
+        // Restart + sign in again: still no second welcome mail.
+        let restarted = restart_app()?
+        assert restarted.outbox.len() == 1
+        assert restarted.outbox[0].processed
+        let _ = sign_in(mut restarted)?
+        let after = drain_jobs(mut restarted, 0)?
+        assert after == 0
+        assert restarted.mail_log.len() == 0
+    }
+}
+
+test "malformed and unknown jobs dead-letter, never acked as done" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
+        // Old bare-email payload, unknown kind, wrong key, and an
+        // unknown recipient with its own correct key.
+        let _ = q.enqueue("welcome-mail", "ana@example.com", 1, 0)?
+        let payload = "v1|${welcome_idempotency_key("ana@example.com")}|ana@example.com"
+        let _ = q.enqueue("unknown-kind", payload, 1, 0)?
+        let _ = q.enqueue("welcome-mail", "v1|deadbeef|ana@example.com", 1, 0)?
+        let stranger = "v1|${welcome_idempotency_key("nobody@example.com")}|nobody@example.com"
+        let _ = q.enqueue("welcome-mail", stranger, 1, 0)?
+        let processed = drain_jobs(mut app, 0)?
+        assert processed == 0
+        assert app.mail_log.len() == 0
+        let check = bloodstack_queue.Queue.open_durable(app.queue_path)?
+        assert check.dead_letters().len() == 4
+        assert check.pending_count() == 0
+    }
+}
+
+test "audit sink is durable and its chain continues after restart" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
+        let _ = sign_in(mut app)?
+        let text = std.sys.Fs.read_text(app.audit_path)?
+        assert text.contains("seq=1 ")
+        assert text.contains("kind=login_failed")
+        assert text.contains("seq=2 ")
+        assert text.contains("kind=login_success")
+        let restarted = restart_app()?
+        assert restarted.audit_seq == 2
+        let _ = login_attempt(mut restarted, "ana@example.com", "wrong password")?
+        assert restarted.audit_seq == 3
+        let after = std.sys.Fs.read_text(restarted.audit_path)?
+        assert after.contains("seq=3 ")
+    }
+}
+
+test "tampered or torn durable state refuses boot" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        std.sys.Fs.write("app.wal.audit", blood_security.bytes_of("seq=1 prev=${zeros} hash=${zeros} forged\n"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.write("app.wal.revoked", blood_security.bytes_of("not-a-hash 1893459600\n"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.write("app.wal.outbox", blood_security.bytes_of("P deadbeef welcome-mail ana@example.com\n"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // Torn final record: no trailing newline.
+        std.sys.Fs.write("app.wal.revoked", blood_security.bytes_of("abc123"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+}
+
+test "audit sink failure fails closed and stays poisoned" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        std.sys.Fs.create_dir(app.audit_path)?
+        let outcome: i64 = try {
+            login_attempt(mut app, "ana@example.com", "correct horse battery staple")?.status
+        } catch { std.sys.IoError { .. } => 599, _ => ? }
+        assert outcome == 599
+        // Even with the sink repaired, this process stays poisoned:
+        // audited actions keep failing closed until a restart.
+        std.sys.Fs.remove_tree(app.audit_path)?
+        let again: i64 = try {
+            login_attempt(mut app, "ana@example.com", "correct horse battery staple")?.status
+        } catch { std.Malformed { .. } => 598, _ => ? }
+        assert again == 598
+    }
+}
+
+test "csrf token is bound to its action and resource" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let id1 = add_note(mut app, cookie, "First")?
+        let id2 = add_note(mut app, cookie, "Second")?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let create_token = csrf_nth_from(home.body, 0)
+        let logout_token = csrf_nth_from(home.body, 1)
+        assert !create_token.is_empty()
+        assert !logout_token.is_empty()
+        assert create_token != logout_token
+        // Create token cannot log out; logout token cannot create.
+        let bad_logout = request("POST", "/logout", "en-US", cookie)
+        bad_logout.form.insert("csrf", create_token.clone())
+        assert handle(mut app, bad_logout)?.status == 403
+        let bad_create = request("POST", "/notes", "en-US", cookie)
+        bad_create.form.insert("csrf", logout_token.clone())
+        bad_create.form.insert("title", "Cross-action")
+        assert handle(mut app, bad_create)?.status == 403
+        assert app.notes.len() == 2
+        // Create token cannot delete; delete token for one note
+        // cannot delete another note, nor create.
+        let detail = handle(mut app, request("GET", "/notes/${id1}", "en-US", cookie))?
+        assert detail.status == 200
+        let delete_token = csrf_from(detail.body)
+        assert !delete_token.is_empty()
+        let bad_delete = request("POST", "/notes/${id1}/delete", "en-US", cookie)
+        bad_delete.form.insert("csrf", create_token.clone())
+        assert handle(mut app, bad_delete)?.status == 403
+        let wrong_resource = request("POST", "/notes/${id2}/delete", "en-US", cookie)
+        wrong_resource.form.insert("csrf", delete_token.clone())
+        assert handle(mut app, wrong_resource)?.status == 403
+        let delete_as_create = request("POST", "/notes", "en-US", cookie)
+        delete_as_create.form.insert("csrf", delete_token.clone())
+        delete_as_create.form.insert("title", "Cross-action 2")
+        assert handle(mut app, delete_as_create)?.status == 403
+        assert app.notes.len() == 2
+        // The correctly bound token still works, exactly once in
+        // effect: replay after deletion is a plain 404.
+        let ok_delete = request("POST", "/notes/${id1}/delete", "en-US", cookie)
+        ok_delete.form.insert("csrf", delete_token.clone())
+        assert handle(mut app, ok_delete)?.status == 303
+        assert app.notes.len() == 1
+        let replay = request("POST", "/notes/${id1}/delete", "en-US", cookie)
+        replay.form.insert("csrf", delete_token)
+        assert handle(mut app, replay)?.status == 404
+        // Session survived the failed cross-action logout.
+        let after = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert after.body.contains("Hello, ana@example.com!")
+    }
+}
+
+test "cross-owner csrf token cannot act as the victim" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let ana = sign_in(mut app)?
+        let bima = sign_in_as(mut app, "bima@example.com")?
+        let ana_id = add_note(mut app, ana, "Ana only")?
+        let bima_id = add_note(mut app, bima, "Bima only")?
+        let bima_home = handle(mut app, request("GET", "/", "en-US", bima))?
+        // Bima's create token presented with Ana's cookie.
+        let forged_create = request("POST", "/notes", "en-US", ana)
+        forged_create.form.insert("csrf", csrf_nth_from(bima_home.body, 0))
+        forged_create.form.insert("title", "Forged as Ana")
+        assert handle(mut app, forged_create)?.status == 403
+        // Bima's delete token (for Bima's note) with Ana's cookie
+        // against Ana's note: wrong session and wrong resource.
+        let bima_detail = handle(mut app, request("GET", "/notes/${bima_id}", "en-US", bima))?
+        let forged_delete = request("POST", "/notes/${ana_id}/delete", "en-US", ana)
+        forged_delete.form.insert("csrf", csrf_from(bima_detail.body))
+        assert handle(mut app, forged_delete)?.status == 403
+        assert app.notes.len() == 2
+    }
+}
+
+test "session cookie is host-prefixed and duplicate cookies are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let home = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert home.set_cookie.starts_with("__Host-session=v1.")
+        assert home.set_cookie.contains("Secure")
+        assert home.set_cookie.contains("HttpOnly")
+        assert home.set_cookie.contains("SameSite=Lax")
+        assert home.set_cookie.contains("Path=/")
+        assert !home.set_cookie.contains("Domain=")
+        let cookie = sign_in(mut app)?
+        assert cookie.starts_with("__Host-session=v1.")
+        // Cookie tossing: a duplicate name is refused outright,
+        // never first-wins or last-wins.
+        let dup = handle(mut app, request("GET", "/", "en-US", "${cookie}; ${cookie}"))?
+        assert dup.body.contains("Hello, guest!")
+        // The unprefixed name does not authenticate, even with a
+        // genuine value minted for the prefixed name.
+        let value = cookie.split("=")[1].clone()
+        let legacy = handle(mut app, request("GET", "/", "en-US", "session=${value}"))?
+        assert legacy.body.contains("Hello, guest!")
+    }
+}
+
+test "planted sessions die at login and at logout" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // Attacker plants an anonymous session; victim signs in
+        // through it. The planted id must be dead afterwards.
+        let planted_home = handle(mut app, request("GET", "/", "en-US", ""))?
+        let planted_anon = planted_home.set_cookie.split(";")[0].clone()
+        let planted_csrf = csrf_from(planted_home.body)
+        let login_req = request("POST", "/login", "en-US", planted_anon)
+        login_req.form.insert("csrf", planted_csrf.clone())
+        login_req.form.insert("email", "ana@example.com")
+        login_req.form.insert("password", "correct horse battery staple")
+        let login_r = handle(mut app, login_req)?
+        assert login_r.status == 303
+        let victim = login_r.set_cookie.split(";")[0].clone()
+        assert victim != planted_anon
+        let attacker_home = handle(mut app, request("GET", "/", "en-US", planted_anon))?
+        assert attacker_home.body.contains("Hello, guest!")
+        let attacker_note = request("POST", "/notes", "en-US", planted_anon)
+        attacker_note.form.insert("csrf", planted_csrf)
+        attacker_note.form.insert("title", "Fixated")
+        assert handle(mut app, attacker_note)?.status == 401
+        // Attacker plants an authenticated session; victim logs
+        // out through it, revoking the attacker's copy too.
+        let victim_home = handle(mut app, request("GET", "/", "en-US", victim))?
+        let logout_req = request("POST", "/logout", "en-US", victim)
+        logout_req.form.insert("csrf", csrf_nth_from(victim_home.body, 1))
+        assert handle(mut app, logout_req)?.status == 303
+        let replay = handle(mut app, request("GET", "/", "en-US", victim))?
+        assert replay.body.contains("Hello, guest!")
+    }
+}
+
+test "note id parsing is canonical and method strict" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let id = add_note(mut app, cookie, "Canonical")?
+        assert handle(mut app, request("GET", "/notes/${id}", "en-US", cookie))?.status == 200
+        for path in ["/notes/01", "/notes/+1", "/notes/1/delete", "/notes/1/",
+                "/notes/%31", "/notes/0", "/notes/99999999999999999999999",
+                "/notes/1.0", "/notes/ 1"] {
+            let r = handle(mut app, request("GET", path, "en-US", cookie))?
+            assert r.status == 404
+            assert !r.body.contains("Canonical")
+        }
+        // Non-canonical delete id never deletes, even carrying
+        // the correctly bound delete token for the real id.
+        let detail = handle(mut app, request("GET", "/notes/${id}", "en-US", cookie))?
+        let bad = request("POST", "/notes/01/delete", "en-US", cookie)
+        bad.form.insert("csrf", csrf_from(detail.body))
+        assert handle(mut app, bad)?.status == 404
+        assert app.notes.len() == 1
+        // POST on the detail route is not a delete.
+        let post_detail = request("POST", "/notes/${id}", "en-US", cookie)
+        post_detail.form.insert("csrf", csrf_from(detail.body))
+        assert handle(mut app, post_detail)?.status == 404
+        assert app.notes.len() == 1
+    }
+}
+
+test "audit truncation, anchor loss, and forged chain refuse boot" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
+        let _ = sign_in(mut app)?
+        let anchor = std.sys.Fs.read_text("${app.queue_path}.audit-head")?
+        assert anchor.contains("seq=2 ")
+        // Truncate the audit tail: a valid chain prefix remains,
+        // but it no longer reaches the anchored head.
+        let text = std.sys.Fs.read_text(app.audit_path)?
+        let first_line = text.split("\n")[0].clone()
+        std.sys.Fs.write(app.audit_path, blood_security.bytes_of("${first_line}\n"))?
+        let outcome: i64 = try {
+            let _ = restart_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
+        // Truncate the whole audit file; the anchor remains.
+        std.sys.Fs.write(app.audit_path, blood_security.bytes_of(""))?
+        let outcome: i64 = try {
+            let _ = restart_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
+        let anchor = std.sys.Fs.read_text("${app.queue_path}.audit-head")?
+        assert anchor.contains("seq=1 ")
+        // Lose the anchor while the audit file remains.
+        std.sys.Fs.write("${app.queue_path}.audit-head", blood_security.bytes_of(""))?
+        let outcome: i64 = try {
+            let _ = restart_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // A fully forged chain recomputed with the old unkeyed
+        // SHA-256 recipe must not verify.
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        let record = "seq=1 at=1893456000 kind=login_success subject=ana@example.com detail=\"\" chain=${zeros}"
+        let hash = blood_security.sha256_hex("${zeros}\n1\n${record}")
+        std.sys.Fs.write("app.wal.audit", blood_security.bytes_of("seq=1 prev=${zeros} hash=${hash} ${record}\n"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+}
+
+test "login limiter cannot be reset by flooding distinct accounts" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // Oversized credentials: uniform 401 for known and
+        // unknown accounts, no enumeration signal.
+        let big = long_str(2000)
+        let known_big = login_attempt(mut app, "bima@example.com", big)?
+        let unknown_big = login_attempt(mut app, "nobody@example.com", big)?
+        assert known_big.status == 401
+        assert unknown_big.status == 401
+        assert known_big.body == unknown_big.body
+        assert known_big.set_cookie.is_empty()
+        assert unknown_big.set_cookie.is_empty()
+        // Exhaust Ana's allowance.
+        let i: i64 = 0
+        loop {
+            if i >= 5 { break }
+            let r = login_attempt(mut app, "ana@example.com", "wrong password")?
+            assert r.status == 401
+            i = i + 1
+        }
+        // Flooding the limiter map with distinct accounts must
+        // not clear Ana's exhausted limiter.
+        let j: u64 = 0
+        loop {
+            if j >= 1024 { break }
+            match blood_security.RateLimiter.new(5.0, 0.1, app.now.to_u64() * 1000) {
+                .Ok(fresh) => { app.login_limiters.insert("flood-${j}@example.com", fresh) },
+                .Err(_) => { assert false },
+            }
+            j = j + 1
+        }
+        // One more distinct account is what used to trigger the
+        // whole-map clear that reset every limiter.
+        let trigger = login_attempt(mut app, "trigger@example.com", "wrong password")?
+        assert trigger.status == 401
+        let blocked = login_attempt(mut app, "ana@example.com", "correct horse battery staple")?
+        assert blocked.status == 429
+        assert blocked.set_cookie.is_empty()
+    }
+}
+
+test "outbox foreign job and pre-poisoned processed key are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // A perfectly formed welcome job that no login ever
+        // wrote an outbox row for: not adopted, dead-lettered.
+        let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
+        let payload = "v1|${welcome_idempotency_key("ana@example.com")}|ana@example.com"
+        let _ = q.enqueue("welcome-mail", payload, 1, 0)?
+        let processed = drain_jobs(mut app, 0)?
+        assert processed == 0
+        assert app.mail_log.len() == 0
+        let check = bloodstack_queue.Queue.open_durable(app.queue_path)?
+        assert check.dead_letters().len() == 1
+        // The genuine login path still sends exactly one mail.
+        let _ = sign_in(mut app)?
+        assert drain_jobs(mut app, 0)? == 1
+        assert app.mail_log.len() == 1
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // Pre-poisoned processed key with no pending row.
+        let key = welcome_idempotency_key("ana@example.com")
+        std.sys.Fs.write("app.wal.outbox", blood_security.bytes_of("X ${key}\n"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // Duplicate dispatch record is tamper evidence.
+        let key = welcome_idempotency_key("ana@example.com")
+        std.sys.Fs.write("app.wal.outbox", blood_security.bytes_of("P ${key} welcome-mail ana@example.com\nD ${key}\nD ${key}\n"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+}

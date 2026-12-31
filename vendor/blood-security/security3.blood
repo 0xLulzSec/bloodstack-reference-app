@@ -1,0 +1,1122 @@
+namespace blood_security
+
+// ---------- input validation (strict, fail-closed) ----------
+
+pub fn valid_length(s: str, min_len: u64, max_len: u64) -> bool {
+    s.len() >= min_len && s.len() <= max_len
+}
+
+fn is_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+// One DNS label: 1..=63 letters/digits/hyphen, no leading or
+// trailing hyphen. Punycode labels (xn--...) satisfy this as
+// plain ASCII; a Unicode label never does.
+fn valid_dns_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63 { return false }
+    if label.starts_with("-") || label.ends_with("-") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= label.len() { break }
+        let b = label.byte(i)
+        if !is_alnum(b) && b != 45 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// A registrable-looking domain: at least two labels, total
+// length bounded, and a TLD that is alphabetic (at least two
+// letters) or punycode. This refuses "example", "example.123",
+// and an IPv4 literal used as a domain.
+fn valid_domain_name(domain: str) -> bool {
+    if domain.is_empty() || domain.len() > 253 { return false }
+    let labels = domain.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if !valid_dns_label(label) { return false }
+    }
+    let tld = labels[labels.len() - 1].lower()
+    if tld.len() < 2 { return false }
+    if tld.starts_with("xn--") { return tld.len() > 4 }
+    let i: u64 = 0
+    loop {
+        if i >= tld.len() { break }
+        if !is_alpha(tld.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Strict ASCII email: a dot-atom local part (atext plus single
+// dots between atoms -- no leading, trailing, or doubled dot, no
+// quoted string, no "()[]:,;<>@\" or controls) and a domain as
+// above. SMTPUTF8 / internationalized addresses are deliberately
+// not accepted: a Unicode local part or domain is refused, and
+// an IDN domain must arrive in punycode (xn--...) form, so the
+// address that is validated is byte-for-byte the address that
+// is stored and mailed.
+pub fn valid_email(s: str) -> bool {
+    if s.len() < 6 || s.len() > 254 { return false }
+    let parts = s.split("@")
+    if parts.len() != 2 { return false }
+    let local = parts[0]
+    let domain = parts[1]
+    if local.is_empty() || local.len() > 64 { return false }
+    if local.starts_with(".") || local.ends_with(".") || local.contains("..") {
+        return false
+    }
+    let i: u64 = 0
+    loop {
+        if i >= local.len() { break }
+        let b = local.byte(i)
+        // atext: alphanumerics and !#$%&'*+-/=?^_`{|}~ plus the
+        // dot separator checked above.
+        let ok = is_alnum(b) || b == 46 || b == 33 || b == 35
+            || b == 36 || b == 37 || b == 38 || b == 39 || b == 42
+            || b == 43 || b == 45 || b == 47 || b == 61 || b == 63
+            || b == 94 || b == 95 || b == 96 || b == 123 || b == 124
+            || b == 125 || b == 126
+        if !ok { return false }
+        i = i + 1
+    }
+    valid_domain_name(domain)
+}
+
+// Canonical dotted-quad IPv4: four decimal octets, no leading
+// zeros (so "0177.0.0.1" is not an octal loopback in disguise),
+// each 0..=255. Returns the four octets, or an empty Vec.
+fn parse_ipv4(host: str) -> Vec<u64> {
+    let empty = Vec.new<u64>()
+    let labels = host.split(".")
+    if labels.len() != 4 { return empty }
+    let out = Vec.new<u64>()
+    for label in labels {
+        if label.is_empty() || label.len() > 3 { return empty }
+        if label.len() > 1 && label.starts_with("0") { return empty }
+        let v: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= label.len() { break }
+            let b = label.byte(i)
+            if !is_digit(b) { return empty }
+            v = v * 10 + (b - 48).to_u64()
+            i = i + 1
+        }
+        if v > 255 { return empty }
+        out.push(v)
+    }
+    out
+}
+
+fn parse_hex_group(group: str) -> i64 {
+    if group.is_empty() || group.len() > 4 { return -1 }
+    let v: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= group.len() { break }
+        let b = group.byte(i)
+        let d = if is_digit(b) { (b - 48).to_i64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+            else { return -1 }
+        v = v * 16 + d
+        i = i + 1
+    }
+    v
+}
+
+// IPv6 literal without brackets or zone id: eight 16-bit groups,
+// at most one "::" compression (which must stand for at least
+// one group), an optional embedded canonical IPv4 tail. Returns
+// the eight groups, or an empty Vec.
+fn parse_ipv6(s: str) -> Vec<u64> {
+    let empty = Vec.new<u64>()
+    if s.is_empty() || s.contains("%") || s.contains("[") || s.contains("]") {
+        return empty
+    }
+    let work = s.clone()
+    let tail = Vec.new<u64>()
+    if s.contains(".") {
+        // Embedded IPv4: everything after the last colon.
+        let last_colon: i64 = -1
+        let i: u64 = 0
+        loop {
+            if i >= s.len() { break }
+            if s.byte(i) == 58 { last_colon = i.to_i64() }
+            i = i + 1
+        }
+        if last_colon < 0 { return empty }
+        let cut = last_colon.to_u64()
+        let v4 = parse_ipv4(s[cut + 1..s.len()])
+        if v4.len() != 4 { return empty }
+        tail.push(v4[0] * 256 + v4[1])
+        tail.push(v4[2] * 256 + v4[3])
+        work = s[0..cut].clone()
+        // "::ffff:1.2.3.4" leaves work="::ffff"; "1::1.2.3.4"
+        // leaves work="1:" -- normalize a trailing single colon
+        // that belonged to the compression.
+        if work.ends_with(":") && !work.ends_with("::") {
+            work = "${work}:"
+        }
+    }
+    let halves = work.split("::")
+    if halves.len() > 2 { return empty }
+    let left = Vec.new<u64>()
+    let right = Vec.new<u64>()
+    if halves.len() == 1 {
+        if work.is_empty() { return empty }
+        for group in work.split(":") {
+            let v = parse_hex_group(group)
+            if v < 0 { return empty }
+            left.push(v.to_u64())
+        }
+        if left.len() + tail.len() != 8 { return empty }
+        for g in tail { left.push(g) }
+        return left
+    }
+    if !halves[0].is_empty() {
+        for group in halves[0].split(":") {
+            let v = parse_hex_group(group)
+            if v < 0 { return empty }
+            left.push(v.to_u64())
+        }
+    }
+    if !halves[1].is_empty() {
+        for group in halves[1].split(":") {
+            let v = parse_hex_group(group)
+            if v < 0 { return empty }
+            right.push(v.to_u64())
+        }
+    }
+    let explicit = left.len() + right.len() + tail.len()
+    if explicit >= 8 { return empty }
+    let out = Vec.new<u64>()
+    for g in left { out.push(g) }
+    let zeros = 8 - explicit
+    let i: u64 = 0
+    loop {
+        if i >= zeros { break }
+        out.push(0)
+        i = i + 1
+    }
+    for g in right { out.push(g) }
+    for g in tail { out.push(g) }
+    out
+}
+
+fn valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    if port.len() > 1 && port.starts_with("0") { return false }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= port.len() { break }
+        let b = port.byte(i)
+        if !is_digit(b) { return false }
+        v = v * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    v >= 1 && v <= 65535
+}
+
+// A host that means what it says: "localhost", a canonical IPv4
+// literal, or a domain name. A numeric-looking host that is not
+// a canonical IPv4 literal ("127.1", "0x7f.0.0.1", "0177.0.0.1")
+// is refused rather than reinterpreted by a downstream resolver.
+fn valid_host_name(host: str) -> bool {
+    if host == "localhost" { return true }
+    if parse_ipv4(host).len() == 4 { return true }
+    valid_domain_name(host)
+}
+
+// Structured URL parse. On success returns
+// [scheme, host, port-or-"", "6" if an IPv6 literal else "4"]
+// with scheme and host lowercased and IPv6 brackets stripped;
+// on any doubt returns an empty Vec. Only http/https, no
+// userinfo, no whitespace/control/non-ASCII or "\"<>\^`{|}"
+// anywhere, every "%" a valid percent-encoding, no "%" in the
+// host, a valid host, and a canonical port in 1..=65535.
+fn parse_url(s: str) -> Vec<str> {
+    let empty = Vec.new<str>()
+    if s.len() < 10 || s.len() > 2048 { return empty }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b <= 32 || b >= 127 { return empty }
+        if b == 34 || b == 60 || b == 62 || b == 92 || b == 94
+            || b == 96 || b == 123 || b == 124 || b == 125 {
+            return empty
+        }
+        if b == 37 {
+            if i + 2 >= s.len() { return empty }
+            if parse_hex_group(s[i + 1..i + 3]) < 0 { return empty }
+            i = i + 2
+        }
+        i = i + 1
+    }
+    let sep = (try s.find("://")).ok()
+    if sep is .None { return empty }
+    let sep_idx = sep ?? 0
+    let scheme = s[0..sep_idx].lower()
+    if scheme != "http" && scheme != "https" { return empty }
+    let rest = s[sep_idx + 3..s.len()]
+    if rest.is_empty() { return empty }
+    let authority_end: u64 = rest.len()
+    let j: u64 = 0
+    loop {
+        if j >= rest.len() { break }
+        let b = rest.byte(j)
+        if b == 47 || b == 63 || b == 35 { authority_end = j; break }
+        j = j + 1
+    }
+    let authority = rest[0..authority_end].clone()
+    if authority.is_empty() || authority.contains("@") || authority.contains("%") {
+        return empty
+    }
+    let host = "".clone()
+    let port = "".clone()
+    let kind = "4"
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok()
+        if close is .None { return empty }
+        let close_idx = close ?? 0
+        host = authority[1..close_idx].lower()
+        if parse_ipv6(host).len() != 8 { return empty }
+        kind = "6"
+        let after = authority[close_idx + 1..authority.len()]
+        if !after.is_empty() {
+            if !after.starts_with(":") { return empty }
+            port = after[1..after.len()].clone()
+            if !valid_port(port) { return empty }
+        }
+    } else {
+        if authority.contains("[") || authority.contains("]") { return empty }
+        let hostport = authority.split(":")
+        if hostport.len() > 2 { return empty }
+        host = hostport[0].lower()
+        if hostport.len() == 2 {
+            port = hostport[1].clone()
+            if !valid_port(port) { return empty }
+        }
+        if !valid_host_name(host) { return empty }
+    }
+    [scheme, host, port, kind]
+}
+
+// Syntactic URL validity only: http/https, a real host, a sane
+// port, valid percent-encoding. This says nothing about whether
+// the host is one you meant to trust -- use url_host_allowed for
+// redirect targets and url_is_public before a server-side fetch.
+pub fn valid_url(s: str) -> bool {
+    parse_url(s).len() == 4
+}
+
+// The lowercased host of a valid URL (IPv6 without brackets), or
+// "" if the URL is not valid.
+pub fn url_host(s: str) -> str {
+    let parsed = parse_url(s)
+    if parsed.len() != 4 { return "" }
+    parsed[1].clone()
+}
+
+// Redirect-target check: the URL is valid, https (plain http is
+// accepted only for localhost development), and its host is
+// exactly one of the allowlisted hosts. No wildcards: an entry
+// like "*.example.com" is not a host and never matches, so a
+// subdomain must be listed deliberately.
+pub fn url_host_allowed(s: str, allowlist: Vec<str>) -> bool {
+    let parsed = parse_url(s)
+    if parsed.len() != 4 { return false }
+    if parsed[0] != "https" && parsed[1] != "localhost" { return false }
+    for entry in allowlist {
+        let candidate = entry.lower()
+        if candidate == parsed[1]
+            && (valid_host_name(candidate) || parse_ipv6(candidate).len() == 8) {
+            return true
+        }
+    }
+    false
+}
+
+fn ipv4_is_public(o: Vec<u64>) -> bool {
+    let a = o[0]
+    let b = o[1]
+    if a == 0 || a == 10 || a == 127 { return false }
+    if a == 169 && b == 254 { return false }
+    if a == 172 && b >= 16 && b <= 31 { return false }
+    if a == 192 && b == 168 { return false }
+    if a == 100 && b >= 64 && b <= 127 { return false }
+    if a == 192 && (b == 0 || b == 2) { return false }
+    if a == 198 && (b == 18 || b == 19 || b == 51) { return false }
+    if a == 203 && b == 0 { return false }
+    if a >= 224 { return false }
+    true
+}
+
+// Server-side-fetch check: the URL is valid and its host is not
+// loopback, private, link-local, CGNAT, documentation,
+// benchmarking, multicast, or reserved space, and not a
+// localhost/.local/.internal name. IPv4-mapped and 6to4 IPv6
+// forms are judged by the IPv4 address they embed, and the
+// NAT64 well-known prefix is refused outright. Honest limit:
+// this judges the literal host only -- a public name can still
+// resolve (or rebind) to a private address, so the fetcher must
+// also validate the resolved address and pin it.
+pub fn url_is_public(s: str) -> bool {
+    let parsed = parse_url(s)
+    if parsed.len() != 4 { return false }
+    let host = parsed[1]
+    if parsed[3] == "6" {
+        let g = parse_ipv6(host)
+        if g.len() != 8 { return false }
+        let all_zero = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+            && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 0
+        let loopback = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+            && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 1
+        if all_zero || loopback { return false }
+        if g[0] >= 65152 && g[0] <= 65215 { return false }
+        if g[0] >= 64512 && g[0] <= 65023 { return false }
+        if g[0] >= 65280 { return false }
+        if g[0] == 8193 && g[1] == 3512 { return false }
+        if g[0] == 100 && g[1] == 65435 { return false }
+        if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+            && g[4] == 0 && g[5] == 65535 {
+            return ipv4_is_public([g[6] / 256, g[6] % 256, g[7] / 256, g[7] % 256])
+        }
+        if g[0] == 8194 {
+            return ipv4_is_public([g[1] / 256, g[1] % 256, g[2] / 256, g[2] % 256])
+        }
+        return true
+    }
+    if host == "localhost" || host.ends_with(".localhost")
+        || host.ends_with(".local") || host.ends_with(".internal")
+        || host.ends_with(".home.arpa") || host.ends_with(".lan") {
+        return false
+    }
+    let v4 = parse_ipv4(host)
+    if v4.len() == 4 { return ipv4_is_public(v4) }
+    true
+}
+
+// Origin check for API routes: the Origin header value is a
+// serialized origin (scheme://host[:port], nothing after the
+// authority -- "null", a trailing slash, a path, or userinfo all
+// fail), https unless localhost, and byte-for-byte equal to one
+// allowlisted origin. Exact match is deliberate: list origins in
+// canonical lowercase form.
+pub fn valid_origin(origin: str, allowlist: Vec<str>) -> bool {
+    let parsed = parse_url(origin)
+    if parsed.len() != 4 { return false }
+    if parsed[0] != "https" && parsed[1] != "localhost" { return false }
+    let sep = (try origin.find("://")).ok()
+    if sep is .None { return false }
+    let rest = origin[(sep ?? 0) + 3..origin.len()]
+    if rest.contains("/") || rest.contains("?") || rest.contains("#") {
+        return false
+    }
+    for entry in allowlist {
+        if entry == origin { return true }
+    }
+    false
+}
+
+pub fn valid_username(s: str) -> bool {
+    if s.len() < 3 || s.len() > 32 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if !is_alnum(b) && b != 95 && b != 45 && b != 46 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Password policy: length first (NIST SP 800-63B), no composition
+// rules, reject control characters and very long inputs (DoS guard).
+pub fn valid_password(s: str) -> bool {
+    if s.len() < 12 || s.len() > 256 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// ---------- output encoding ----------
+
+pub fn html_escape(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let rep = if b == 38 { "&amp;" } else if b == 60 { "&lt;" } else if b == 62 { "&gt;" } else if b == 34 { "&quot;" } else if b == 39 { "&#39;" } else { "" }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+// ---------- security headers + CSP ----------
+
+pub struct Csp {
+    directives: Map<str, str>
+}
+
+// The directive allowlist, in build order. A directive outside
+// this list is refused, never stored: an unrecognised name is far
+// more likely to be an injection attempt (or a typo that would
+// silently do nothing) than a policy the caller meant to send.
+fn csp_directive_names() -> Vec<str> {
+    ["default-src", "script-src", "script-src-elem", "script-src-attr",
+     "style-src", "style-src-elem", "style-src-attr", "img-src",
+     "font-src", "connect-src", "media-src", "object-src",
+     "frame-src", "worker-src", "manifest-src", "child-src",
+     "base-uri", "form-action", "frame-ancestors", "sandbox",
+     "upgrade-insecure-requests", "block-all-mixed-content",
+     "require-trusted-types-for", "trusted-types",
+     "report-to", "report-uri"]
+}
+
+// Directives whose value may legitimately be empty: the two
+// flag directives, and sandbox (empty means every restriction).
+// An empty value anywhere else is a directive with no source
+// list, which browsers ignore -- the policy silently falls back
+// to a weaker one, so it is refused instead.
+fn csp_empty_value_ok(directive: str) -> bool {
+    directive == "upgrade-insecure-requests"
+        || directive == "block-all-mixed-content"
+        || directive == "sandbox"
+}
+
+pub fn Csp.strict() -> Csp {
+    let d = Map.new<str, str>()
+    d.insert("default-src", "'none'")
+    d.insert("script-src", "'self'")
+    d.insert("style-src", "'self'")
+    d.insert("img-src", "'self' data:")
+    d.insert("font-src", "'self'")
+    d.insert("connect-src", "'self'")
+    d.insert("media-src", "'self'")
+    d.insert("object-src", "'none'")
+    d.insert("base-uri", "'none'")
+    d.insert("form-action", "'self'")
+    d.insert("frame-ancestors", "'none'")
+    d.insert("upgrade-insecure-requests", "")
+    Csp { directives: d }
+}
+
+// A CSP directive value safe to place in the header: a valid
+// header value (printable ASCII, no CR/LF or controls) with no
+// semicolon (starts a new directive), no comma, and no backslash
+// (escape confusion in downstream parsers). This is syntax only;
+// whether an empty value is acceptable depends on the directive
+// and is enforced by try_set.
+pub fn valid_csp_value(value: str) -> bool {
+    if value.len() > 2048 { return false }
+    if !valid_header_value(value) { return false }
+    if value.contains(";") || value.contains(",") || value.contains("\\") {
+        return false
+    }
+    true
+}
+
+pub fn valid_csp_directive(directive: str) -> bool {
+    csp_directive_names().contains(directive)
+}
+
+// Total built-policy budget: the whole header value must stay a
+// valid header value, so the sum of directive lines is capped
+// well under the 8192-byte header-value limit.
+pub const MAX_CSP_HEADER_BYTES: u64 = 8192
+
+fn csp_built_len(c: Csp) -> u64 {
+    let total: u64 = 0
+    let count: u64 = 0
+    for name in csp_directive_names() {
+        let v = c.directives.lookup(name)
+        if v is .Some(val) {
+            total = total + name.len()
+            if !val.is_empty() { total = total + 1 + val.len() }
+            count = count + 1
+        }
+    }
+    if count > 1 { total = total + 2 * (count - 1) }
+    total
+}
+
+// Set one directive. Fails closed: an unknown directive, an
+// unsafe or (for a source-list directive) empty value, or a
+// policy that would grow past the header budget changes nothing
+// and returns false, so injected text can neither add a
+// directive nor split the header, and a rejected override leaves
+// the stricter previous value in place.
+pub fn Csp.try_set(mut c: Csp, directive: str, value: str) -> bool {
+    if !valid_csp_directive(directive) { return false }
+    if !valid_csp_value(value) { return false }
+    if value.is_empty() && !csp_empty_value_ok(directive) { return false }
+    let previous = c.directives.lookup(directive)
+    c.directives.insert(directive.clone(), value.clone())
+    if csp_built_len(c) > MAX_CSP_HEADER_BYTES {
+        if previous is .Some(old) {
+            c.directives.insert(directive.clone(), old.clone())
+        } else {
+            let _removed = c.directives.remove(directive)
+        }
+        return false
+    }
+    true
+}
+
+// Like try_set, and additionally refuses a value that guts the
+// policy for script/style/default sources: a bare "*", or
+// 'unsafe-inline', 'unsafe-eval', or 'unsafe-hashes' as a source
+// token. Use this for any directive value influenced by config
+// or tenant input.
+pub fn Csp.try_set_strict(mut c: Csp, directive: str, value: str) -> bool {
+    let guarded = directive == "default-src"
+        || directive.starts_with("script-src")
+        || directive.starts_with("style-src")
+    if guarded {
+        for token in value.split(" ") {
+            if token == "*" || token == "'unsafe-inline'"
+                || token == "'unsafe-eval'" || token == "'unsafe-hashes'" {
+                return false
+            }
+        }
+    }
+    c.try_set(directive, value)
+}
+
+// Set one directive, reporting whether it was accepted. (This
+// used to discard the result, so a caller could believe a
+// refused policy was in place; check the return value, or use
+// try_set, which is the same operation.)
+pub fn Csp.set(mut c: Csp, directive: str, value: str) -> bool {
+    c.try_set(directive, value)
+}
+
+// Remove one directive; returns whether it was present. Unknown
+// directive names are refused like everywhere else.
+pub fn Csp.remove(mut c: Csp, directive: str) -> bool {
+    if !valid_csp_directive(directive) { return false }
+    let present = c.directives.lookup(directive)
+    if present is .None { return false }
+    let _removed = c.directives.remove(directive)
+    true
+}
+
+// Build the header value, or Err if the stored policy cannot be
+// emitted safely (an invalid or empty-where-forbidden value, or
+// a total over the header budget). Every directive is
+// re-validated on the way out.
+pub fn Csp.build_checked(c: Csp) -> Result<str, str> {
+    let parts = Vec.new<str>()
+    for name in csp_directive_names() {
+        let v = c.directives.lookup(name)
+        if v is .Some(val) {
+            if !valid_csp_value(val) { return .Err("csp value is malformed") }
+            if val.is_empty() && !csp_empty_value_ok(name) {
+                return .Err("csp directive requires a value")
+            }
+            if val.is_empty() { parts.push(name.clone()) }
+            else { parts.push("${name} ${val}") }
+        }
+    }
+    let built = std.text.join(parts, "; ")
+    if built.len() > MAX_CSP_HEADER_BYTES || !valid_header_value(built) {
+        return .Err("csp header is too long")
+    }
+    .Ok(built)
+}
+
+// Build the header value. If the stored policy somehow cannot
+// be emitted safely, this fails closed to the strictest policy
+// rather than emitting a partial or oversized one; callers who
+// need to know should use build_checked.
+pub fn Csp.build(c: Csp) -> str {
+    match c.build_checked() {
+        .Ok(v) => v.clone(),
+        .Err(_) => "default-src 'none'".clone(),
+    }
+}
+
+// Strict default header set. HSTS assumes HTTPS everywhere;
+// do not send it from plain-HTTP development origins. This set
+// is pinned byte-for-byte by the test suite; the completed
+// Permissions-Policy and the extra isolation headers live in
+// security_headers_for("https").
+pub fn security_headers() -> Map<str, str> {
+    let h = Map.new<str, str>()
+    h.insert("Content-Security-Policy", Csp.strict().build())
+    h.insert("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+    h.insert("X-Content-Type-Options", "nosniff")
+    h.insert("X-Frame-Options", "DENY")
+    h.insert("Referrer-Policy", "no-referrer")
+    h.insert("Permissions-Policy", "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()")
+    h.insert("Cross-Origin-Opener-Policy", "same-origin")
+    h.insert("Cross-Origin-Embedder-Policy", "require-corp")
+    h.insert("Cross-Origin-Resource-Policy", "same-origin")
+    h.insert("Cache-Control", "no-store")
+    h
+}
+
+// Context variants of the strict set, with the completed
+// Permissions-Policy, X-Permitted-Cross-Domain-Policies, and
+// Origin-Agent-Cluster included. "https" is the full strict set;
+// "dev-http" drops HSTS and upgrade-insecure-requests for plain
+// HTTP development; "embeddable" relaxes only what embedding
+// needs (no COEP, CORP cross-origin, frame-ancestors 'self',
+// X-Frame-Options SAMEORIGIN); "static" makes the response
+// publicly cacheable for a year (content-hashed assets only).
+// An unknown context returns the pinned strict default: a typo
+// must never weaken the headers.
+pub fn security_headers_for(context: str) -> Map<str, str> {
+    if context != "https" && context != "dev-http"
+        && context != "embeddable" && context != "static" {
+        return security_headers()
+    }
+    let csp = Csp.strict()
+    if context == "dev-http" {
+        let _removed = csp.remove("upgrade-insecure-requests")
+    }
+    if context == "embeddable" {
+        let _set = csp.try_set("frame-ancestors", "'self'")
+    }
+    let h = Map.new<str, str>()
+    h.insert("Content-Security-Policy", csp.build())
+    if context != "dev-http" {
+        h.insert("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+    }
+    h.insert("X-Content-Type-Options", "nosniff")
+    h.insert("X-Frame-Options", if context == "embeddable" { "SAMEORIGIN" } else { "DENY" })
+    h.insert("Referrer-Policy", "no-referrer")
+    h.insert("Permissions-Policy", "accelerometer=(), autoplay=(), browsing-topics=(), camera=(), fullscreen=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), picture-in-picture=(), publickey-credentials-get=(), usb=()")
+    h.insert("Cross-Origin-Opener-Policy", "same-origin")
+    if context != "embeddable" {
+        h.insert("Cross-Origin-Embedder-Policy", "require-corp")
+    }
+    h.insert("Cross-Origin-Resource-Policy",
+        if context == "embeddable" { "cross-origin" } else { "same-origin" })
+    h.insert("X-Permitted-Cross-Domain-Policies", "none")
+    h.insert("Origin-Agent-Cluster", "?1")
+    h.insert("Cache-Control",
+        if context == "static" { "public, max-age=31536000, immutable" } else { "no-store" })
+    h
+}
+
+// ---------- fetch metadata (resource isolation) ----------
+
+pub enum FetchMetadataDecision {
+    Allow,
+    Deny,
+    Unknown,
+}
+
+// Resource-isolation decision from the Fetch Metadata headers,
+// as a second CSRF layer behind the token and SameSite: a
+// same-site cross-origin sibling subdomain (which SameSite=Lax
+// does not stop) and a cross-site form/fetch both show up here.
+//
+// headers are raw header lines ("Sec-Fetch-Site: cross-site");
+// names and values are matched case-insensitively. The result
+// is Allow only for same-origin requests, browser-initiated or
+// top-level-navigation safe requests, and same-site safe
+// requests. A state-changing method (anything but GET/HEAD/
+// OPTIONS) from cross-site or same-site is Deny, as is any
+// cross-site no-cors request. Anything the helper cannot judge
+// -- no Sec-Fetch-Site, a duplicate or conflicting header, a
+// malformed line, an unrecognised site/mode/method value -- is
+// Unknown: fall back to the CSRF token, never to Allow. Never
+// put a state change behind GET: a cross-site top-level GET
+// navigation is Allow by design, because that is how links work.
+pub fn fetch_metadata_decision(headers: Vec<str>, method: str) -> FetchMetadataDecision {
+    let safe_method = method == "GET" || method == "HEAD" || method == "OPTIONS"
+    let known_method = safe_method || method == "POST" || method == "PUT"
+        || method == "PATCH" || method == "DELETE"
+    if !known_method { return .Unknown }
+    if headers.len() > 64 { return .Unknown }
+    let site = "".clone()
+    let mode = "".clone()
+    let seen_site = false
+    let seen_mode = false
+    for line in headers {
+        if line.len() > 8192 { return .Unknown }
+        let colon = (try line.find(":")).ok()
+        if colon is .None { return .Unknown }
+        let idx = colon ?? 0
+        let name = line[0..idx]
+        if !valid_header_name(name) { return .Unknown }
+        let raw_value = line[idx + 1..line.len()]
+        let value = raw_value.trim()
+        if value.is_empty() || !valid_header_value(value) { return .Unknown }
+        let lower_name = name.lower()
+        if lower_name == "sec-fetch-site" {
+            if seen_site { return .Unknown }
+            seen_site = true
+            site = value.lower()
+        } else if lower_name == "sec-fetch-mode" {
+            if seen_mode { return .Unknown }
+            seen_mode = true
+            mode = value.lower()
+        }
+    }
+    if !seen_site { return .Unknown }
+    if seen_mode && mode != "navigate" && mode != "no-cors"
+        && mode != "cors" && mode != "same-origin" && mode != "websocket" {
+        return .Unknown
+    }
+    if site == "same-origin" { return .Allow }
+    if site == "same-site" {
+        if safe_method { return .Allow }
+        return .Deny
+    }
+    if site == "none" {
+        if safe_method { return .Allow }
+        return .Deny
+    }
+    if site == "cross-site" {
+        if !safe_method { return .Deny }
+        if mode == "navigate" { return .Allow }
+        if !seen_mode { return .Unknown }
+        return .Deny
+    }
+    .Unknown
+}
+
+// ---------- audit log hook ----------
+
+pub struct AuditEvent {
+    sequence: u64
+    at_unix: u64
+    kind: str
+    subject: str
+    detail: str
+    chain: str
+}
+
+pub struct AuditLog {
+    events: Vec<AuditEvent>
+    next_sequence: u64
+    base_chain: str
+    last_chain: str
+}
+
+// Memory bounds for the in-memory log: at most this many events
+// are retained (oldest dropped first, ring-buffer style), and
+// each field is truncated to its byte cap before escaping, so an
+// attacker-controlled username or detail on a login_failed path
+// cannot grow memory without bound. Forward the returned line to
+// a durable sink if events must outlive the ring.
+pub const MAX_AUDIT_EVENTS: u64 = 1024
+pub const MAX_AUDIT_FIELD_BYTES: u64 = 256
+pub const MAX_AUDIT_DETAIL_BYTES: u64 = 1024
+// at_unix must be a plausible wall-clock time: after the epoch
+// and before 2100-01-01. Zero or a far-future value is a bug or
+// a forgery, and is refused rather than recorded.
+pub const MAX_AUDIT_AT_UNIX: u64 = 4102444800
+
+fn audit_genesis_chain() -> str {
+    "0000000000000000000000000000000000000000000000000000000000000000".clone()
+}
+
+pub fn AuditLog.new() -> AuditLog {
+    AuditLog {
+        events: Vec.new<AuditEvent>(),
+        next_sequence: 1,
+        base_chain: audit_genesis_chain(),
+        last_chain: audit_genesis_chain(),
+    }
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn match_ci(s: str, at: u64, pattern: str) -> bool {
+    if at + pattern.len() > s.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= pattern.len() { break }
+        if lower_byte(s.byte(at + i)) != pattern.byte(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn at_word_boundary(s: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let prev = s.byte(at - 1)
+    !is_alnum(prev) && prev != 95
+}
+
+// Length of the secret-bearing key starting at `at`, or 0.
+// Longest names first so "access_token" wins over "token".
+fn secret_key_len(s: str, at: u64) -> u64 {
+    for key in ["access_token", "refresh_token", "client_secret",
+            "private_key", "csrf_token", "authorization", "set-cookie",
+            "x-api-key", "api_key", "api-key", "apikey", "id_token",
+            "password", "passwd", "secret", "cookie", "token", "pwd"] {
+        if match_ci(s, at, key) { return key.len() }
+    }
+    0
+}
+
+fn is_secret_value_byte(b: u8) -> bool {
+    b > 32 && b != 127 && b != 59 && b != 44 && b != 34 && b != 39
+        && b != 41 && b != 93 && b != 125
+}
+
+// Best-effort redaction of secret material that ended up in a
+// log field: "password=...", "token: ...", "Authorization: ..."
+// and the other secret-bearing keys, "Bearer ..."/"Basic ..."
+// credentials, JWT-shaped tokens, and URL userinfo
+// ("https://user:pass@host") have their value replaced with
+// [REDACTED]. This is a safety net, not a license to log
+// secrets: a bare secret with no key, prefix, or shape is not
+// recognised, so callers must still keep secrets out of detail.
+pub fn redact_secrets(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        // URL userinfo: "://anything@host" -> "://[REDACTED]@host".
+        if match_ci(s, i, "://") {
+            let j = i + 3
+            let at_sign: i64 = -1
+            loop {
+                if j >= s.len() { break }
+                let b = s.byte(j)
+                if b == 47 || b == 63 || b == 35 || b <= 32 { break }
+                if b == 64 { at_sign = j.to_i64() }
+                j = j + 1
+            }
+            if at_sign >= 0 {
+                buf.push_str("://[REDACTED]@")
+                i = at_sign.to_u64() + 1
+                continue
+            }
+        }
+        if at_word_boundary(s, i) {
+            // Bearer / Basic credentials.
+            let scheme_len: u64 = if match_ci(s, i, "bearer") { 6 }
+                else if match_ci(s, i, "basic") { 5 }
+                else { 0 }
+            if scheme_len > 0 {
+                let j = i + scheme_len
+                let spaces: u64 = 0
+                loop {
+                    if j + spaces >= s.len() || s.byte(j + spaces) != 32 { break }
+                    spaces = spaces + 1
+                }
+                if spaces > 0 && j + spaces < s.len()
+                    && is_secret_value_byte(s.byte(j + spaces)) {
+                    buf.push_str(s[i..j])
+                    buf.push_str(" [REDACTED]")
+                    let k = j + spaces
+                    loop {
+                        if k >= s.len() || !is_secret_value_byte(s.byte(k)) { break }
+                        k = k + 1
+                    }
+                    i = k
+                    continue
+                }
+            }
+            // JWT-shaped token: eyJ... . ... . ...
+            if match_ci(s, i, "eyj") {
+                let j = i
+                let dots: u64 = 0
+                let segment: u64 = 0
+                let shortest: u64 = 18446744073709551615
+                loop {
+                    if j >= s.len() { break }
+                    let b = s.byte(j)
+                    if is_alnum(b) || b == 45 || b == 95 {
+                        segment = segment + 1
+                    } else if b == 46 {
+                        dots = dots + 1
+                        if segment < shortest { shortest = segment }
+                        segment = 0
+                    } else {
+                        break
+                    }
+                    j = j + 1
+                }
+                if segment < shortest { shortest = segment }
+                if dots == 2 && shortest >= 4 {
+                    buf.push_str("[REDACTED]")
+                    i = j
+                    continue
+                }
+            }
+            // key=value / key: value with a secret-bearing key.
+            let key_len = secret_key_len(s, i)
+            if key_len > 0 {
+                let j = i + key_len
+                loop {
+                    if j < s.len() && s.byte(j) == 32 { j = j + 1 } else { break }
+                }
+                if j < s.len() && (s.byte(j) == 61 || s.byte(j) == 58) {
+                    let sep_end = j + 1
+                    j = sep_end
+                    loop {
+                        if j < s.len() && s.byte(j) == 32 { j = j + 1 } else { break }
+                    }
+                    if j < s.len() && is_secret_value_byte(s.byte(j)) {
+                        buf.push_str(s[i..sep_end])
+                        buf.push_str("[REDACTED]")
+                        loop {
+                            if j >= s.len() || !is_secret_value_byte(s.byte(j)) { break }
+                            j = j + 1
+                        }
+                        i = j
+                        continue
+                    }
+                    if j < s.len() && (s.byte(j) == 34 || s.byte(j) == 39) {
+                        let quote = s.byte(j)
+                        buf.push_str(s[i..sep_end])
+                        buf.push_str("[REDACTED]")
+                        j = j + 1
+                        loop {
+                            if j >= s.len() || s.byte(j) == quote { break }
+                            j = j + 1
+                        }
+                        if j < s.len() { j = j + 1 }
+                        i = j
+                        continue
+                    }
+                }
+            }
+        }
+        buf.push_byte(s.byte(i))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// Truncate to at most max_bytes of input (never splitting a
+// UTF-8 character), then escape. Truncation is marked, not
+// silent. The detail field is redacted before either step, so a
+// secret cannot survive by straddling the truncation point.
+priv fn audit_field(s: str, max_bytes: u64, redact: bool) -> str {
+    let input = if redact { redact_secrets(s) } else { s.clone() }
+    if input.len() <= max_bytes {
+        return sanitize_log_field(input)
+    }
+    let n = max_bytes
+    loop {
+        // Back off while the cut would land inside a multi-byte
+        // character (the byte at the cut is a continuation byte).
+        if n == 0 || n >= input.len() || input.byte(n) < 128 || input.byte(n) > 191 { break }
+        n = n - 1
+    }
+    "${sanitize_log_field(input[0..n])}..[truncated]"
+}
+
+fn audit_chain_hash(previous: str, sequence: u64, at_unix: u64,
+        kind: str, subject: str, detail: str) -> str {
+    sha256_hex("${previous}\n${sequence}\n${at_unix}\n${kind}\n${subject}\n${detail}")
+}
+
+// Records an event and returns the formatted line for the caller
+// to forward to its sink (file, syslog, queue), or Err --
+// recording nothing -- if at_unix is zero or implausibly far in
+// the future. Every field is length-capped and escaped with
+// sanitize_log_field before storing or formatting, so CR/LF,
+// other controls, DEL, terminal escapes, Unicode line
+// separators, and bidi controls in any field can never forge an
+// extra log line or reorder the text; kind and subject also
+// have spaces folded to underscores (empty becomes "-") and
+// detail is double-quoted with embedded quotes escaped, so no
+// field value can spoof the following fields of the line. The
+// detail is passed through redact_secrets first. Each event
+// carries a monotonic sequence number (never reused, even after
+// the ring drops old events) and a SHA-256 hash chain over the
+// previous event, so a dropped, reordered, or edited event in
+// the retained window breaks AuditLog.verify_chain. Ordering is
+// by sequence: at_unix may move backwards (an NTP correction)
+// without breaking the chain, and the regression stays visible
+// in the line. At most MAX_AUDIT_EVENTS events are retained.
+pub fn AuditLog.record(mut log: AuditLog, at_unix: u64, kind: str, subject: str, detail: str) -> Result<str, str> {
+    if at_unix == 0 || at_unix > MAX_AUDIT_AT_UNIX {
+        return .Err("audit at_unix is out of range")
+    }
+    if log.next_sequence == 18446744073709551615 {
+        return .Err("audit sequence is exhausted")
+    }
+    let kind_folded = audit_field(kind, MAX_AUDIT_FIELD_BYTES, false).replace(" ", "_")
+    let safe_kind = if kind_folded.is_empty() { "-" } else { kind_folded }
+    let subject_folded = audit_field(subject, MAX_AUDIT_FIELD_BYTES, false).replace(" ", "_")
+    let safe_subject = if subject_folded.is_empty() { "-" } else { subject_folded }
+    let safe_detail = audit_field(detail, MAX_AUDIT_DETAIL_BYTES, true)
+    let sequence = log.next_sequence
+    let chain = audit_chain_hash(log.last_chain, sequence, at_unix,
+        safe_kind, safe_subject, safe_detail)
+    // Invariant: record is the only way in, so len <= cap here
+    // and dropping the oldest once keeps it there. The dropped
+    // event's chain becomes the base the retained window
+    // verifies against.
+    if log.events.len() >= MAX_AUDIT_EVENTS {
+        let dropped = (try log.events.remove(0)).ok()
+        if dropped is .Some(old) {
+            log.base_chain = old.chain.clone()
+        }
+    }
+    log.events.push(AuditEvent {
+        sequence: sequence,
+        at_unix: at_unix,
+        kind: safe_kind.clone(),
+        subject: safe_subject.clone(),
+        detail: safe_detail.clone(),
+        chain: chain.clone(),
+    })
+    log.next_sequence = sequence + 1
+    log.last_chain = chain.clone()
+    .Ok("seq=${sequence} at=${at_unix} kind=${safe_kind} subject=${safe_subject} detail=\"${safe_detail}\" chain=${chain}")
+}
+
+pub fn AuditLog.count(log: AuditLog) -> u64 { log.events.len() }
+
+// The hash-chain head: the chain value of the most recent event,
+// or the genesis value if none. Pinning this outside the log
+// (another sink, a periodic checkpoint) is what makes the chain
+// tamper-evident against someone who can rewrite the whole log.
+pub fn AuditLog.last_chain(log: AuditLog) -> str { log.last_chain.clone() }
+
+// Recompute the retained window's hash chain and sequence
+// numbering. False if any retained event was edited, dropped,
+// or reordered after recording.
+pub fn AuditLog.verify_chain(log: AuditLog) -> bool {
+    let previous = log.base_chain.clone()
+    let expected_sequence: u64 = 0
+    for event in log.events {
+        if expected_sequence != 0 && event.sequence != expected_sequence {
+            return false
+        }
+        let recomputed = audit_chain_hash(previous, event.sequence,
+            event.at_unix, event.kind, event.subject, event.detail)
+        if !constant_time_eq_str(recomputed, event.chain) { return false }
+        previous = event.chain.clone()
+        expected_sequence = event.sequence + 1
+    }
+    constant_time_eq_str(previous, log.last_chain)
+}

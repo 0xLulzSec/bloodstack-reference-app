@@ -1,0 +1,234 @@
+namespace bloodstack_otel
+
+// W3C Trace Context (traceparent/tracestate) and W3C Baggage header
+// propagation. Headers are plain name/value pairs so any HTTP stack
+// can carry them; extraction is case-insensitive on the name.
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub fn header(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: value.clone() }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+pub fn find_header(headers: Vec<Header>, name: str) -> Option<str> {
+    let want = ascii_lower(name)
+    for h in headers {
+        if ascii_lower(h.name.trim()) == want { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+// ---------- tracestate ----------
+
+// Basic W3C tracestate validation: comma-separated key=value members,
+// keys lowercase alnum plus _-*/@ starting with a letter or digit,
+// values printable ASCII without comma/equals, max 32 members.
+pub fn valid_tracestate(s: str) -> bool {
+    if s.trim().is_empty() { return true }
+    let members = s.split(",")
+    if members.len() > 32 { return false }
+    for m in members {
+        let member = m.trim()
+        if member.is_empty() { return false }
+        let eq = (try member.find("=")).ok() ?? member.len()
+        if eq == 0 || eq >= member.len() { return false }
+        let key = member[0..eq]
+        let value = member[eq + 1..member.len()]
+        if key.len() > 256 || value.len() > 256 || value.is_empty() { return false }
+        let i: u64 = 0
+        loop {
+            if i >= key.len() { break }
+            let b = key.byte(i)
+            let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                || b == 95 || b == 45 || b == 42 || b == 47 || b == 64
+            if !ok { return false }
+            i = i + 1
+        }
+        let j: u64 = 0
+        loop {
+            if j >= value.len() { break }
+            let b = value.byte(j)
+            if b < 32 || b > 126 || b == 44 || b == 61 { return false }
+            j = j + 1
+        }
+        if value.byte(value.len() - 1) == 32 { return false }
+    }
+    true
+}
+
+// ---------- baggage ----------
+
+pub struct BaggageEntry {
+    pub key: str
+    pub value: str
+    pub properties: str
+}
+
+fn baggage_pct_encode(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let hexd = "0123456789ABCDEF"
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        // baggage-octet excludes controls, space, quote, comma, semicolon, backslash
+        if b <= 32 || b >= 127 || b == 34 || b == 44 || b == 59 || b == 92 || b == 37 {
+            buf.push_byte(37)
+            buf.push_byte(hexd.byte((b >> 4).to_u64()))
+            buf.push_byte(hexd.byte((b & 15).to_u64()))
+        } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+fn baggage_pct_decode(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == 37 && i + 2 < s.len()
+            && is_hex_byte(s.byte(i + 1)) && is_hex_byte(s.byte(i + 2)) {
+            buf.push_byte((hex_val(s.byte(i + 1)) * 16 + hex_val(s.byte(i + 2))).to_u8())
+            i = i + 3
+        } else {
+            buf.push_byte(s.byte(i))
+            i = i + 1
+        }
+    }
+    buf.to_str() ?? s.clone()
+}
+
+pub fn is_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+// Parses a baggage header. Malformed members are skipped, not fatal,
+// matching propagator behaviour in other OTel SDKs. Caps at 64 entries.
+pub fn parse_baggage(s: str) -> Vec<BaggageEntry> {
+    let out = Vec.new<BaggageEntry>()
+    for part in s.split(",") {
+        if out.len() >= 64 { break }
+        let member = part.trim()
+        if member.is_empty() { continue }
+        let semi = (try member.find(";")).ok() ?? member.len()
+        let kv = member[0..semi].trim()
+        let props = if semi < member.len() { member[semi + 1..member.len()].trim() } else { "" }
+        let eq = (try kv.find("=")).ok() ?? kv.len()
+        if eq == 0 || eq >= kv.len() { continue }
+        let key = kv[0..eq].trim()
+        if key.is_empty() { continue }
+        out.push(BaggageEntry {
+            key: key.clone(),
+            value: baggage_pct_decode(kv[eq + 1..kv.len()].trim()),
+            properties: props.clone(),
+        })
+    }
+    out
+}
+
+pub fn format_baggage(entries: Vec<BaggageEntry>) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= entries.len() { break }
+        if i > 0 { out.push(",") }
+        let e = entries[i]
+        out.push("${e.key}=${baggage_pct_encode(e.value)}")
+        if !e.properties.is_empty() { out.push(";${e.properties}") }
+        i = i + 1
+    }
+    out
+}
+
+pub fn baggage_get(entries: Vec<BaggageEntry>, key: str) -> Option<str> {
+    for e in entries { if e.key == key { return .Some(e.value.clone()) } }
+    .None
+}
+
+pub fn baggage_set(entries: Vec<BaggageEntry>, key: str, value: str) -> Vec<BaggageEntry> {
+    let out = Vec.new<BaggageEntry>()
+    let done = false
+    for e in entries {
+        if e.key == key {
+            if !done {
+                out.push(BaggageEntry { key: key.clone(), value: value.clone(), properties: e.properties.clone() })
+                done = true
+            }
+        } else { out.push(e.clone()) }
+    }
+    if !done {
+        out.push(BaggageEntry { key: key.clone(), value: value.clone(), properties: "" })
+    }
+    out
+}
+
+pub fn baggage_remove(entries: Vec<BaggageEntry>, key: str) -> Vec<BaggageEntry> {
+    let out = Vec.new<BaggageEntry>()
+    for e in entries { if e.key != key { out.push(e.clone()) } }
+    out
+}
+
+// ---------- combined propagation ----------
+
+pub struct PropagatedContext {
+    pub span: SpanContext
+    pub has_span: bool
+    pub baggage: Vec<BaggageEntry>
+}
+
+pub fn inject_context(ctx: SpanContext) -> Vec<Header> {
+    let out = Vec.new<Header>()
+    if ctx.is_valid() {
+        out.push(header("traceparent", ctx.traceparent()))
+        if !ctx.tracestate.is_empty() && valid_tracestate(ctx.tracestate) {
+            out.push(header("tracestate", ctx.tracestate))
+        }
+    }
+    out
+}
+
+pub fn inject_all(p: PropagatedContext) -> Vec<Header> {
+    let out = inject_context(p.span)
+    if !p.baggage.is_empty() {
+        out.push(header("baggage", format_baggage(p.baggage)))
+    }
+    out
+}
+
+pub fn extract_context(headers: Vec<Header>) -> Option<SpanContext> {
+    let tp = find_header(headers, "traceparent")
+    if tp is .None { return .None }
+    let parsed = parse_traceparent(tp ?? "")
+    if parsed is .None { return .None }
+    let ctx = parsed ?? SpanContext.invalid()
+    let ts = find_header(headers, "tracestate") ?? ""
+    if !ts.is_empty() && valid_tracestate(ts) { ctx.tracestate = ts.trim() }
+    .Some(ctx)
+}
+
+pub fn extract_all(headers: Vec<Header>) -> PropagatedContext {
+    let ctx = extract_context(headers)
+    let bag = find_header(headers, "baggage") ?? ""
+    let has = ctx is .Some(_)
+    PropagatedContext {
+        span: (ctx ?? SpanContext.invalid()).clone(),
+        has_span: has,
+        baggage: parse_baggage(bag),
+    }
+}

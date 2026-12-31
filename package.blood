@@ -1,0 +1,17 @@
+/// Reference end-to-end application composed from the vendored packages in vendor/.
+Package {
+    name: "bloodstack_reference_app"
+    version: "0.1.0"
+    entry: "bloodstack_reference_app.main"
+    caps: [.Stdio, .Fs, .Random]
+    test_caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "bloodstack_template", source: .Path { path: "vendor/bloodstack-template" }, caps: [] }
+        Dep { name: "bloodstack_auth", source: .Path { path: "vendor/bloodstack-auth" }, caps: [.Random] }
+        Dep { name: "bloodstack_i18n", source: .Path { path: "vendor/bloodstack-i18n" }, caps: [] }
+        Dep { name: "bloodstack_queue", source: .Path { path: "vendor/bloodstack-queue" }, caps: [.Fs] }
+        Dep { name: "blood_security", source: .Path { path: "vendor/blood-security" }, caps: [.Random] }
+        Dep { name: "bloodstack_otel", source: .Path { path: "vendor/bloodstack-otel" }, caps: [] }
+        Dep { name: "bloodstack_orm", source: .Path { path: "vendor/bloodstack-orm" }, caps: [] }
+    ]
+}

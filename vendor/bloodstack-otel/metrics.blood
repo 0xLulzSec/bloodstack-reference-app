@@ -1,0 +1,360 @@
+namespace bloodstack_otel
+
+// Metrics: monotonic counters, up-down counters, gauges, and explicit-
+// bucket histograms. Points are keyed by their attribute set; every
+// recording takes an explicit timestamp (unix ns). Cumulative
+// temporality, matching the OTLP export in export.blood.
+
+pub struct MetricPoint {
+    pub attrs: Vec<Attr>
+    pub value: f64
+    pub start_ns: u64
+    pub time_ns: u64
+    pub exemplar_trace_id: str
+    pub exemplar_span_id: str
+    pub exemplar_value: f64
+    pub exemplar_time_ns: u64
+}
+
+pub struct Counter {
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub monotonic: bool
+    pub points: Vec<MetricPoint>
+}
+
+pub struct Gauge {
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub points: Vec<MetricPoint>
+}
+
+pub struct HistPoint {
+    pub attrs: Vec<Attr>
+    pub count: u64
+    pub sum: f64
+    pub min: f64
+    pub max: f64
+    pub bucket_counts: Vec<u64>
+    pub start_ns: u64
+    pub time_ns: u64
+    pub exemplar_trace_id: str
+    pub exemplar_span_id: str
+    pub exemplar_value: f64
+    pub exemplar_time_ns: u64
+}
+
+pub struct Histogram {
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub bounds: Vec<f64>
+    pub points: Vec<HistPoint>
+}
+
+pub struct Meter {
+    pub resource: Resource
+    pub scope: Scope
+    pub counters: Vec<Counter>
+    pub gauges: Vec<Gauge>
+    pub histograms: Vec<Histogram>
+}
+
+pub fn Meter.new(service_name: str, service_version: str) -> Meter {
+    Meter {
+        resource: Resource.new(service_name, service_version),
+        scope: Scope { name: "bloodstack-otel", version: "0.1.0" },
+        counters: Vec.new<Counter>(),
+        gauges: Vec.new<Gauge>(),
+        histograms: Vec.new<Histogram>(),
+    }
+}
+
+// Default explicit bucket boundaries from the OTel SDK specification.
+pub fn default_bounds() -> Vec<f64> {
+    let b = Vec.new<f64>()
+    b.push(0.0); b.push(5.0); b.push(10.0); b.push(25.0); b.push(50.0)
+    b.push(75.0); b.push(100.0); b.push(250.0); b.push(500.0); b.push(750.0)
+    b.push(1000.0); b.push(2500.0); b.push(5000.0); b.push(7500.0); b.push(10000.0)
+    b
+}
+
+pub fn valid_bounds(bounds: Vec<f64>) -> bool {
+    let i: u64 = 1
+    loop {
+        if i >= bounds.len() { break }
+        if !(bounds[i] > bounds[i - 1]) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn finite(x: f64) -> bool {
+    x == x && x <= 1.7976931348623157e308 && x >= 0.0 - 1.7976931348623157e308
+}
+
+fn new_point(attrs: Vec<Attr>, value: f64, time_ns: u64) -> MetricPoint {
+    MetricPoint {
+        attrs: attrs.clone(), value: value, start_ns: time_ns, time_ns: time_ns,
+        exemplar_trace_id: "", exemplar_span_id: "", exemplar_value: 0.0, exemplar_time_ns: 0,
+    }
+}
+
+fn set_exemplar_point(p: MetricPoint, ctx: SpanContext, value: f64, time_ns: u64) -> MetricPoint {
+    let out = p.clone()
+    if ctx.is_valid() && ctx.sampled {
+        out.exemplar_trace_id = ctx.trace_id.clone()
+        out.exemplar_span_id = ctx.span_id.clone()
+        out.exemplar_value = value
+        out.exemplar_time_ns = time_ns
+    }
+    out
+}
+
+// ---------- counters ----------
+
+// Creates the counter on first use; later calls with the same name
+// reuse it (first description/unit/monotonic wins, as in OTel SDKs).
+priv fn Meter.counter_index(mut m: Meter, name: str, description: str, unit: str, monotonic: bool) -> u64 {
+    let i: u64 = 0
+    loop {
+        if i >= m.counters.len() { break }
+        if m.counters[i].name == name { return i }
+        i = i + 1
+    }
+    m.counters.push(Counter {
+        name: name.clone(), description: description.clone(), unit: unit.clone(),
+        monotonic: monotonic, points: Vec.new<MetricPoint>(),
+    })
+    m.counters.len() - 1
+}
+
+// Adds delta to a monotonic counter. Negative or non-finite deltas are
+// rejected (returns false, nothing recorded).
+pub fn Meter.add(mut m: Meter, name: str, description: str, unit: str, delta: f64, attrs: Vec<Attr>, time_ns: u64) -> bool {
+    m.add_ctx(name, description, unit, delta, attrs, time_ns, SpanContext.invalid())
+}
+
+pub fn Meter.add_ctx(mut m: Meter, name: str, description: str, unit: str, delta: f64, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
+    if !finite(delta) || delta < 0.0 { return false }
+    let idx = m.counter_index(name, description, unit, true)
+    if !m.counters[idx].monotonic { return false }
+    m.bump(idx, delta, attrs, time_ns, ctx)
+    true
+}
+
+// Up-down counter: delta may be negative (queue depth, connections).
+pub fn Meter.add_updown(mut m: Meter, name: str, description: str, unit: str, delta: f64, attrs: Vec<Attr>, time_ns: u64) -> bool {
+    if !finite(delta) { return false }
+    let idx = m.counter_index(name, description, unit, false)
+    if m.counters[idx].monotonic { return false }
+    m.bump(idx, delta, attrs, time_ns, SpanContext.invalid())
+    true
+}
+
+priv fn Meter.bump(mut m: Meter, idx: u64, delta: f64, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) {
+    let key = attrs_key(attrs)
+    let c = m.counters[idx].clone()
+    let points = Vec.new<MetricPoint>()
+    let done = false
+    for p in c.points {
+        if attrs_key(p.attrs) == key {
+            let np = p.clone()
+            np.value = np.value + delta
+            np.time_ns = time_ns
+            points.push(set_exemplar_point(np, ctx, delta, time_ns))
+            done = true
+        } else { points.push(p.clone()) }
+    }
+    if !done {
+        points.push(set_exemplar_point(new_point(attrs, delta, time_ns), ctx, delta, time_ns))
+    }
+    c.points = points
+    m.counters[idx] = c
+}
+
+pub fn Meter.counter_value(m: Meter, name: str, attrs: Vec<Attr>) -> Option<f64> {
+    let key = attrs_key(attrs)
+    for c in m.counters {
+        if c.name == name {
+            for p in c.points {
+                if attrs_key(p.attrs) == key { return .Some(p.value) }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+// ---------- gauges ----------
+
+pub fn Meter.record_gauge(mut m: Meter, name: str, description: str, unit: str, value: f64, attrs: Vec<Attr>, time_ns: u64) -> bool {
+    if !finite(value) { return false }
+    let idx = m.gauges.len()
+    let i: u64 = 0
+    loop {
+        if i >= m.gauges.len() { break }
+        if m.gauges[i].name == name { idx = i; break }
+        i = i + 1
+    }
+    if idx >= m.gauges.len() {
+        m.gauges.push(Gauge {
+            name: name.clone(), description: description.clone(), unit: unit.clone(),
+            points: Vec.new<MetricPoint>(),
+        })
+        idx = m.gauges.len() - 1
+    }
+    let key = attrs_key(attrs)
+    let g = m.gauges[idx].clone()
+    let points = Vec.new<MetricPoint>()
+    let done = false
+    for p in g.points {
+        if attrs_key(p.attrs) == key {
+            let np = p.clone()
+            np.value = value
+            np.time_ns = time_ns
+            points.push(np)
+            done = true
+        } else { points.push(p.clone()) }
+    }
+    if !done { points.push(new_point(attrs, value, time_ns)) }
+    g.points = points
+    m.gauges[idx] = g
+    true
+}
+
+pub fn Meter.gauge_value(m: Meter, name: str, attrs: Vec<Attr>) -> Option<f64> {
+    let key = attrs_key(attrs)
+    for g in m.gauges {
+        if g.name == name {
+            for p in g.points {
+                if attrs_key(p.attrs) == key { return .Some(p.value) }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+// ---------- histograms ----------
+
+// Records one observation. Bounds are fixed at first use of the name;
+// invalid (non-ascending) bounds and non-finite values are rejected.
+pub fn Meter.record_histogram(mut m: Meter, name: str, description: str, unit: str, bounds: Vec<f64>, value: f64, attrs: Vec<Attr>, time_ns: u64) -> bool {
+    m.record_histogram_ctx(name, description, unit, bounds, value, attrs, time_ns, SpanContext.invalid())
+}
+
+pub fn Meter.record_histogram_ctx(mut m: Meter, name: str, description: str, unit: str, bounds: Vec<f64>, value: f64, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
+    if !finite(value) || !valid_bounds(bounds) { return false }
+    let idx = m.histograms.len()
+    let i: u64 = 0
+    loop {
+        if i >= m.histograms.len() { break }
+        if m.histograms[i].name == name { idx = i; break }
+        i = i + 1
+    }
+    if idx >= m.histograms.len() {
+        m.histograms.push(Histogram {
+            name: name.clone(), description: description.clone(), unit: unit.clone(),
+            bounds: bounds.clone(), points: Vec.new<HistPoint>(),
+        })
+        idx = m.histograms.len() - 1
+    }
+    let h = m.histograms[idx].clone()
+    // bucket i holds bounds[i-1] < v <= bounds[i]; last is +Inf overflow
+    let bucket = h.bounds.len()
+    let bi: u64 = 0
+    loop {
+        if bi >= h.bounds.len() { break }
+        if value <= h.bounds[bi] { bucket = bi; break }
+        bi = bi + 1
+    }
+    let key = attrs_key(attrs)
+    let points = Vec.new<HistPoint>()
+    let done = false
+    for p in h.points {
+        if attrs_key(p.attrs) == key {
+            let np = p.clone()
+            np.count = np.count + 1
+            np.sum = np.sum + value
+            if value < np.min { np.min = value }
+            if value > np.max { np.max = value }
+            np.bucket_counts[bucket] = np.bucket_counts[bucket] + 1
+            np.time_ns = time_ns
+            points.push(set_exemplar_hist(np, ctx, value, time_ns))
+            done = true
+        } else { points.push(p.clone()) }
+    }
+    if !done {
+        let counts = Vec.new<u64>()
+        let ci: u64 = 0
+        loop {
+            if ci > h.bounds.len() { break }
+            counts.push(if ci == bucket { 1 } else { 0 })
+            ci = ci + 1
+        }
+        let np = HistPoint {
+            attrs: attrs.clone(), count: 1, sum: value, min: value, max: value,
+            bucket_counts: counts, start_ns: time_ns, time_ns: time_ns,
+            exemplar_trace_id: "", exemplar_span_id: "", exemplar_value: 0.0, exemplar_time_ns: 0,
+        }
+        points.push(set_exemplar_hist(np, ctx, value, time_ns))
+    }
+    h.points = points
+    m.histograms[idx] = h
+    true
+}
+
+fn set_exemplar_hist(p: HistPoint, ctx: SpanContext, value: f64, time_ns: u64) -> HistPoint {
+    let out = p.clone()
+    if ctx.is_valid() && ctx.sampled {
+        out.exemplar_trace_id = ctx.trace_id.clone()
+        out.exemplar_span_id = ctx.span_id.clone()
+        out.exemplar_value = value
+        out.exemplar_time_ns = time_ns
+    }
+    out
+}
+
+pub fn Meter.histogram_point(m: Meter, name: str, attrs: Vec<Attr>) -> Option<HistPoint> {
+    let key = attrs_key(attrs)
+    for h in m.histograms {
+        if h.name == name {
+            for p in h.points {
+                if attrs_key(p.attrs) == key { return .Some(p.clone()) }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn HistPoint.mean(p: HistPoint) -> f64 {
+    if p.count == 0 { 0.0 } else { p.sum / p.count.to_f64() }
+}
+
+// Approximate quantile (0..1) by linear interpolation inside the
+// bucket where the rank falls. The overflow bucket reports its lower
+// bound. Returns None for an empty point.
+pub fn histogram_quantile(bounds: Vec<f64>, p: HistPoint, q: f64) -> Option<f64> {
+    if p.count == 0 { return .None }
+    let rank = q * p.count.to_f64()
+    let seen: f64 = 0.0
+    let i: u64 = 0
+    loop {
+        if i >= p.bucket_counts.len() { break }
+        let c = p.bucket_counts[i].to_f64()
+        if c > 0.0 && seen + c >= rank {
+            let lo = if i == 0 { p.min } else { bounds[i - 1] }
+            if i >= bounds.len() { return .Some(lo) }
+            let hi = bounds[i]
+            let frac = (rank - seen) / c
+            return .Some(lo + frac * (hi - lo))
+        }
+        seen = seen + c
+        i = i + 1
+    }
+    .Some(p.max)
+}

@@ -1,0 +1,132 @@
+namespace bloodstack_otel
+
+// Structured logs correlated with traces. Severity follows the OTel
+// log data model (TRACE=1 .. FATAL=21 in steps of 4, ranges between).
+
+pub fn severity_trace() -> u64 { 1 }
+pub fn severity_debug() -> u64 { 5 }
+pub fn severity_info() -> u64 { 9 }
+pub fn severity_warn() -> u64 { 13 }
+pub fn severity_error() -> u64 { 17 }
+pub fn severity_fatal() -> u64 { 21 }
+
+pub fn severity_name(n: u64) -> str {
+    if n >= 21 { "FATAL" }
+    else if n >= 17 { "ERROR" }
+    else if n >= 13 { "WARN" }
+    else if n >= 9 { "INFO" }
+    else if n >= 5 { "DEBUG" }
+    else if n >= 1 { "TRACE" }
+    else { "UNSPECIFIED" }
+}
+
+pub fn parse_severity(s: str) -> Option<u64> {
+    let v = ascii_lower(s.trim())
+    if v == "trace" { return .Some(severity_trace()) }
+    if v == "debug" { return .Some(severity_debug()) }
+    if v == "info" { return .Some(severity_info()) }
+    if v == "warn" || v == "warning" { return .Some(severity_warn()) }
+    if v == "error" { return .Some(severity_error()) }
+    if v == "fatal" { return .Some(severity_fatal()) }
+    .None
+}
+
+pub struct LogRecord {
+    pub time_ns: u64
+    pub observed_ns: u64
+    pub severity_number: u64
+    pub body: str
+    pub attrs: Vec<Attr>
+    pub trace_id: str
+    pub span_id: str
+    pub sampled: bool
+}
+
+pub struct Logger {
+    pub resource: Resource
+    pub scope: Scope
+    pub min_severity: u64
+    pub records: Vec<LogRecord>
+    pub dropped: u64
+    pub filtered: u64
+}
+
+pub fn max_log_records() -> u64 { 4096 }
+
+pub fn Logger.new(service_name: str, service_version: str, min_severity: u64) -> Logger {
+    Logger {
+        resource: Resource.new(service_name, service_version),
+        scope: Scope { name: "bloodstack-otel", version: "0.1.0" },
+        min_severity: min_severity,
+        records: Vec.new<LogRecord>(),
+        dropped: 0,
+        filtered: 0,
+    }
+}
+
+// Emits a record. Returns false when filtered by min_severity or when
+// the buffer is full (counted in dropped, never silently lost track).
+pub fn Logger.log(mut l: Logger, severity: u64, body: str, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
+    if severity < l.min_severity {
+        l.filtered = l.filtered + 1
+        return false
+    }
+    if l.records.len() >= max_log_records() {
+        l.dropped = l.dropped + 1
+        return false
+    }
+    l.records.push(LogRecord {
+        time_ns: time_ns, observed_ns: time_ns, severity_number: severity,
+        body: body.clone(), attrs: attrs.clone(),
+        trace_id: if ctx.is_valid() { ctx.trace_id.clone() } else { "" },
+        span_id: if ctx.is_valid() { ctx.span_id.clone() } else { "" },
+        sampled: ctx.sampled,
+    })
+    true
+}
+
+pub fn Logger.trace(mut l: Logger, body: str, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
+    l.log(severity_trace(), body, attrs, time_ns, ctx)
+}
+pub fn Logger.debug(mut l: Logger, body: str, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
+    l.log(severity_debug(), body, attrs, time_ns, ctx)
+}
+pub fn Logger.info(mut l: Logger, body: str, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
+    l.log(severity_info(), body, attrs, time_ns, ctx)
+}
+pub fn Logger.warn(mut l: Logger, body: str, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
+    l.log(severity_warn(), body, attrs, time_ns, ctx)
+}
+pub fn Logger.error(mut l: Logger, body: str, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
+    l.log(severity_error(), body, attrs, time_ns, ctx)
+}
+pub fn Logger.fatal(mut l: Logger, body: str, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
+    l.log(severity_fatal(), body, attrs, time_ns, ctx)
+}
+
+pub fn Logger.pending(l: Logger) -> u64 { l.records.len() }
+
+pub fn Logger.drain(mut l: Logger) -> Vec<LogRecord> {
+    let out = l.records.clone()
+    l.records = Vec.new<LogRecord>()
+    out
+}
+
+// One-line structured JSON for stdout/file log pipelines, with trace
+// correlation fields when present. Attributes are flattened as typed
+// JSON values (not the OTLP key/value wrapper).
+pub fn log_json(r: LogRecord) -> str {
+    let out = "{\"timestamp_ns\":${r.time_ns},\"severity\":${json_str(severity_name(r.severity_number))},\"severity_number\":${r.severity_number},\"body\":${json_str(r.body)}"
+    if !r.trace_id.is_empty() {
+        out.push(",\"trace_id\":${json_str(r.trace_id)},\"span_id\":${json_str(r.span_id)}")
+    }
+    for a in r.attrs {
+        out.push(",${json_str(a.key)}:")
+        if a.kind == 1 { out.push("${a.i}") }
+        else if a.kind == 2 { out.push(json_f64(a.f)) }
+        else if a.kind == 3 { out.push("${a.b}") }
+        else { out.push(json_str(a.s)) }
+    }
+    out.push("}")
+    out
+}

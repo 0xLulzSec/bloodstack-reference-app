@@ -1,0 +1,1073 @@
+namespace bloodstack_reference_app
+
+// A small notes application composed from the vendored packages in
+// vendor/. The request handler is transport-free: a caller adapts
+// its HTTP server (or a test) to Request/Response values. Notes and
+// users live in memory; the SQL for each insert is built with the
+// ORM query builder and kept in last_sql so the shape a real driver
+// would receive stays visible. Welcome mail is a queued job whose
+// worker appends to mail_log instead of opening an SMTP session.
+//
+// Durable state lives beside the queue WAL, as append-only files
+// flushed to stable storage before the operation that caused them
+// is reported done (all fail closed, never silently dropped):
+//   <queue_path>.audit    HMAC-chained audit sink (see audit())
+//   <queue_path>.audit-head  anchored audit head (truncation check)
+//   <queue_path>.revoked  revoked session ids (hashed, with expiry)
+//   <queue_path>.outbox   transactional-outbox + processed-job keys
+// A malformed or torn record in any of them refuses boot
+// (std.Malformed) instead of resetting state. Session/CSRF entropy
+// is operating-system randomness via the *_random constructors; an
+// OS randomness failure propagates (std.os.Errno) and no session,
+// token, or page is issued without it -- there is no deterministic
+// fallback stream.
+
+pub struct User {
+    pub email: str
+    pub name: str
+    pub password_hash: str
+}
+
+pub struct Note {
+    pub id: i64
+    pub owner: str
+    pub title: str
+}
+
+// One revoked session: SHA-256 of the session id (the id alone is
+// not a credential, but the denylist still stores no bearer-shaped
+// value) and the session's own expiry, after which the entry is
+// pruned -- revocation never needs to outlive the token.
+pub struct RevokedSession {
+    pub session_id_hash: str
+    pub expires_at: i64
+}
+
+// One outbox row: a job that must be delivered exactly once in
+// effect. `dispatched` = handed to the queue at least once;
+// `processed` = the consumer applied its effect (mail_log line).
+// The idempotency key is deterministic per (kind, recipient), so a
+// repeated login, a relay retry, a queue redelivery, and a process
+// restart all converge on this one row.
+pub struct OutboxEntry {
+    pub key: str
+    pub email: str
+    pub dispatched: bool
+    pub processed: bool
+}
+
+// Unexpired revocations kept at once. At the cap, logout fails
+// closed (503, cookie not cleared, session still valid and the
+// caller told) rather than evicting someone else's revocation.
+pub const MAX_REVOKED_SESSIONS: u64 = 1024
+
+// __Host- prefixed: browsers only accept it Secure, Path=/, and
+// without Domain, so a sibling subdomain cannot toss (plant) a
+// session cookie into this origin (session fixation). The name is
+// also bound into the session MAC by bloodstack_auth.
+pub const SESSION_COOKIE_NAME: str = "__Host-session"
+
+pub struct App {
+    pub secret: Vec<u8>
+    pub users: Vec<User>
+    pub notes: Vec<Note>
+    pub next_note_id: i64
+    pub mail_log: Vec<str>
+    pub last_sql: str
+    pub queue_path: str
+    pub audit_path: str
+    pub revoked_path: str
+    pub outbox_path: str
+    pub now: i64
+    pub tracer: bloodstack_otel.Tracer
+    pub login_limiters: Map<str, blood_security.RateLimiter>
+    pub audit: blood_security.AuditLog
+    pub audit_seq: u64
+    pub audit_prev_hash: str
+    pub audit_broken: bool
+    pub revoked: Vec<RevokedSession>
+    pub outbox: Vec<OutboxEntry>
+}
+
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub locale: str
+    pub cookie_header: str
+    pub form: Map<str, str>
+}
+
+pub struct Response {
+    pub status: i64
+    pub body: str
+    pub headers: Map<str, str>
+    pub set_cookie: str
+}
+
+// Seeded credentials are Argon2id PHC encodings (m=19456, t=2,
+// p=1 -- blood_security's preferred parameters), produced once
+// with blood_security.hash_password_argon2id at seed time, exactly
+// as a deployment seeds its user table. Each account has its own
+// salt, so the two encodings differ although the demo password is
+// the same. App.new refuses to boot if a seed ever regresses to a
+// weaker format (password_needs_rehash). The demo password is
+// public by design; a deployment rotates these accounts away.
+pub fn demo_password_hash() -> str {
+    "$$argon2id$$v=19$$m=19456,t=2,p=1$$TkG9TQZHaXrRWiDWHS7c5Q$$2nyMrugoE6w2cHCUb6CYO5P0IQOaFR3rb9bYv3Ok85g"
+}
+
+pub fn second_demo_password_hash() -> str {
+    "$$argon2id$$v=19$$m=19456,t=2,p=1$$dLZ+gSRE8zubUBLnsMxLJw$$zXI2KBr6QMA9TKmFg+1NIPp6n4EDxiaBjQcqhokXchw"
+}
+
+// Argon2id hash of a password that was never issued, verified
+// against for unknown accounts so login cost and response do not
+// enumerate users (same algorithm and parameters as real seeds).
+pub fn dummy_password_hash() -> str {
+    "$$argon2id$$v=19$$m=19456,t=2,p=1$$RGaL3keWI2RjJXAD3pwi1A$$bHYYEruWjGems8A9uSa4RiRK27i/TdkYxvzgBpWTZ1U"
+}
+
+fn seed_hash_ok(encoded: str) -> bool {
+    encoded.starts_with("$$argon2id$$")
+        && !blood_security.password_needs_rehash(encoded)
+}
+
+// Boot: validate configuration, seed users, then replay the
+// durable audit / revocation / outbox files beside the queue WAL.
+// Any malformed durable record fails boot (std.Malformed); state
+// is never silently reset. Restarting with the same queue_path
+// therefore keeps revocations, audit chain, and job idempotency.
+pub fn App.new(secret: Vec<u8>, queue_path: str, now: i64) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if secret.len() < 32 || queue_path.is_empty() || now <= 0 {
+        fail std.Malformed { at: 0 }
+    }
+    if !seed_hash_ok(demo_password_hash())
+        || !seed_hash_ok(second_demo_password_hash())
+        || !seed_hash_ok(dummy_password_hash()) {
+        fail std.Malformed { at: 0 }
+    }
+    let users = Vec.new<User>()
+    users.push(User {
+        email: "ana@example.com",
+        name: "Ana",
+        password_hash: demo_password_hash(),
+    })
+    // Second seeded owner so cross-owner (IDOR) isolation is
+    // demonstrable out of the box; same demo password, own salt.
+    users.push(User {
+        email: "bima@example.com",
+        name: "Bima",
+        password_hash: second_demo_password_hash(),
+    })
+    let app = App {
+        secret: secret.clone(),
+        users: users,
+        notes: Vec.new<Note>(),
+        next_note_id: 1,
+        mail_log: Vec.new<str>(),
+        last_sql: "",
+        queue_path: queue_path.clone(),
+        audit_path: "${queue_path}.audit",
+        revoked_path: "${queue_path}.revoked",
+        outbox_path: "${queue_path}.outbox",
+        now: now,
+        tracer: bloodstack_otel.Tracer.new("reference-app", "0.1.0", 42, 1000),
+        login_limiters: Map.new<str, blood_security.RateLimiter>(),
+        audit: blood_security.AuditLog.new(),
+        audit_seq: 0,
+        audit_prev_hash: audit_genesis_hash(),
+        audit_broken: false,
+        revoked: Vec.new<RevokedSession>(),
+        outbox: Vec.new<OutboxEntry>(),
+    }
+    load_revoked(mut app)?
+    load_audit_chain(mut app)?
+    load_outbox(mut app)?
+    app
+}
+
+pub fn request(method: str, path: str, locale: str, cookie_header: str) -> Request {
+    Request {
+        method: method.clone(),
+        path: path.clone(),
+        locale: locale.clone(),
+        cookie_header: cookie_header.clone(),
+        form: Map.new<str, str>(),
+    }
+}
+
+fn form_get(req: Request, key: str) -> str {
+    req.form.lookup(key) ?? ""
+}
+
+// ---------- durable append-only state ----------
+
+// Append one line and flush it to stable storage before
+// returning. Callers update in-memory state only after this
+// succeeds, so a reported success is always on disk first.
+fn append_durable(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("${line}\n"))?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+// Lines of a durable state file, or empty when it does not exist
+// yet. A file that does not end in a newline is a torn write and
+// a blank line is corruption: both refuse boot (std.Malformed)
+// rather than silently dropping the tail.
+fn read_state_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lines = Vec.new<str>()
+    if !std.sys.Fs.exists(path)? { return lines }
+    let text = std.sys.Fs.read_text(path)?
+    if text.is_empty() { return lines }
+    if !text.ends_with("\n") { fail std.Malformed { at: text.len() } }
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        lines.push(line.clone())
+    }
+    if lines.len() + 1 != text.split("\n").len() {
+        fail std.Malformed { at: 0 }
+    }
+    lines
+}
+
+fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn audit_genesis_hash() -> str {
+    "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+// ---------- session revocation ----------
+
+fn session_id_hash(session_id: str) -> str {
+    blood_security.sha256_hex(session_id)
+}
+
+fn is_revoked(app: App, session_id: str) -> bool {
+    let hash = session_id_hash(session_id)
+    for entry in app.revoked {
+        if entry.session_id_hash == hash && entry.expires_at > app.now {
+            return true
+        }
+    }
+    false
+}
+
+fn prune_revoked(mut app: App) {
+    let kept = Vec.new<RevokedSession>()
+    for entry in app.revoked {
+        if entry.expires_at > app.now { kept.push(entry.clone()) }
+    }
+    app.revoked = kept
+}
+
+// Revoke one session id until its own expiry. Durable first,
+// then in memory; idempotent for an already-revoked id. Returns
+// false only at the unexpired-entry cap (fail closed: nothing is
+// evicted and the caller must not claim the session is dead).
+pub fn revoke_session(mut app: App, session_id: str, expires_at: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if session_id.is_empty() || expires_at <= app.now { return true }
+    prune_revoked(mut app)
+    let hash = session_id_hash(session_id)
+    for entry in app.revoked {
+        if entry.session_id_hash == hash { return true }
+    }
+    if app.revoked.len() >= MAX_REVOKED_SESSIONS { return false }
+    append_durable(app.revoked_path, "${hash} ${expires_at}")?
+    app.revoked.push(RevokedSession {
+        session_id_hash: hash,
+        expires_at: expires_at,
+    })
+    true
+}
+
+fn load_revoked(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in read_state_lines(app.revoked_path)? {
+        let parts = line.split(" ")
+        if parts.len() != 2 || !is_hex64(parts[0]) {
+            fail std.Malformed { at: 0 }
+        }
+        let expires_at = std.num.parse_i64(parts[1]) ?? 0
+        if expires_at <= 0 || "${expires_at}" != parts[1] {
+            fail std.Malformed { at: 0 }
+        }
+        if expires_at <= app.now { continue }
+        let seen = false
+        for entry in app.revoked {
+            if entry.session_id_hash == parts[0] { seen = true }
+        }
+        if !seen {
+            app.revoked.push(RevokedSession {
+                session_id_hash: parts[0].clone(),
+                expires_at: expires_at,
+            })
+        }
+    }
+}
+
+// ---------- durable audit sink ----------
+
+// Durable line: seq=<n> prev=<hash> hash=<hash> <record line>,
+// where hash = HMAC-SHA256(secret, domain + prev + seq + record).
+// Keying the chain matters: with a plain hash, anyone who can
+// rewrite the file can recompute a forged chain from genesis.
+// The app-level chain continues across restarts even though the
+// in-memory AuditLog ring (and its own chain) is per-process.
+// Boot replays and verifies every line; a tampered, reordered,
+// dropped, or torn line refuses boot instead of resetting seq.
+//
+// Truncation is the one edit a chain alone cannot see (a prefix
+// still verifies), so every append also anchors the new head in
+// <queue_path>.audit-head: append-only lines
+// "seq=<n> hash=<hash> mac=<hmac>". Boot refuses when the audit
+// file ends before the anchored head (tail truncated), when the
+// anchor is missing/empty while audit lines exist, or when the
+// anchored hash differs. An audit file ahead of the anchor is
+// the crash window between the two appends: the HMAC chain
+// proves those lines genuine, so boot re-anchors instead of
+// bricking. Rolling BOTH files back to a consistent earlier
+// state is still undetectable locally; that needs an external
+// anchor (see README Limits).
+fn audit_head_path(app: App) -> str { "${app.queue_path}.audit-head" }
+
+fn audit_chain_hash(app: App, prev: str, seq: u64, record: str) -> str {
+    blood_security.hex_encode(blood_security.hmac_sha256(
+        app.secret,
+        blood_security.bytes_of("bloodstack-reference-app/audit/v1\n${prev}\n${seq}\n${record}"),
+    ))
+}
+
+fn audit_head_line(app: App, seq: u64, hash: str) -> str {
+    let mac = blood_security.hex_encode(blood_security.hmac_sha256(
+        app.secret,
+        blood_security.bytes_of("bloodstack-reference-app/audit-head/v1\n${seq}\n${hash}"),
+    ))
+    "seq=${seq} hash=${hash} mac=${mac}"
+}
+fn load_audit_chain(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in read_state_lines(app.audit_path)? {
+        let parts = line.split(" ")
+        if parts.len() < 4
+            || !parts[0].starts_with("seq=")
+            || !parts[1].starts_with("prev=")
+            || !parts[2].starts_with("hash=") {
+            fail std.Malformed { at: 0 }
+        }
+        let seq_text = parts[0][4..parts[0].len()]
+        let seq = std.num.parse_u64(seq_text) ?? 0
+        let prev = parts[1][5..parts[1].len()]
+        let hash = parts[2][5..parts[2].len()]
+        if seq != app.audit_seq + 1 || "${seq}" != seq_text
+            || prev != app.audit_prev_hash
+            || !is_hex64(prev) || !is_hex64(hash) {
+            fail std.Malformed { at: 0 }
+        }
+        let prefix = "seq=${seq} prev=${prev} hash=${hash} "
+        if !line.starts_with(prefix) || line.len() <= prefix.len() {
+            fail std.Malformed { at: 0 }
+        }
+        let record = line[prefix.len()..line.len()]
+        let expect = audit_chain_hash(app, prev, seq, record)
+        if !blood_security.constant_time_eq_str(expect, hash) {
+            fail std.Malformed { at: 0 }
+        }
+        app.audit_seq = seq
+        app.audit_prev_hash = hash.clone()
+    }
+    // Anchor check: the audit file must reach the anchored head.
+    let anchor_seq: u64 = 0
+    let anchor_hash = audit_genesis_hash()
+    for line in read_state_lines(audit_head_path(app))? {
+        let parts = line.split(" ")
+        if parts.len() != 3
+            || !parts[0].starts_with("seq=")
+            || !parts[1].starts_with("hash=")
+            || !parts[2].starts_with("mac=") {
+            fail std.Malformed { at: 0 }
+        }
+        let seq_text = parts[0][4..parts[0].len()]
+        let seq = std.num.parse_u64(seq_text) ?? 0
+        let hash = parts[1][5..parts[1].len()]
+        if seq <= anchor_seq || "${seq}" != seq_text || !is_hex64(hash)
+            || line != audit_head_line(app, seq, hash) {
+            fail std.Malformed { at: 0 }
+        }
+        anchor_seq = seq
+        anchor_hash = hash.clone()
+    }
+    if app.audit_seq == 0 && anchor_seq == 0 { return }
+    if anchor_seq == 0 || anchor_seq > app.audit_seq {
+        // Audit lines with no anchor, or an anchor ahead of the
+        // audit file: the tail (or the whole file) was truncated.
+        fail std.Malformed { at: 0 }
+    }
+    if anchor_seq == app.audit_seq {
+        if anchor_hash != app.audit_prev_hash {
+            fail std.Malformed { at: 0 }
+        }
+        return
+    }
+    // Audit ahead of the anchor: crash between the two appends.
+    // The keyed chain already verified, so re-anchor the head.
+    append_durable(audit_head_path(app), audit_head_line(app, app.audit_seq, app.audit_prev_hash))?
+}
+
+// Record an audit event durably before the caller reports the
+// action done. Any sink failure propagates and poisons the sink
+// for this process (audit_broken): later audited actions fail
+// closed too, rather than running unaudited, until a restart
+// replays the durable chain. The in-memory ring is only a window;
+// the file is the record, and it is never reset or truncated.
+fn audit(mut app: App, kind: str, subject: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if app.audit_broken { fail std.Malformed { at: 0 } }
+    let record = match blood_security.AuditLog.record(mut app.audit, app.now.to_u64(), kind, subject, "") {
+        .Ok(line) => line,
+        .Err(_) => {
+            app.audit_broken = true
+            fail std.Malformed { at: 0 }
+        },
+    }
+    let seq = app.audit_seq + 1
+    let prev = app.audit_prev_hash.clone()
+    let hash = audit_chain_hash(app, prev, seq, record)
+    let appended = try append_durable(app.audit_path, "seq=${seq} prev=${prev} hash=${hash} ${record}")
+    match appended {
+        .Ok(_) => {},
+        .Err(e) => {
+            app.audit_broken = true
+            fail e
+        },
+    }
+    // Anchor the new head before reporting the action done; a
+    // failure here poisons the sink exactly like an audit-append
+    // failure, and the next boot re-anchors the verified chain.
+    let anchored = try append_durable(audit_head_path(app), audit_head_line(app, seq, hash))
+    match anchored {
+        .Ok(_) => {},
+        .Err(e) => {
+            app.audit_broken = true
+            fail e
+        },
+    }
+    app.audit_seq = seq
+    app.audit_prev_hash = hash
+}
+
+// ---------- outbox / idempotent jobs ----------
+
+// Deterministic idempotency key for the welcome mail: one account
+// gets one welcome mail, however many times it signs in, the
+// relay retries, the queue redelivers, or the process restarts.
+pub fn welcome_idempotency_key(email: str) -> str {
+    blood_security.sha256_hex("bloodstack-reference-app/welcome-mail/v1\n${email}")
+}
+
+fn welcome_payload(email: str) -> str {
+    "v1|${welcome_idempotency_key(email)}|${email}"
+}
+
+fn outbox_index(app: App, key: str) -> i64 {
+    let i: u64 = 0
+    loop {
+        if i >= app.outbox.len() { break }
+        if app.outbox[i].key == key { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+// Outbox file lines: "P <key> welcome-mail <email>" (pending,
+// written before dispatch), "D <key>" (dispatched to the queue),
+// "X <key>" (consumer applied the effect). Replay validates the
+// key against the recipient, so a tampered row refuses boot.
+fn load_outbox(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in read_state_lines(app.outbox_path)? {
+        let parts = line.split(" ")
+        if parts.len() == 4 && parts[0] == "P" && parts[2] == "welcome-mail" {
+            if !is_hex64(parts[1])
+                || parts[1] != welcome_idempotency_key(parts[3])
+                || outbox_index(app, parts[1]) >= 0 {
+                fail std.Malformed { at: 0 }
+            }
+            app.outbox.push(OutboxEntry {
+                key: parts[1].clone(),
+                email: parts[3].clone(),
+                dispatched: false,
+                processed: false,
+            })
+        } else if parts.len() == 2 && parts[0] == "D" {
+            let idx = outbox_index(app, parts[1])
+            // Exactly one D per row: a duplicate is tamper
+            // evidence, not a state the relay can produce.
+            if idx < 0 || app.outbox[idx.to_u64()].dispatched
+                || app.outbox[idx.to_u64()].processed {
+                fail std.Malformed { at: 0 }
+            }
+            app.outbox[idx.to_u64()].dispatched = true
+        } else if parts.len() == 2 && parts[0] == "X" {
+            if !is_hex64(parts[1]) { fail std.Malformed { at: 0 } }
+            let idx = outbox_index(app, parts[1])
+            // X without a preceding P is refused, never adopted:
+            // adopting it would let a planted processed key
+            // silently suppress a real welcome mail. The genuine
+            // consumer always has P (written at login) before X.
+            if idx < 0 || app.outbox[idx.to_u64()].processed {
+                fail std.Malformed { at: 0 }
+            }
+            app.outbox[idx.to_u64()].dispatched = true
+            app.outbox[idx.to_u64()].processed = true
+        } else {
+            fail std.Malformed { at: 0 }
+        }
+    }
+}
+
+// Hand every undispatched outbox row to the durable queue, then
+// mark it dispatched. A crash between enqueue and the D record
+// re-enqueues on the next relay; the consumer dedupes by key, so
+// the effect still happens once.
+fn relay_outbox(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let i: u64 = 0
+    loop {
+        if i >= app.outbox.len() { break }
+        if !app.outbox[i].dispatched && !app.outbox[i].processed {
+            let entry = app.outbox[i].clone()
+            let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
+            let _ = q.enqueue("welcome-mail", welcome_payload(entry.email), 3, 0)?
+            append_durable(app.outbox_path, "D ${entry.key}")?
+            app.outbox[i].dispatched = true
+        }
+        i = i + 1
+    }
+}
+
+// Transactional-outbox write for the welcome mail, called at
+// sign-in: the P record is durable before the job is dispatched,
+// and an existing row (pending, dispatched, or processed) makes
+// repeat sign-ins a no-op instead of a second mail.
+fn ensure_welcome_mail(mut app: App, email: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let key = welcome_idempotency_key(email)
+    if outbox_index(app, key) < 0 {
+        append_durable(app.outbox_path, "P ${key} welcome-mail ${email}")?
+        app.outbox.push(OutboxEntry {
+            key: key,
+            email: email.clone(),
+            dispatched: false,
+            processed: false,
+        })
+    }
+    relay_outbox(mut app)?
+}
+
+fn translator() -> bloodstack_i18n.Translator {
+    let t = bloodstack_i18n.Translator.new("en-US")
+    let _ = t.add_json("en-US", "{\"title\":\"Notes\",\"greeting\":\"Hello, {name}!\",\"sign_in\":\"Sign in\",\"add_note\":\"Add note\",\"notes\":{\"one\":\"{count} note\",\"other\":\"{count} notes\"}}")
+    let _ = t.add_json("id-ID", "{\"title\":\"Catatan\",\"greeting\":\"Halo, {name}!\",\"sign_in\":\"Masuk\",\"add_note\":\"Tambah catatan\",\"notes\":{\"other\":\"{count} catatan\"}}")
+    t
+}
+
+fn engine() -> bloodstack_template.Engine {
+    let e = bloodstack_template.Engine.new()
+    e.add("base", "<!doctype html><html lang=\"{{ locale }}\"><head><title>{% block title %}Notes{% endblock %}</title></head><body>{% block content %}{% endblock %}</body></html>")
+    e.add("home", "{% extends \"base\" %}{% block title %}{{ title }}{% endblock %}{% block content %}<h1>{{ greeting }}</h1><p>{{ count_label }}</p><ul>{% for n in notes %}<li>{{ n.title }}</li>{% endfor %}</ul>{% if signed_in %}<form method=\"post\" action=\"/notes\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf }}\"><input name=\"title\"><button>{{ add_note }}</button></form><form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf_logout }}\"><button>Sign out</button></form>{% else %}<form method=\"post\" action=\"/login\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf }}\"><input name=\"email\"><input name=\"password\" type=\"password\"><button>{{ sign_in }}</button></form>{% endif %}{% endblock %}")
+    e
+}
+
+fn respond(status: i64, body: str) -> Response {
+    Response {
+        status: status,
+        body: body.clone(),
+        headers: blood_security.security_headers(),
+        set_cookie: "",
+    }
+}
+
+fn session_of(app: App, req: Request) -> Option<bloodstack_auth.Session> {
+    // cookie_value refuses duplicate names (cookie tossing), so a
+    // planted second cookie can never shadow the genuine one.
+    let value = match bloodstack_auth.cookie_value(req.cookie_header, SESSION_COOKIE_NAME) {
+        .Ok(.Some(v)) => v,
+        _ => return .None,
+    }
+    match bloodstack_auth.verify_session(app.secret, SESSION_COOKIE_NAME, value, app.now) {
+        // A revoked id is signed-out even though its signature and
+        // expiry still verify: logout and login rotation kill the
+        // exact session they name, replay included.
+        .Ok(s) => if is_revoked(app, s.session_id) { .None } else { .Some(s) },
+        .Err(_) => .None,
+    }
+}
+
+// Anonymous sessions exist only to bind pre-login CSRF tokens
+// (S20 §2.2); they are never authenticated. Login rotates to a
+// fresh authenticated session, so the anon id dies at sign-in.
+fn is_anon(s: bloodstack_auth.Session) -> bool { s.subject == "anon" }
+
+fn authed_session(app: App, req: Request) -> Option<bloodstack_auth.Session> {
+    match session_of(app, req) {
+        .Some(s) => if is_anon(s) { .None } else { .Some(s) },
+        .None => .None,
+    }
+}
+
+// CSRF tokens are bound to (session, action[, resource]), not to
+// the session alone: a token leaked from the note form cannot log
+// the victim out, a delete token for one note cannot delete
+// another, and the pre-login token cannot create notes. The
+// binding value fed to the vendor primitive is a domain-separated
+// hash of session id + action, so tokens for different actions
+// are cryptographically unrelated. Actions: "login",
+// "notes:create", "logout", "notes:delete:<id>".
+fn csrf_binding(session_id: str, action: str) -> str {
+    blood_security.sha256_hex("bloodstack-reference-app/csrf/v1\n${session_id}\n${action}")
+}
+
+fn mint_csrf(app: App, session_id: str, action: str) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
+    bloodstack_auth.csrf_token_random(app.secret, csrf_binding(session_id, action), app.now, 3600)?
+}
+
+fn csrf_ok(app: App, session_id: str, action: str, token: str) -> bool {
+    bloodstack_auth.verify_csrf(app.secret, csrf_binding(session_id, action), token, app.now)
+}
+
+// Entropy is OS randomness (create_session_random /
+// csrf_token_random). An OS failure propagates as std.os.Errno:
+// no page, session, or CSRF token is issued on weak entropy, and
+// a minting error is a 500, never an empty token in a form.
+fn render_home(mut app: App, req: Request) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+    let t = translator()
+    let available = Vec.new<str>()
+    available.push("en-US")
+    available.push("id-ID")
+    let locale = bloodstack_i18n.negotiate_accept_language(req.locale, available, "en-US")
+    let existing = session_of(app, req)
+    let anon_cookie = match existing {
+        .Some(_) => "",
+        .None => match bloodstack_auth.create_session_random(app.secret, SESSION_COOKIE_NAME, "anon", "", app.now, 3600)? {
+            .Ok(v) => match bloodstack_auth.session_cookie_header(SESSION_COOKIE_NAME, v, 3600) {
+                .Ok(h) => h,
+                .Err(msg) => return respond(500, "session error: ${msg}"),
+            },
+            .Err(msg) => return respond(500, "session error: ${msg}"),
+        },
+    }
+    let session: Option<bloodstack_auth.Session> = match existing {
+        .Some(s) => .Some(s),
+        .None => session_of(app, request("GET", "/", req.locale, anon_cookie.split(";")[0].clone())),
+    }
+    let authed = authed_session(app, req)
+    let name = match authed { .Some(s) => s.subject.clone(), .None => "guest" }
+    let p = bloodstack_i18n.params()
+    p.insert("name", name)
+    // Ownership: a caller only ever sees their own notes. Guests
+    // see none; another owner's notes are never listed or counted.
+    let viewer = match authed { .Some(s) => s.subject.clone(), .None => "" }
+    let items = Vec.new<bloodstack_template.Value>()
+    for n in app.notes {
+        if !viewer.is_empty() && n.owner == viewer {
+            let m = Map.new<str, bloodstack_template.Value>()
+            m.insert("title", bloodstack_template.text(n.title))
+            items.push(.Map(m))
+        }
+    }
+    // Primary form token: login for guests, note creation when
+    // signed in. Logout gets its own separately bound token.
+    let primary_action = if authed is .Some(_) { "notes:create" } else { "login" }
+    let csrf = match session {
+        .Some(s) => match mint_csrf(app, s.session_id, primary_action)? {
+            .Ok(v) => v,
+            .Err(msg) => return respond(500, "csrf error: ${msg}"),
+        },
+        .None => return respond(500, "session error: no session"),
+    }
+    let csrf_logout = match authed {
+        .Some(s) => match mint_csrf(app, s.session_id, "logout")? {
+            .Ok(v) => v,
+            .Err(msg) => return respond(500, "csrf error: ${msg}"),
+        },
+        .None => "",
+    }
+    let c = bloodstack_template.ctx()
+    c.insert("locale", bloodstack_template.text(locale))
+    c.insert("title", bloodstack_template.text(t.translate(locale, "title")))
+    c.insert("greeting", bloodstack_template.text(t.tr(locale, "greeting", p)))
+    c.insert("count_label", bloodstack_template.text(t.plural(locale, "notes", items.len().to_i64(), bloodstack_i18n.params())))
+    c.insert("notes", bloodstack_template.list(items))
+    c.insert("signed_in", bloodstack_template.boolean(authed is .Some(_)))
+    c.insert("csrf", bloodstack_template.text(csrf))
+    c.insert("csrf_logout", bloodstack_template.text(csrf_logout))
+    c.insert("add_note", bloodstack_template.text(t.translate(locale, "add_note")))
+    c.insert("sign_in", bloodstack_template.text(t.translate(locale, "sign_in")))
+    let r = match engine().render("home", c) {
+        .Ok(html) => respond(200, html),
+        .Err(msg) => respond(500, "render error: ${msg}"),
+    }
+    if !anon_cookie.is_empty() { r.set_cookie = anon_cookie }
+    r
+}
+
+fn login_bucket(email: str) -> str {
+    let hash = blood_security.sha256_hex(email)
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let b = hash.byte(i)
+        let digit: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() } else { (b - 87).to_u64() }
+        value = value * 16 + digit
+        i = i + 1
+    }
+    "b${value % 1024}"
+}
+
+fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    // Pre-login CSRF: token bound to the anonymous session and
+    // the login action (S20 §2.2). A signed-in home page renders
+    // no login token, so switching accounts means logging out
+    // first (which also revokes the planted/old session).
+    let pre = match session_of(app, req) {
+        .Some(s) => s,
+        .None => return respond(403, "csrf check failed"),
+    }
+    if !csrf_ok(app, pre.session_id, "login", form_get(req, "csrf")) {
+        return respond(403, "csrf check failed")
+    }
+    let email = form_get(req, "email")
+    let password = form_get(req, "password")
+    // Per-account rate limit (S20 §2.4) in a fixed set of 1024
+    // hash buckets. Keying the map by account and clearing the
+    // WHOLE map at 1024 entries let flooding distinct accounts
+    // reset an exhausted victim limiter and resume brute force.
+    // Buckets are never cleared or evicted: memory stays bounded
+    // and a victim bucket cannot be reset. The trade is
+    // collision sharing -- accounts in one bucket share an
+    // allowance (a denial-of-service nuisance, never a
+    // brute-force bypass). GLUE-GAP: transport-free Request
+    // carries no client IP, so there is no IP+account key as a
+    // deployment would use.
+    let bucket = login_bucket(email)
+    let limiter = match app.login_limiters.lookup(bucket) {
+        .Some(existing) => existing,
+        .None => match blood_security.RateLimiter.new(5.0, 0.1, app.now.to_u64() * 1000) {
+            .Ok(fresh) => fresh,
+            // Fail closed: no limiter, no login attempt.
+            .Err(_) => return respond(429, "too many attempts"),
+        },
+    }
+    let allowed = blood_security.RateLimiter.allow(mut limiter, app.now.to_u64() * 1000)
+    app.login_limiters.insert(bucket, limiter)
+    if !allowed {
+        audit(mut app, "login_rate_limited", email)?
+        return respond(429, "too many attempts")
+    }
+    // Oversized credentials are refused uniformly for known and
+    // unknown accounts before any Argon2 work, so a huge password
+    // cannot amplify hash cost and the refusal itself (same 401,
+    // same body, same audit event) does not enumerate accounts.
+    if email.len() > 254 || password.len() > 1024 {
+        audit(mut app, "login_failed", email)?
+        return respond(401, "invalid credentials")
+    }
+    let found: Option<User> = .None
+    for u in app.users {
+        if u.email == email { found = .Some(u.clone()) }
+    }
+    // Dummy verify for unknown accounts: same response and same
+    // password-hash cost either way (S20 §2.5, anti-enumeration).
+    let hash = match found { .Some(u) => u.password_hash.clone(), .None => dummy_password_hash() }
+    let password_ok = blood_security.verify_password(password, hash)
+    let user = match found {
+        .Some(u) => u,
+        .None => {
+            audit(mut app, "login_failed", email)?
+            return respond(401, "invalid credentials")
+        },
+    }
+    if !password_ok {
+        audit(mut app, "login_failed", email)?
+        return respond(401, "invalid credentials")
+    }
+    // Mint the authenticated session from OS randomness, kill the
+    // anonymous session it replaces (replay of the pre-login
+    // cookie + CSRF token then fails), write the welcome-mail
+    // outbox row, and audit -- all before the cookie is issued.
+    // Any durable step failing means no session is handed out.
+    let value = match bloodstack_auth.create_session_random(app.secret, SESSION_COOKIE_NAME, user.email, "name=${user.name}", app.now, 3600)? {
+        .Ok(v) => v,
+        .Err(msg) => return respond(500, "session error: ${msg}"),
+    }
+    if !revoke_session(mut app, pre.session_id, pre.expires_at)? {
+        return respond(503, "session revocation unavailable")
+    }
+    ensure_welcome_mail(mut app, user.email)?
+    audit(mut app, "login_success", user.email)?
+    let r = respond(303, "signed in")
+    r.headers.insert("Location", "/")
+    r.set_cookie = match bloodstack_auth.session_cookie_header(SESSION_COOKIE_NAME, value, 3600) {
+        .Ok(v) => v,
+        .Err(msg) => return respond(500, "session error: ${msg}"),
+    }
+    r
+}
+
+fn create_note(mut app: App, req: Request) -> Response {
+    let session = match authed_session(app, req) {
+        .Some(s) => s,
+        .None => return respond(401, "sign in required"),
+    }
+    if !csrf_ok(app, session.session_id, "notes:create", form_get(req, "csrf")) {
+        return respond(403, "csrf check failed")
+    }
+    let title = form_get(req, "title")
+    if title.is_empty() { return respond(422, "title is required") }
+    let id = app.next_note_id
+    app.next_note_id = id + 1
+    app.notes.push(Note { id: id, owner: session.subject.clone(), title: title.clone() })
+    let built = bloodstack_orm.insert_into("notes")
+        .set("id", bloodstack_orm.int(id))
+        .set("owner", bloodstack_orm.text(session.subject))
+        .set("title", bloodstack_orm.text(title))
+        .build()
+    app.last_sql = match built {
+        .Ok(q) => q.debug(),
+        .Err(msg) => "sql error: ${msg}",
+    }
+    let r = respond(303, "note added")
+    r.headers.insert("Location", "/")
+    r
+}
+
+// Ownership lookup: the id alone never grants access. A note that
+// belongs to someone else is indistinguishable from a missing one
+// (uniform 404, no existence oracle for id enumeration).
+fn owned_note(app: App, owner: str, id: i64) -> Option<Note> {
+    for n in app.notes {
+        if n.id == id && n.owner == owner { return .Some(n.clone()) }
+    }
+    .None
+}
+
+// Canonical note ids only: decimal, no sign, no leading zero, no
+// whitespace/encoding tricks, bounded length. Anything else is
+// 0, which never matches a real note (ids start at 1) -- so
+// /notes/01, /notes/+1, /notes/%31, and overflow strings are
+// plain 404s instead of alternate spellings of a real id.
+fn parse_canonical_id(text: str) -> i64 {
+    if text.is_empty() || text.len() > 18 || text.byte(0) == 48 {
+        return 0
+    }
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return 0 }
+        i = i + 1
+    }
+    let id = std.num.parse_i64(text) ?? 0
+    if id <= 0 { 0 } else { id }
+}
+
+fn note_id_of(path: str) -> i64 {
+    // Exact "/notes/<id>" only; "/notes/<id>/delete" is not a
+    // detail route and parses to 0 here.
+    parse_canonical_id(path[7..path.len()])
+}
+
+fn delete_id_of(path: str) -> i64 {
+    // Exact "/notes/<id>/delete" only.
+    if !path.ends_with("/delete") { return 0 }
+    parse_canonical_id(path[7..path.len() - 7])
+}
+
+fn show_note(mut app: App, req: Request) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+    let session = match authed_session(app, req) {
+        .Some(s) => s,
+        .None => return respond(401, "sign in required"),
+    }
+    let note = match owned_note(app, session.subject, note_id_of(req.path)) {
+        .Some(n) => n,
+        .None => return respond(404, "not found"),
+    }
+    // The delete form carries a token bound to this note id.
+    let csrf = match mint_csrf(app, session.session_id, "notes:delete:${note.id}")? {
+        .Ok(v) => v,
+        .Err(msg) => return respond(500, "csrf error: ${msg}"),
+    }
+    let e = bloodstack_template.Engine.new()
+    e.add("note", "<!doctype html><html><body><h1>{{ title }}</h1><form method=\"post\" action=\"/notes/{{ id }}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{{ csrf }}\"><button>Delete</button></form></body></html>")
+    let c = bloodstack_template.ctx()
+    c.insert("title", bloodstack_template.text(note.title))
+    c.insert("id", bloodstack_template.text("${note.id}"))
+    c.insert("csrf", bloodstack_template.text(csrf))
+    match e.render("note", c) {
+        .Ok(html) => respond(200, html),
+        .Err(msg) => respond(500, "render error: ${msg}"),
+    }
+}
+
+fn delete_note(mut app: App, req: Request) -> Response {
+    let session = match authed_session(app, req) {
+        .Some(s) => s,
+        .None => return respond(401, "sign in required"),
+    }
+    let id = delete_id_of(req.path)
+    if id == 0 { return respond(404, "not found") }
+    if !csrf_ok(app, session.session_id, "notes:delete:${id}", form_get(req, "csrf")) {
+        return respond(403, "csrf check failed")
+    }
+    match owned_note(app, session.subject, id) {
+        .Some(_) => {},
+        .None => return respond(404, "not found"),
+    }
+    let kept = Vec.new<Note>()
+    for n in app.notes {
+        if n.id != id { kept.push(n.clone()) }
+    }
+    app.notes = kept
+    let r = respond(303, "note deleted")
+    r.headers.insert("Location", "/")
+    r
+}
+
+fn logout(mut app: App, req: Request) -> Response needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let session = match authed_session(app, req) {
+        .Some(s) => s,
+        .None => return respond(401, "sign in required"),
+    }
+    if !csrf_ok(app, session.session_id, "logout", form_get(req, "csrf")) {
+        return respond(403, "csrf check failed")
+    }
+    // Server-side revocation first, durably: the exact session id
+    // is denylisted until its own expiry, so replaying the cookie
+    // after logout is signed-out, across restarts too. At the
+    // revocation cap this fails closed (503, cookie not cleared)
+    // instead of pretending the session died.
+    if !revoke_session(mut app, session.session_id, session.expires_at)? {
+        return respond(503, "session revocation unavailable")
+    }
+    audit(mut app, "logout", session.subject)?
+    let r = respond(303, "signed out")
+    r.headers.insert("Location", "/")
+    r.set_cookie = match bloodstack_auth.clear_session_cookie_header(SESSION_COOKIE_NAME) {
+        .Ok(v) => v,
+        .Err(msg) => return respond(500, "session error: ${msg}"),
+    }
+    r
+}
+
+pub fn handle(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let span = app.tracer.start_root("${req.method} ${req.path}", bloodstack_otel.kind_server(), 1700000000000000000)
+    span.set_str("http.request.method", req.method)
+    let r = if req.method == "GET" && req.path == "/healthz" {
+        respond(200, "ok")
+    } else if req.method == "GET" && req.path == "/" {
+        render_home(mut app, req)?
+    } else if req.method == "POST" && req.path == "/login" {
+        login(mut app, req)?
+    } else if req.method == "POST" && req.path == "/logout" {
+        logout(mut app, req)?
+    } else if req.method == "POST" && req.path == "/notes" {
+        create_note(mut app, req)
+    } else if req.method == "GET" && req.path.starts_with("/notes/") {
+        show_note(mut app, req)?
+    } else if req.method == "POST" && req.path.starts_with("/notes/") && req.path.ends_with("/delete") {
+        delete_note(mut app, req)
+    } else {
+        respond(404, "not found")
+    }
+    span.set_int("http.response.status_code", r.status)
+    let _ = app.tracer.finish(span, 1700000001000000000)
+    r
+}
+
+// Worker step: relay any undispatched outbox rows, then drain due
+// jobs. Returns how many jobs were completed (acked), including
+// duplicate deliveries suppressed by idempotency key.
+//
+// Idempotent consumer: a welcome-mail payload is
+// "v1|<idempotency-key>|<email>" and the key must recompute from
+// the recipient, who must be a known account. The processed-key
+// record is durable before the mail effect and before the ack, so
+// at-least-once redelivery (crash before ack, relay retry, manual
+// re-enqueue, restart) never sends a second welcome mail. The
+// key is also the value a real mail provider would receive as its
+// idempotency key. Malformed, unknown-kind, or unknown-recipient
+// jobs are failed (retry, then dead-letter), never acked as done.
+pub fn drain_jobs(mut app: App, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    relay_outbox(mut app)?
+    let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
+    let done: u64 = 0
+    loop {
+        let job = match q.dequeue(now_ms)? {
+            .Some(j) => j,
+            .None => break,
+        }
+        let parts = job.payload.split("|")
+        let known_recipient = false
+        if parts.len() == 3 {
+            for u in app.users {
+                if u.email == parts[2] { known_recipient = true }
+            }
+        }
+        // A genuine job always has an outbox row: login writes P
+        // durably before dispatch. A well-formed job with no row
+        // is foreign/forged and is dead-lettered, never adopted
+        // into a mail no login requested.
+        let row_idx = if parts.len() == 3 { outbox_index(app, parts[1]) } else { -1 }
+        let valid = job.kind == "welcome-mail"
+            && parts.len() == 3
+            && parts[0] == "v1"
+            && known_recipient
+            && parts[1] == welcome_idempotency_key(parts[2])
+            && row_idx >= 0
+        if !valid {
+            let _ = q.fail(job.id, now_ms, "invalid welcome-mail job")?
+            continue
+        }
+        let key = parts[1].clone()
+        let email = parts[2].clone()
+        let idx = row_idx
+        if app.outbox[idx.to_u64()].processed {
+            // Duplicate delivery: effect already applied once.
+            let _ = q.ack(job.id)?
+            done = done + 1
+            continue
+        }
+        append_durable(app.outbox_path, "X ${key}")?
+        let entry_idx = outbox_index(app, key).to_u64()
+        app.outbox[entry_idx].dispatched = true
+        app.outbox[entry_idx].processed = true
+        app.mail_log.push("mail to=${email} subject=Welcome")
+        let _ = q.ack(job.id)?
+        done = done + 1
+    }
+    done
+}
+
+pub fn traces_json(mut app: App) -> str {
+    app.tracer.export_json()
+}
+
+pub fn notes_select_sql(owner: str) -> str {
+    // Owner-scoped select: callers pass the session subject, never
+    // a client-supplied owner value.
+    let built = bloodstack_orm.select("notes")
+        .where_eq("owner", bloodstack_orm.text(owner))
+        .build()
+    match built {
+        .Ok(q) => q.debug(),
+        .Err(msg) => "sql error: ${msg}",
+    }
+}

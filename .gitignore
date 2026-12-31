@@ -1,0 +1,5 @@
+*.wal
+*.wal.audit
+*.wal.revoked
+*.wal.outbox
+package.lock
