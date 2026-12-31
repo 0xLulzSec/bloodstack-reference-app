@@ -341,7 +341,7 @@ pub fn b64_encode(bs: Vec<u8>) -> str {
         if has2 { buf.push_byte(B64_STD.byte(b2 & 63)) }
         i = i + 3
     }
-    buf.to_str() ?? ""
+    str_from_valid_bytes(buf)
 }
 
 fn b64_std_val(b: u8) -> i64 {
@@ -648,7 +648,15 @@ pub fn dummy_encoded_hash() -> str {
 // over-cap password outright; nothing is truncated into a match).
 priv fn dummy_kdf_work(password: str) {
     let capped = if password.len() > MAX_PASSWORD_BYTES {
-        password[0..MAX_PASSWORD_BYTES].clone()
+        // Back off to a UTF-8 boundary: slicing at exactly
+        // MAX_PASSWORD_BYTES could split a multi-byte character
+        // in a hostile over-cap password and panic.
+        let n = MAX_PASSWORD_BYTES
+        loop {
+            if n == 0 || password.byte(n) < 128 || password.byte(n) > 191 { break }
+            n = n - 1
+        }
+        password[0..n].clone()
     } else if password.is_empty() {
         "dummy-password".clone()
     } else {

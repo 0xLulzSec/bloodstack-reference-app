@@ -257,8 +257,12 @@ fn parse_url(s: str) -> Vec<str> {
             return empty
         }
         if b == 37 {
+            // Byte-wise hex check: slicing the next two bytes
+            // could split a multi-byte character after "%".
             if i + 2 >= s.len() { return empty }
-            if parse_hex_group(s[i + 1..i + 3]) < 0 { return empty }
+            if hex_val(s.byte(i + 1)) < 0 || hex_val(s.byte(i + 2)) < 0 {
+                return empty
+            }
             i = i + 2
         }
         i = i + 1
@@ -461,8 +465,8 @@ pub fn safe_redirect_path(s: str) -> bool {
         }
         if b == 37 {
             if i + 2 >= s.len() { return false }
-            let hi = parse_hex_group(s[i + 1..i + 2])
-            let lo = parse_hex_group(s[i + 2..i + 3])
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
             if hi < 0 || lo < 0 { return false }
             let decoded = hi * 16 + lo
             if decoded == 46 || decoded == 47 || decoded == 92
@@ -542,6 +546,10 @@ pub fn valid_password(s: str) -> bool {
 
 // ---------- output encoding ----------
 
+// Escape for HTML text content and for double/single-quoted
+// attribute values. NOT sufficient for an unquoted attribute
+// value, where space, "=", "/", and backtick also delimit --
+// use html_escape_attr_unquoted there (or quote the attribute).
 pub fn html_escape(s: str) -> str {
     let out = "".clone()
     let i: u64 = 0
@@ -550,6 +558,44 @@ pub fn html_escape(s: str) -> str {
         if i >= s.len() { break }
         let b = s.byte(i)
         let rep = if b == 38 { "&amp;" } else if b == 60 { "&lt;" } else if b == 62 { "&gt;" } else if b == 34 { "&quot;" } else if b == 39 { "&#39;" } else { "" }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+// Escape for an UNQUOTED attribute value (<a href=VALUE>): in
+// addition to the html_escape set, space, tab, LF, FF, CR, "=",
+// "/", and backtick are entity-encoded, so the value cannot
+// break out into a new attribute (x onmouseover=...) or close
+// the tag. Quoting the attribute and using html_escape is still
+// preferred; this exists for templates that cannot quote.
+pub fn html_escape_attr_unquoted(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let rep = if b == 38 { "&amp;" }
+            else if b == 60 { "&lt;" }
+            else if b == 62 { "&gt;" }
+            else if b == 34 { "&quot;" }
+            else if b == 39 { "&#39;" }
+            else if b == 32 { "&#32;" }
+            else if b == 9 { "&#9;" }
+            else if b == 10 { "&#10;" }
+            else if b == 12 { "&#12;" }
+            else if b == 13 { "&#13;" }
+            else if b == 61 { "&#61;" }
+            else if b == 47 { "&#47;" }
+            else if b == 96 { "&#96;" }
+            else { "" }
         if !rep.is_empty() {
             out.push(s[start..i])
             out.push(rep)
@@ -1043,7 +1089,8 @@ pub fn redact_secrets(s: str) -> str {
                         }
                         if j < s.len() && (s.byte(j) == 34 || s.byte(j) == 39) {
                             let value_quote = s.byte(j)
-                            buf.push_str(s[i..j + 1])
+                            buf.push_str(s[i..j])
+                            buf.push_byte(value_quote)
                             buf.push_str("[REDACTED]")
                             j = j + 1
                             loop {
@@ -1169,7 +1216,7 @@ pub fn redact_secrets(s: str) -> str {
         buf.push_byte(s.byte(i))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    str_from_valid_bytes(buf)
 }
 
 // Truncate to at most max_bytes of input (never splitting a

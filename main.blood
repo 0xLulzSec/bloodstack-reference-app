@@ -1,13 +1,70 @@
 namespace bloodstack_reference_app
 
-// Demo run: render, sign in, add a note with the CSRF token from
-// the rendered form, drain the welcome-mail job, print traces.
+// Operator-configured demo run: render, sign in, add a note
+// with the CSRF token from the rendered form, drain the
+// welcome-mail job, print traces. There is NO transport and
+// NO default credential: every value comes from the
+// environment and the run refuses to start without them
+// (fail closed), so copying this entry point into a
+// deployment cannot ship a known secret, a known password,
+// a fixed clock, or a predictable /tmp state path.
+//
+// Required environment:
+//   BLOODSTACK_REFERENCE_APP_SECRET     >= 32 bytes, generated
+//                                       by the operator; the old
+//                                       public demo/test secrets
+//                                       are refused at boot
+//   BLOODSTACK_REFERENCE_APP_EMAIL      account email (canonical)
+//   BLOODSTACK_REFERENCE_APP_PASSWORD   >= 16 bytes, not the
+//                                       public demo password;
+//                                       hashed with Argon2id at
+//                                       startup, never stored
+//   BLOODSTACK_REFERENCE_APP_QUEUE_PATH absolute path in an
+//                                       operator-owned directory
+//                                       (not /tmp)
 // Run with: blood run
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
-    let secret = blood_security.bytes_of("reference-app-demo-secret-0123456789")
-    let app = App.new(secret, "/tmp/bloodstack-reference-app.wal", 1893456000)?
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let secret_text = match std.sys.Env.var("BLOODSTACK_REFERENCE_APP_SECRET") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let email = match std.sys.Env.var("BLOODSTACK_REFERENCE_APP_EMAIL") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let password = match std.sys.Env.var("BLOODSTACK_REFERENCE_APP_PASSWORD") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let queue_path = match std.sys.Env.var("BLOODSTACK_REFERENCE_APP_QUEUE_PATH") {
+        .Some(v) => v,
+        .None => "",
+    }
+    if secret_text.len() < 32
+        || email.is_empty()
+        || password.len() < 16
+        || password == "correct horse battery staple"
+        || !queue_path.starts_with("/")
+        || queue_path.starts_with("/tmp/") {
+        std.sys.Stdio.write_out(
+            "refusing to start: set BLOODSTACK_REFERENCE_APP_SECRET (>=32 bytes), BLOODSTACK_REFERENCE_APP_EMAIL, BLOODSTACK_REFERENCE_APP_PASSWORD (>=16 bytes, not the public demo password), and BLOODSTACK_REFERENCE_APP_QUEUE_PATH (absolute, not /tmp)\n")?
+        fail std.Malformed { at: 0 }
+    }
+    let now = wall_now_secs()
+    if now <= 0 {
+        std.sys.Stdio.write_out("refusing to start: wall clock unavailable\n")?
+        fail std.Malformed { at: 0 }
+    }
+    let users = Vec.new<User>()
+    users.push(User {
+        email: email.clone(),
+        name: "Operator",
+        password_hash: blood_security.hash_password_argon2id(password)?,
+    })
+    let app = App.new(
+        blood_security.bytes_of(secret_text), queue_path, now, users)?
 
-    let home = handle(mut app, request("GET", "/", "id-ID", ""))?
+    let home = handle_at(mut app, request("GET", "/", "id-ID", ""), wall_now_secs())?
     std.sys.Stdio.write_out("GET / -> ${home.status}\n${home.body}\n\n")?
 
     let anon_cookie = home.set_cookie.split(";")[0].clone()
@@ -21,13 +78,13 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sy
     login_req.host = "notes.example.com"
     login_req.sec_fetch_site = "same-origin"
     login_req.form.insert("csrf", login_csrf)
-    login_req.form.insert("email", "ana@example.com")
-    login_req.form.insert("password", "correct horse battery staple")
-    let login = handle(mut app, login_req)?
-    std.sys.Stdio.write_out("POST /login -> ${login.status}\nSet-Cookie: ${login.set_cookie}\n\n")?
+    login_req.form.insert("email", email.clone())
+    login_req.form.insert("password", password.clone())
+    let login = handle_at(mut app, login_req, wall_now_secs())?
+    std.sys.Stdio.write_out("POST /login -> ${login.status}\n")?
     let cookie = login.set_cookie.split(";")[0].clone()
 
-    let signed_home = handle(mut app, request("GET", "/", "en-US", cookie))?
+    let signed_home = handle_at(mut app, request("GET", "/", "en-US", cookie), wall_now_secs())?
     let marker = "name=\"csrf\" value=\""
     let parts = signed_home.body.split(marker)
     let csrf = if parts.len() > 1 { parts[1].split("\"")[0].clone() } else { "" }
@@ -38,11 +95,23 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sy
     note_req.sec_fetch_site = "same-origin"
     note_req.form.insert("csrf", csrf)
     note_req.form.insert("title", "Ship the reference app")
-    let note = handle(mut app, note_req)?
-    std.sys.Stdio.write_out("POST /notes -> ${note.status}\nsql: ${app.last_sql}\nselect: ${notes_select_sql("ana@example.com")}\n\n")?
+    let note = handle_at(mut app, note_req, wall_now_secs())?
+    std.sys.Stdio.write_out("POST /notes -> ${note.status}\nsql: ${app.last_sql}\nselect: ${notes_select_sql(email)}\n\n")?
 
-    let processed = drain_jobs(mut app, 0)?
+    let processed = drain_jobs(mut app, wall_now_ms())?
     std.sys.Stdio.write_out("jobs processed=${processed}\n")?
     for line in app.mail_log { std.sys.Stdio.write_out("${line}\n")? }
     std.sys.Stdio.write_out("\ntraces: ${traces_json(mut app)}\n")?
+}
+
+fn wall_now_secs() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    ns / 1000000000
+}
+
+fn wall_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1000000).to_u64()
 }

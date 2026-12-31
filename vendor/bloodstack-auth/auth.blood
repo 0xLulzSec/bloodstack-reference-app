@@ -56,7 +56,11 @@ pub fn b64url_encode(bs: Vec<u8>) -> str {
         if has2 { buf.push_byte(B64URL.byte(b2 & 63)) }
         i = i + 3
     }
-    buf.to_str() ?? ""
+    // Buffer holds only ASCII or bytes copied from a valid str,
+    // so it is valid UTF-8 by construction; Err is unreachable
+    // and still fails closed to empty rather than partial text.
+    let buf_r = try buf.to_str()
+    match buf_r { .Ok(v) => v, .Err(_) => "" }
 }
 
 priv fn b64_val(b: u8) -> i64 {
@@ -120,7 +124,11 @@ priv fn encode_with(s: str, space_plus: bool) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Buffer holds only ASCII or bytes copied from a valid str,
+    // so it is valid UTF-8 by construction; Err is unreachable
+    // and still fails closed to empty rather than partial text.
+    let buf_r = try buf.to_str()
+    match buf_r { .Ok(v) => v, .Err(_) => "" }
 }
 
 // Percent-encoding for query values: only unreserved bytes pass
@@ -186,7 +194,11 @@ pub fn json_escape(s: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Buffer holds only ASCII or bytes copied from a valid str,
+    // so it is valid UTF-8 by construction; Err is unreachable
+    // and still fails closed to empty rather than partial text.
+    let buf_r = try buf.to_str()
+    match buf_r { .Ok(v) => v, .Err(_) => "" }
 }
 
 // ---------- shared validation ----------
@@ -204,6 +216,45 @@ priv fn has_control(s: str) -> bool {
 
 priv fn has_space_or_control(s: str) -> bool {
     s.contains(" ") || has_control(s)
+}
+
+// Expanded groups of an IPv6 literal, including an embedded
+// canonical IPv4 tail (::ffff:1.2.3.4). Empty means malformed:
+// wrong group count, double "::", a stray colon, a non-hex or
+// overlong group, or a non-canonical embedded quad. Judging the
+// expanded form is what keeps [1:2] and [1::2::3] out.
+priv fn ipv6_groups_of(inner_in: str) -> Vec<u64> {
+    let inner = std.text.ascii_lower_str(inner_in)
+    if !inner.contains(".") { return parse_ipv6_groups(inner) }
+    let empty = Vec.new<u64>()
+    let last_colon: i64 = -1
+    let i: u64 = 0
+    loop {
+        if i >= inner.len() { break }
+        if inner.byte(i) == 58 { last_colon = i.to_i64() }
+        i = i + 1
+    }
+    if last_colon < 0 { return empty }
+    let lc = last_colon.to_u64()
+    let quad = inner[lc + 1..inner.len()].clone()
+    let parts = quad.split(".")
+    if parts.len() != 4 { return empty }
+    let octets = Vec.new<u64>()
+    for part in parts {
+        if part.is_empty() || part.len() > 3
+            || (part.len() > 1 && part.starts_with("0")) {
+            return empty
+        }
+        let v = std.num.parse_u64(part) ?? 256
+        if v > 255 || "${v}" != part { return empty }
+        octets.push(v)
+    }
+    let prefix = inner[0..lc].clone()
+    let groups = parse_ipv6_groups("${prefix}:0:0")
+    if groups.len() != 8 { return empty }
+    groups[6] = octets[0] * 256 + octets[1]
+    groups[7] = octets[2] * 256 + octets[3]
+    groups
 }
 
 // Returns "" when valid, else a reason. Only https is accepted,
@@ -236,20 +287,14 @@ priv fn secure_url_error(url: str, allow_query: bool) -> str {
         let close = (try authority.find("]")).ok()
         if close is .None { return "url host is malformed" }
         let ci = close ?? 0
-        host = authority[0..ci + 1].clone()
-        // Bracketed host must be an IPv6 literal: hex digits,
-        // colons, and dots only, with at least one colon. Zone
-        // ids and embedded names are refused.
+        host = authority[0..ci].clone()
+        host.push("]")
+        // Bracketed host must be a well-formed IPv6 literal,
+        // judged on its expanded groups. Zone ids and embedded
+        // names are refused.
         let inner = authority[1..ci].clone()
-        if !inner.contains(":") { return "url host is malformed" }
-        let bi: u64 = 0
-        loop {
-            if bi >= inner.len() { break }
-            let bb = inner.byte(bi)
-            let ok = (bb >= 48 && bb <= 57) || (bb >= 65 && bb <= 70)
-                || (bb >= 97 && bb <= 102) || bb == 58 || bb == 46
-            if !ok { return "url host is malformed" }
-            bi = bi + 1
+        if ipv6_groups_of(inner).len() != 8 {
+            return "url host is malformed"
         }
         let tail = authority[ci + 1..authority.len()]
         if !tail.is_empty() {
@@ -280,6 +325,16 @@ priv fn secure_url_error(url: str, allow_query: bool) -> str {
         }
         if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
             return "url host is malformed"
+        }
+        // DNS label rules: total length, per-label length, and
+        // no hyphen at a label edge. A fetcher resolving a
+        // different name than the one validated is a differential.
+        if host.len() > 253 { return "url host is malformed" }
+        for label in host.split(".") {
+            if label.is_empty() || label.len() > 63
+                || label.starts_with("-") || label.ends_with("-") {
+                return "url host is malformed"
+            }
         }
         // Non-canonical numeric hosts (single integer, hex, short
         // or leading-zero dotted forms) are read as IP addresses
@@ -312,6 +367,7 @@ priv fn secure_url_error(url: str, allow_query: bool) -> str {
         let lower = std.text.ascii_lower_str(host)
         let loopback = lower == "localhost" || lower.ends_with(".localhost")
             || lower == "127.0.0.1" || lower == "[::1]"
+            || lower == "[0::1]" || lower == "[0:0:0:0:0:0:0:1]"
         if !loopback { return "http is allowed on loopback hosts only" }
     }
     ""
@@ -388,16 +444,10 @@ priv fn json_object_error(json: str, cap: u64) -> str {
     let d = match doc { .Some(v) => v, .None => return "json is malformed" }
     if !(d.root().kind() is .Object) { return "json root must be an object" }
     let keys = json_keys(json)
-    let i: u64 = 0
-    loop {
-        if i >= keys.len() { break }
-        let j = i + 1
-        loop {
-            if j >= keys.len() { break }
-            if keys[i] == keys[j] { return "json has a duplicate key" }
-            j = j + 1
-        }
-        i = i + 1
+    let seen = Map.new<str, bool>()
+    for key in keys {
+        if seen.contains(key) { return "json has a duplicate key" }
+        seen.insert(key.clone(), true)
     }
     ""
 }
@@ -832,7 +882,7 @@ priv fn parse_params(query: str) -> Result<Map<str, str>, str> {
 pub fn parse_callback(query_or_url: str, pending: PendingAuth, now: i64) -> Result<Callback, str> {
     let e = now_error(now)
     if !e.is_empty() { return .Err(e) }
-    if pending.expires_at <= 0 || now > pending.expires_at {
+    if pending.expires_at <= 0 || now >= pending.expires_at {
         return .Err("authorization request has expired")
     }
     if !token_charset_ok(pending.state, 32, 171) {
@@ -901,8 +951,19 @@ pub fn parse_callback_url(url: str, pending: PendingAuth, now: i64) -> Result<Ca
         return .Err("callback url does not match the pending redirect uri")
     }
     let rest = url[pending.redirect_uri.len()..url.len()].clone()
-    if !rest.is_empty() && !rest.starts_with("?") && !rest.starts_with("#") {
+    // A redirect_uri that already carries a query gets its
+    // callback parameters appended with "&", not "?".
+    let query_join = if pending.redirect_uri.contains("?") { "&" } else { "?" }
+    if !rest.is_empty() && !rest.starts_with(query_join)
+        && !rest.starts_with("#") {
         return .Err("callback url does not match the pending redirect uri")
+    }
+    if rest.starts_with("&") {
+        // parse_callback reads after the first "?", which here is
+        // the redirect_uri's own query; the appended parameters
+        // follow it in the same query string, so parsing the
+        // whole URL still sees code/state exactly once (a
+        // duplicate in either half is refused by parse_params).
     }
     parse_callback(url, pending, now)
 }
@@ -1004,6 +1065,13 @@ pub fn refresh_request(c: Client, refresh_token: str, scope: str) -> Result<Http
 pub fn revoke_request(revocation_endpoint: str, c: Client, token: str, token_type_hint: str) -> Result<HttpRequest, str> {
     let e = secure_url_error(revocation_endpoint, false)
     if !e.is_empty() { return .Err("revocation_endpoint: ${e}") }
+    e = public_discovery_host_error(revocation_endpoint)
+    if !e.is_empty() { return .Err("revocation_endpoint: ${e}") }
+    // The client secret travels to this endpoint: it must be on
+    // the issuer's host, not merely some public host.
+    if discovery_host(revocation_endpoint) != discovery_host(c.issuer) {
+        return .Err("revocation_endpoint host does not match the issuer host")
+    }
     e = client_error(c)
     if !e.is_empty() { return .Err(e) }
     if token.is_empty() || token.len() > 4096 || has_space_or_control(token) {
@@ -1024,6 +1092,8 @@ pub fn revoke_request(revocation_endpoint: str, c: Client, token: str, token_typ
 pub fn userinfo_request(userinfo_endpoint: str, access_token: str) -> Result<HttpRequest, str> {
     let e = secure_url_error(userinfo_endpoint, false)
     if !e.is_empty() { return .Err("userinfo_endpoint: ${e}") }
+    e = public_discovery_host_error(userinfo_endpoint)
+    if !e.is_empty() { return .Err("userinfo_endpoint: ${e}") }
     if access_token.is_empty() || access_token.len() > 4096 || has_space_or_control(access_token) {
         return .Err("access token is malformed")
     }
@@ -1034,6 +1104,17 @@ pub fn userinfo_request(userinfo_endpoint: str, access_token: str) -> Result<Htt
         body: "",
         authorization: "Bearer ${access_token}",
     })
+}
+
+// userinfo_request bound to the issuer host: the access token
+// must not be sent to a different public host than the issuer's.
+pub fn userinfo_request_bound(userinfo_endpoint: str, issuer: str, access_token: str) -> Result<HttpRequest, str> {
+    let e = secure_url_error(issuer, false)
+    if !e.is_empty() { return .Err("issuer: ${e}") }
+    if discovery_host(userinfo_endpoint) != discovery_host(issuer) {
+        return .Err("userinfo_endpoint host does not match the issuer host")
+    }
+    userinfo_request(userinfo_endpoint, access_token)
 }
 
 pub struct Tokens {
@@ -1146,7 +1227,11 @@ pub fn parse_token_response_checked(json: str, now: i64, expect_id_token: bool, 
 
 pub fn tokens_expired(t: Tokens, now: i64, skew_seconds: i64) -> bool {
     if skew_seconds < 0 || skew_seconds > 300 { return true }
-    now + skew_seconds >= t.expires_at
+    if now <= 0 || now > 4102444800 { return true }
+    // Compare without now+skew overflow: expires_at is
+    // caller-held and may be extreme.
+    if t.expires_at <= 0 { return true }
+    t.expires_at - skew_seconds <= now
 }
 
 // ---------- HTTP response context ----------
@@ -1218,11 +1303,22 @@ priv fn content_type_normalized(value: str) -> Result<str, str> {
             return .Err("content-type header is malformed")
         }
         let lower = std.text.ascii_lower_str(param)
-        if lower.starts_with("charset=") {
-            let charset = trim_spaces(lower[8..lower.len()].clone())
-            if charset != "utf-8" && charset != "\"utf-8\"" {
+        // Parameter name and value are split on the first "=" and
+        // trimmed, so "charset = iso-8859-1" cannot slip past a
+        // prefix check that only recognizes "charset=".
+        let eq = (try lower.find("=")).ok()
+        if eq is .Some(ei) {
+            let name = trim_spaces(lower[0..ei].clone())
+            let param_value = trim_spaces(lower[ei + 1..lower.len()].clone())
+            if name == "charset"
+                && param_value != "utf-8" && param_value != "\"utf-8\"" {
                 return .Err("content-type charset must be utf-8")
             }
+            if name.is_empty() || param_value.is_empty() {
+                return .Err("content-type header is malformed")
+            }
+        } else if lower == "charset" {
+            return .Err("content-type header is malformed")
         }
         pi = pi + 1
     }
@@ -1261,6 +1357,8 @@ pub fn http_cache_max_age(cache_control: str) -> Result<Option<i64>, str> {
         return .Err("cache-control header is malformed")
     }
     let max_age: Option<i64> = .None
+    let seen_max_age = false
+    let seen_s_maxage = false
     let no_store = false
     for raw_directive in cache_control.split(",") {
         let directive = std.text.ascii_lower_str(trim_spaces(raw_directive))
@@ -1269,11 +1367,28 @@ pub fn http_cache_max_age(cache_control: str) -> Result<Option<i64>, str> {
         }
         if directive == "no-store" || directive == "no-cache" {
             no_store = true
-        } else if directive.starts_with("max-age=") {
-            if !(max_age is .None) {
+        } else if directive.starts_with("max-age")
+            || directive.starts_with("s-maxage") {
+            // "max-age = 60" and s-maxage (shared caches) state a
+            // freshness lifetime too; ignoring either would let a
+            // cacheable response read as unstated. The stricter
+            // (smaller) lifetime wins.
+            let eq = (try directive.find("=")).ok()
+            if eq is .None {
+                return .Err("cache-control max-age is malformed")
+            }
+            let ei = eq ?? 0
+            let dname = trim_spaces(directive[0..ei].clone())
+            if dname != "max-age" && dname != "s-maxage" {
+                return .Err("cache-control max-age is malformed")
+            }
+            if (dname == "max-age" && seen_max_age)
+                || (dname == "s-maxage" && seen_s_maxage) {
                 return .Err("cache-control has a duplicate max-age")
             }
-            let value = directive[8..directive.len()].clone()
+            if dname == "max-age" { seen_max_age = true }
+            else { seen_s_maxage = true }
+            let value = trim_spaces(directive[ei + 1..directive.len()].clone())
             if value.is_empty() || value.len() > 10 {
                 return .Err("cache-control max-age is malformed")
             }
@@ -1281,9 +1396,9 @@ pub fn http_cache_max_age(cache_control: str) -> Result<Option<i64>, str> {
             if "${seconds}" != value || seconds > 31536000 {
                 return .Err("cache-control max-age is malformed")
             }
-            max_age = .Some(seconds.to_i64())
-        } else if directive == "max-age" {
-            return .Err("cache-control max-age is malformed")
+            if max_age is .None || seconds.to_i64() < (max_age ?? 0) {
+                max_age = .Some(seconds.to_i64())
+            }
         }
     }
     if no_store { return .Ok(.Some(0)) }
@@ -1529,7 +1644,16 @@ priv fn public_discovery_host_error(url: str) -> str {
     }
     if host == "localhost" || host.ends_with(".localhost")
         || host.ends_with(".local") || host.ends_with(".internal")
-        || host.ends_with(".home.arpa") || host.ends_with(".lan") {
+        || host.ends_with(".home.arpa") || host.ends_with(".lan")
+        || host.ends_with(".corp") || host.ends_with(".intranet")
+        || host.ends_with(".private") || host.ends_with(".home")
+        || host.ends_with(".arpa") {
+        return "discovery host must be a public host"
+    }
+    // A single-label hostname (metadata, instance-data) resolves
+    // through search domains to something internal; a public
+    // discovery host is a dotted name or an IP literal.
+    if !host.contains(":") && !host.contains(".") {
         return "discovery host must be a public host"
     }
     if host.contains(":") {
@@ -1540,7 +1664,7 @@ priv fn public_discovery_host_error(url: str) -> str {
         // IPv4 spellings are refused outright. Only global
         // unicast 2000::/3 can be public, and the special
         // ranges inside it are refused too.
-        let g = parse_ipv6_groups(host)
+        let g = ipv6_groups_of(host)
         if g.len() != 8 { return "url host is malformed" }
         if g[0] < 8192 || g[0] > 16383 {
             return "discovery host must be a public host"
@@ -1767,6 +1891,17 @@ pub fn parse_discovery(json: str, expected_issuer: str) -> Result<Discovery, str
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
+    // Required by OIDC Discovery; absent/empty or a value other
+    // than public/pairwise is refused, not defaulted.
+    if !keys.contains("subject_types_supported")
+        || subject_types_supported.is_empty() {
+        return .Err("provider does not advertise subject_types_supported")
+    }
+    for subject_type in subject_types_supported {
+        if subject_type != "public" && subject_type != "pairwise" {
+            return .Err("provider advertises an unknown subject type")
+        }
+    }
     let iss_flag_r = json_bool_field(json, keys,
         "authorization_response_iss_parameter_supported")
     let iss_parameter_supported = match iss_flag_r {
@@ -1861,6 +1996,23 @@ pub fn client_from_discovery(d: Discovery, kind: ClientKind, client_id: str, red
     }
     if !d.token_endpoint_auth_methods.contains(method) {
         return .Err("provider does not advertise the ${method} token endpoint auth method")
+    }
+    // A hand-built Discovery must meet the same public-host
+    // invariant parse_discovery enforces; client_error alone
+    // would let a private/loopback endpoint through.
+    for endpoint in [d.issuer.clone(), d.authorization_endpoint.clone(),
+            d.token_endpoint.clone(), d.jwks_uri.clone(),
+            d.userinfo_endpoint.clone(), d.revocation_endpoint.clone(),
+            d.end_session_endpoint.clone()] {
+        if !endpoint.is_empty() {
+            let host_e = public_discovery_host_error(endpoint)
+            if !host_e.is_empty() {
+                return .Err("discovery endpoint: ${host_e}")
+            }
+        }
+    }
+    if d.subject_types_supported.is_empty() {
+        return .Err("discovery does not advertise subject_types_supported")
     }
     let c = Client.new(d.authorization_endpoint, d.token_endpoint, client_id, redirect_uri)
     c.kind = kind.clone()
@@ -2275,15 +2427,20 @@ priv fn claims_from_payload(payload_json: str, issuer: str, audience: str, nonce
         return .Err("token times are malformed")
     }
     if exp <= iat { return .Err("token expiry must follow its issue time") }
-    if exp - iat > max_lifetime { return .Err("token lifetime is too long") }
-    if now > exp + leeway { return .Err("token has expired") }
+    // Order matters for overflow: now is range-checked and
+    // leeway capped, so now+leeway is safe; bounding iat by it
+    // and exp-iat by max_lifetime then bounds exp too, so no
+    // exp+leeway / iat+leeway addition on attacker-chosen
+    // i64 extremes is ever computed.
     if iat > now + leeway { return .Err("token was issued in the future") }
+    if exp - iat > max_lifetime { return .Err("token lifetime is too long") }
+    if now - leeway > exp { return .Err("token has expired") }
     if nbf > 0 && now + leeway < nbf { return .Err("token is not yet valid") }
     if auth_time > now + leeway || (auth_time > 0 && auth_time > exp) {
         return .Err("token auth_time is malformed")
     }
     if nbf > 0 && nbf > exp { return .Err("token nbf follows its expiry") }
-    if auth_time > 0 && auth_time > iat + leeway {
+    if auth_time > 0 && auth_time - leeway > iat {
         return .Err("token auth_time follows its issue time")
     }
     let nonce_r = opt_str(payload_json, keys, "nonce")
@@ -2621,7 +2778,7 @@ pub fn sign_jwt_hs256(payload_json: str, secret: Vec<u8>, kid: str) -> Result<st
     if !e.is_empty() { return .Err(e) }
     e = json_object_error(payload_json, 16384)
     if !e.is_empty() { return .Err(e) }
-    if kid.len() > 128 || has_control(kid) { return .Err("kid is malformed") }
+    if kid.len() > 128 || has_space_or_control(kid) { return .Err("kid is malformed") }
     let header = "{\"alg\":\"HS256\",\"typ\":\"JWT\""
     if !kid.is_empty() {
         header.push(",\"kid\":\"")
@@ -2759,12 +2916,57 @@ pub fn parse_jwks(json: str) -> Result<Vec<Jwk>, str> {
                 .Ok(v) => v ?? Vec.new<str>(),
                 .Err(m) => return .Err(m),
             }
-            if ops.len() != 1 || ops[0] != "verify" {
-                return .Err("jwks key_ops must permit verify only")
+            // Must permit verify; other public-key operations
+            // (wrapKey, encrypt) may coexist, private-key
+            // operations (sign, decrypt, unwrapKey, deriveKey)
+            // on a public JWKS key are refused, as are
+            // duplicates and unknown operations.
+            if ops.is_empty() || ops.len() > 8
+                || !ops.contains("verify") {
+                return .Err("jwks key_ops must permit verify")
+            }
+            for op in ops {
+                if op != "verify" && op != "wrapKey" && op != "encrypt" {
+                    return .Err("jwks key_ops must permit verify only")
+                }
+            }
+            let oi: u64 = 0
+            loop {
+                if oi >= ops.len() { break }
+                let oj = oi + 1
+                loop {
+                    if oj >= ops.len() { break }
+                    if ops[oi] == ops[oj] {
+                        return .Err("jwks key_ops has a duplicate")
+                    }
+                    oj = oj + 1
+                }
+                oi = oi + 1
             }
         }
         if !key_use.is_empty() && key_use != "sig" {
             return .Err("jwks key is not a signing key")
+        }
+        // Cross-type key material is refused, never stored and
+        // ignored: a symmetric "k" on an RSA/EC/OKP entry, or
+        // coordinates/modulus fields of another type, would let
+        // two readers disagree about what key this is.
+        if entry_keys.contains("k") {
+            return .Err("jwks entry must not carry symmetric key material")
+        }
+        if kid.is_empty() || has_space_or_control(kid) {
+            return .Err("jwks entry kid is malformed")
+        }
+        if kty == "OKP" && (!y.is_empty() || !n.is_empty()
+                || !e_value.is_empty()) {
+            return .Err("jwks OKP entry carries foreign key material")
+        }
+        if kty == "EC" && (!n.is_empty() || !e_value.is_empty()) {
+            return .Err("jwks EC entry carries foreign key material")
+        }
+        if kty == "RSA" && (!crv.is_empty() || !x.is_empty()
+                || !y.is_empty()) {
+            return .Err("jwks RSA entry carries foreign key material")
         }
         if kty == "OKP" {
             if crv != "Ed25519" { return .Err("jwks OKP curve is refused") }
@@ -2823,11 +3025,9 @@ pub fn parse_jwks(json: str) -> Result<Vec<Jwk>, str> {
         } else {
             return .Err("jwks key type is refused")
         }
-        if !kid.is_empty() {
-            for existing in out {
-                if existing.kid == kid {
-                    return .Err("jwks has a duplicate kid")
-                }
+        for existing in out {
+            if existing.kid == kid {
+                return .Err("jwks has a duplicate kid")
             }
         }
         out.push(Jwk {
@@ -3013,6 +3213,8 @@ const JWKS_STALE_WINDOW: i64 = 3600
 pub fn jwks_cache_new(issuer: str, jwks_uri: str) -> Result<JwksCache, str> {
     let e = secure_url_error(issuer, false)
     if !e.is_empty() { return .Err("issuer: ${e}") }
+    e = public_discovery_host_error(issuer)
+    if !e.is_empty() { return .Err("issuer: ${e}") }
     e = secure_url_error(jwks_uri, false)
     if !e.is_empty() { return .Err("jwks_uri: ${e}") }
     e = public_discovery_host_error(jwks_uri)
@@ -3030,6 +3232,8 @@ pub fn jwks_cache_new(issuer: str, jwks_uri: str) -> Result<JwksCache, str> {
 
 priv fn jwks_cache_binding_error(cache: JwksCache) -> str {
     let e = secure_url_error(cache.issuer, false)
+    if !e.is_empty() { return "jwks cache issuer is malformed" }
+    e = public_discovery_host_error(cache.issuer)
     if !e.is_empty() { return "jwks cache issuer is malformed" }
     e = secure_url_error(cache.jwks_uri, false)
     if !e.is_empty() { return "jwks cache uri is malformed" }
@@ -3096,8 +3300,11 @@ pub fn jwks_cache_store(cache: JwksCache, keys: Vec<Jwk>, cache_control: str, no
     // that cooldown is the unknown-kid negative cache, and
     // resetting it here would let each random kid force a
     // fresh fetch against the provider.
-    if out.refresh_cooldown_until < now {
-        out.refresh_cooldown_until = 0
+    // Storing also starts the negative-cache window from the
+    // store itself, so decision->fetch->store without a prior
+    // begin_refresh cannot be repeated by the next random kid.
+    if out.refresh_cooldown_until < now + JWKS_REFRESH_COOLDOWN {
+        out.refresh_cooldown_until = now + JWKS_REFRESH_COOLDOWN
     }
     // no-store keys get no stale window at all; other keys may
     // be used stale only inside the bounded window past expiry.
@@ -3153,6 +3360,8 @@ pub fn jwks_cache_begin_refresh(cache: JwksCache, now: i64) -> Result<JwksCache,
 pub fn jwks_cache_refresh_failed(cache: JwksCache, now: i64) -> Result<JwksCache, str> {
     let e = now_error(now)
     if !e.is_empty() { return .Err(e) }
+    e = jwks_cache_binding_error(cache)
+    if !e.is_empty() { return .Err(e) }
     let out = cache.clone()
     if out.refresh_cooldown_until < now + JWKS_REFRESH_COOLDOWN {
         out.refresh_cooldown_until = now + JWKS_REFRESH_COOLDOWN
@@ -3165,8 +3374,15 @@ pub fn jwks_cache_refresh_failed(cache: JwksCache, now: i64) -> Result<JwksCache
 // An unknown kid never verifies from cache, stale or not.
 pub fn jwks_cache_may_use_stale(cache: JwksCache, kid: str, now: i64) -> bool {
     if now_error(now) != "" { return false }
+    if !jwks_cache_binding_error(cache).is_empty() { return false }
     if !jwks_cache_has_kid(cache, kid) { return false }
-    cache.stale_until > cache.expires_at && now < cache.stale_until
+    // Only once actually stale, and only inside the bounded
+    // window; a fresh cache is UseCache, not stale use. The
+    // comparisons avoid expires_at+window overflow on a
+    // hand-built cache.
+    now >= cache.expires_at && cache.stale_until > cache.expires_at
+        && cache.stale_until - cache.expires_at <= JWKS_STALE_WINDOW
+        && now < cache.stale_until
 }
 
 // Safe cache/file key for a kid: kids are provider-controlled
@@ -3193,6 +3409,11 @@ pub fn kid_cache_key(kid: str) -> str {
 pub fn end_session_url(end_session_endpoint: str, c: Client, id_token_hint: str, post_logout_redirect_uri: str, state: str) -> Result<str, str> {
     let e = secure_url_error(end_session_endpoint, false)
     if !e.is_empty() { return .Err("end_session_endpoint: ${e}") }
+    e = public_discovery_host_error(end_session_endpoint)
+    if !e.is_empty() { return .Err("end_session_endpoint: ${e}") }
+    if discovery_host(end_session_endpoint) != discovery_host(c.issuer) {
+        return .Err("end_session_endpoint host does not match the issuer host")
+    }
     e = client_error(c)
     if !e.is_empty() { return .Err(e) }
     if !id_token_hint.is_empty() {
@@ -3393,13 +3614,16 @@ priv fn logout_claims_from_payload(payload_json: str, issuer: str, audience: str
         .Ok(v) => v ?? 0,
         .Err(m) => return .Err(m),
     }
-    if exp <= 0 || iat <= 0 || exp <= iat || exp - iat > 3600 {
+    if exp <= 0 || iat <= 0 || exp <= iat {
         return .Err("logout token times are malformed")
     }
-    if now > exp + leeway { return .Err("logout token has expired") }
     if iat > now + leeway {
         return .Err("logout token was issued in the future")
     }
+    if exp - iat > 3600 {
+        return .Err("logout token times are malformed")
+    }
+    if now - leeway > exp { return .Err("logout token has expired") }
     let jti_r = req_str(payload_json, keys, "jti")
     let jti = match jti_r {
         .Ok(v) => v,
@@ -3927,28 +4151,66 @@ pub fn cookie_value(header: str, name: str) -> Result<Option<str>, str> {
 // Exact Origin check for state-changing requests. The allowed
 // origin is a bare scheme://host[:port] with no path. An absent,
 // opaque ("null"), or multi-value Origin header never passes.
+priv fn normalized_origin(value: str) -> str {
+    let v = value.clone()
+    loop {
+        if !v.ends_with("/") { break }
+        v = v[0..v.len() - 1].clone()
+    }
+    let raw_scheme_end = (try v.find("://")).ok()
+    if raw_scheme_end is .None { return "" }
+    let rse = raw_scheme_end ?? 0
+    v = "${std.text.ascii_lower_str(v[0..rse].clone())}://${v[rse + 3..v.len()]}"
+    if !secure_url_error(v, false).is_empty() { return "" }
+    let scheme_end = (try v.find("://")).ok() ?? 0
+    let scheme = v[0..scheme_end].clone()
+    let rest = v[scheme_end + 3..v.len()].clone()
+    if rest.contains("/") { return "" }
+    let host = discovery_host(v)
+    if host.is_empty() { return "" }
+    // Port, if present, with the scheme default dropped.
+    let authority = rest.clone()
+    let port = ""
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok() ?? 0
+        let tail = authority[close + 1..authority.len()].clone()
+        if tail.starts_with(":") { port = tail.clone() }
+        let bracketed = "[${host}]"
+        if (scheme == "https" && port == ":443")
+            || (scheme == "http" && port == ":80") {
+            return "${scheme}://${bracketed}"
+        }
+        return "${scheme}://${bracketed}${port}"
+    }
+    let colon = (try authority.find(":")).ok()
+    if colon is .Some(ci) {
+        port = authority[ci..authority.len()].clone()
+    }
+    if (scheme == "https" && port == ":443")
+        || (scheme == "http" && port == ":80") {
+        return "${scheme}://${host}"
+    }
+    "${scheme}://${host}${port}"
+}
+
 pub fn origin_allowed(origin: str, allowed_origin: str) -> bool {
     if origin.is_empty() || origin == "null" { return false }
     if has_space_or_control(origin) || origin.contains(",") { return false }
-    if !secure_url_error(origin, false).is_empty() { return false }
-    let allowed = allowed_origin.clone()
-    loop {
-        if !allowed.ends_with("/") { break }
-        allowed = allowed[0..allowed.len() - 1].clone()
-    }
-    if !secure_url_error(allowed, false).is_empty() { return false }
-    // Neither side may carry a path.
-    let origin_rest = origin[((try origin.find("://")).ok() ?? 0) + 3..origin.len()]
-    if origin_rest.contains("/") { return false }
-    let allowed_rest = allowed[((try allowed.find("://")).ok() ?? 0) + 3..allowed.len()]
-    if allowed_rest.contains("/") { return false }
-    constant_time_eq_str(origin, allowed)
+    // Scheme/host case, a default port, and a trailing slash on
+    // either side normalize away; a path never does.
+    let presented = normalized_origin(origin)
+    let allowed = normalized_origin(allowed_origin)
+    if presented.is_empty() || allowed.is_empty() { return false }
+    constant_time_eq_str(presented, allowed)
 }
 
-// Fetch Metadata check: same-origin and same-site requests, plus
-// browser-initiated navigations (none), pass; cross-site fails.
+// Fetch Metadata check for state-changing requests: only
+// same-origin and browser-initiated navigations (none) pass.
+// same-site is refused: a compromised sibling subdomain is
+// same-site, so treating it as trusted would defeat the check
+// when it is used as the CSRF defense.
 pub fn fetch_site_allowed(value: str) -> bool {
-    value == "same-origin" || value == "same-site" || value == "none"
+    value == "same-origin" || value == "none"
 }
 
 // ---------- random helpers ----------

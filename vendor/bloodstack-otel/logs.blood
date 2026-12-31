@@ -228,7 +228,16 @@ pub fn Logger.requeue(mut l: Logger, records: Vec<LogRecord>) -> u64 {
         } else if l.records.len() >= max_log_records() {
             l.dropped = l.dropped + 1
         } else {
-            l.records.push(r.clone())
+            // Bound hand-built records before buffering (OTEL-01):
+            // body sanitised/truncated, attrs normalised under the
+            // count + byte budgets, exactly as Logger.log stores.
+            let bounded = r.clone()
+            bounded.body = sanitize_text(bounded.body)
+            let clean = normalize_attrs_for(signal_log(), bounded.attrs,
+                max_attrs_per_set(), bounded.allowed_keys)
+            bounded.dropped_attrs = bounded.dropped_attrs + clean.dropped
+            bounded.attrs = clean.attrs
+            l.records.push(bounded)
             accepted = accepted + 1
         }
     }

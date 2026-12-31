@@ -44,13 +44,30 @@ pub fn find_header(headers: Vec<Header>, name: str) -> Option<str> {
     .None
 }
 
-fn find_all_headers(headers: Vec<Header>, name: str) -> Vec<str> {
+pub struct HeaderValues {
+    pub values: Vec<str>
+    // True when duplicates/total bytes exceeded the caps: callers
+    // fail closed instead of joining an unbounded duplicate flood
+    // before any cap applies (OTEL-04).
+    pub overflow: bool
+}
+
+fn find_all_headers_capped(headers: Vec<Header>, name: str, max_count: u64, max_total_bytes: u64) -> HeaderValues {
     let want = ascii_lower(name)
     let out = Vec.new<str>()
+    let total: u64 = 0
     for h in headers {
-        if ascii_lower(h.name) == want { out.push(h.value.clone()) }
+        if ascii_lower(h.name) == want {
+            if out.len() >= max_count
+                || h.value.len() > max_total_bytes
+                || total > max_total_bytes - h.value.len() {
+                return HeaderValues { values: out, overflow: true }
+            }
+            total = total + h.value.len()
+            out.push(h.value.clone())
+        }
     }
-    out
+    HeaderValues { values: out, overflow: false }
 }
 
 // ---------- tracestate ----------
@@ -249,7 +266,7 @@ fn baggage_pct_encode(s: str) -> str {
         } else { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "[REDACTED]"
 }
 
 fn baggage_pct_decode(s: str) -> str {
@@ -542,7 +559,11 @@ pub fn inject_baggage(p: PropagatedContext) -> Vec<Header> {
 }
 
 pub fn extract_context(headers: Vec<Header>) -> Option<SpanContext> {
-    let tps = find_all_headers(headers, "traceparent")
+    // At most 8 duplicate traceparents / 4 KiB total are examined;
+    // a duplicate flood is ambiguous and fails closed (OTEL-04).
+    let tp_found = find_all_headers_capped(headers, "traceparent", 8, 4096)
+    if tp_found.overflow { return .None }
+    let tps = tp_found.values
     if tps.is_empty() { return .None }
     // Conflicting duplicate traceparent headers are ambiguous
     // (request-smuggling surface): reject the context outright.
@@ -566,9 +587,9 @@ pub fn extract_context(headers: Vec<Header>) -> Option<SpanContext> {
     // Tracestate may arrive split across several headers; combine
     // in order and validate the whole (duplicate keys across the
     // split still reject via the grammar check).
-    let tss = find_all_headers(headers, "tracestate")
-    if !tss.is_empty() {
-        ctx.tracestate = clean_tracestate(std.text.join(tss, ","))
+    let ts_found = find_all_headers_capped(headers, "tracestate", 32, 4096)
+    if !ts_found.overflow && !ts_found.values.is_empty() {
+        ctx.tracestate = clean_tracestate(std.text.join(ts_found.values, ","))
     }
     .Some(ctx)
 }
@@ -576,7 +597,7 @@ pub fn extract_context(headers: Vec<Header>) -> Option<SpanContext> {
 pub fn extract_all(headers: Vec<Header>) -> PropagatedContext {
     let ctx = extract_context(headers)
     // Multiple baggage headers combine per RFC 7230 list rules.
-    let bags = find_all_headers(headers, "baggage")
+    let bags = find_all_headers_capped(headers, "baggage", 64, 16384).values
     // Join only up to the parse cap so a flood of baggage headers
     // cannot force an unbounded allocation before truncation.
     let joined = ""

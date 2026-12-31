@@ -11,12 +11,30 @@ server, or a test, to those types.
 ## Run
 
 ```sh
-blood run    # demo: render, sign in, add a note, drain jobs, print traces
-blood test   # 78 tests over the full request flow
+# Operator-configured run: no default secret, account, clock,
+# or state path exists; the run refuses to start until all
+# four are supplied (see main.blood for the exact rules).
+BLOODSTACK_REFERENCE_APP_SECRET="$(head -c 48 /dev/urandom | base64)" \
+BLOODSTACK_REFERENCE_APP_EMAIL="ana@example.com" \
+BLOODSTACK_REFERENCE_APP_PASSWORD="<operator-chosen, >=16 bytes>" \
+BLOODSTACK_REFERENCE_APP_QUEUE_PATH="$HOME/.local/state/refapp/app.wal" \
+blood run    # render, sign in, add a note, drain jobs, print traces
+blood test   # tests over the full request flow
 ```
 
-Demo accounts: `ana@example.com` and `bima@example.com`, both /
-`correct horse battery staple` (two owners, so isolation is visible).
+Production boot (`App.new` and the anchor constructors) takes an
+operator-supplied user table and refuses the public demo hashes,
+the previously published demo/test secrets, empty/duplicate user
+tables, and `/tmp` or parent-escaping queue paths. The public
+demo accounts (`ana@example.com` / `bima@example.com`, password
+`correct horse battery staple`) exist only behind the explicit
+`App.new_demo` boot used by tests and throwaway local runs --
+never expose an app booted that way to a network. A transport
+adapter serves a production app through
+`handle_at(app, req, wall_now_unix_seconds)` on every request;
+plain `handle()` on a production app fails closed (500) instead
+of running session/CSRF expiry and the login limiter on a frozen
+boot-time clock.
 
 ## Composition
 
@@ -333,9 +351,11 @@ hash for unknown accounts, and boot refuses a seed that
   limiter state needs a durable, anchored store like the
   revoked/outbox files, which the app does not implement yet.
 - The demo password is public and its Argon2id seed hashes are in
-  the source. A deployment seeds its own accounts and rotates
-  these away; the hashes being Argon2id does not make a known
-  password safe.
+  the source. They are reachable only through `App.new_demo`;
+  production constructors reject those hashes and the previously
+  published demo/test secrets at boot. An operator must still
+  generate a fresh secret and passwords -- a blocklist cannot
+  enumerate every string that ever appeared in a checkout.
 - The audit file grows without bound until the operator rotates
   it; boot verifies the full chain, so a huge file makes boot
   proportionally slow. No checkpoint/compaction yet.
@@ -372,8 +392,11 @@ hash for unknown accounts, and boot refuses a seed that
 - Span timestamps are fixed values, and traces are returned as a JSON
   string for the caller to post to a collector; nothing is exported
   over the network.
-- Clock discipline: the caller advances `app.now` from its wall
-  clock. Within a process the effective time is monotonic -- a
+- Clock discipline: the adapter passes its wall clock to
+  `handle_at` on every request (plain `handle()` on a production
+  app is a fail-closed 500, and `drain_jobs` refuses a 0 worker
+  clock there), so expiry and limiter refill cannot freeze at
+  boot time. Within a process the effective time is monotonic -- a
   rewound reading is clamped to the highest plausible value seen,
   so it cannot revive an expired session/CSRF token, refill a
   login limiter, or move audit timestamps backwards, and a
@@ -470,6 +493,22 @@ hash for unknown accounts, and boot refuses a seed that
   off a 429 from `/login`; the `login_rate_limited` audit kind
   is unchanged server-side.
 
+## Breaking changes (hardening/qc-pass)
+
+- `App.new` and the anchor constructors now take an
+  operator-supplied `users: Vec<User>` and refuse demo hashes,
+  known-public secrets, and `/tmp` queue paths. Demo accounts
+  moved behind `App.new_demo` (tests/local only).
+- Production apps must be served via `handle_at(app, req, now)`;
+  plain `handle()` returns 500 there. `drain_jobs(app, 0)` is
+  refused on a production app.
+- `main.blood` has no hardcoded secret/password/clock/state
+  path: all four come from `BLOODSTACK_REFERENCE_APP_*`
+  environment variables and the run refuses to start without
+  them. It also no longer prints the session cookie.
+- Vendored modules are pinned in `vendor.lock` (source commits
+  on `hardening/qc-pass`, queue on `main`) and verified in CI.
+
 ## Layout
 
 - `app.blood` — the application: `App`, `handle`, `drain_jobs`
@@ -477,6 +516,10 @@ hash for unknown accounts, and boot refuses a seed that
 - `tests.blood` — request-flow tests (render, locale switch,
   sign-in, CSRF rejection, queued job, traces)
 - `vendor/` — copied package modules, one directory per package
+- `vendor.lock` — source commit per vendored package plus the
+  SHA-256 of every vendored file (verified in CI);
+  `scripts/sync-vendor.sh <siblings-dir>` re-copies from clean
+  sibling checkouts and regenerates it
 
 ## Measured locally (2026-12-31, this VM, swarm load present; before the durable-state work, not re-measured since)
 

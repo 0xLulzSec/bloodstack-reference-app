@@ -22,6 +22,47 @@ pub fn max_attr_value_len() -> u64 { 1024 }
 pub fn max_attr_key_len() -> u64 { 256 }
 pub fn max_text_len() -> u64 { 8192 }
 pub fn max_attrs_per_set() -> u64 { 128 }
+// Cumulative byte budget for one attribute set (OTEL-01): count caps
+// alone allow 128 attrs x (256 B key + 1 KiB value) ~= 160 KiB per
+// point/span/log record, times tens of thousands of points. Sets
+// are bounded by bytes as well; excess attributes are dropped and
+// counted by the normalisers.
+pub fn max_attr_set_bytes() -> u64 { 8192 }
+
+fn attr_byte_size(a: Attr) -> u64 {
+    // Key + string value (numeric/bool values render in <= 32 B).
+    a.key.len() + if a.kind >= 1 && a.kind <= 3 { 32 } else { a.s.len() }
+}
+
+pub fn attr_set_bytes(attrs: Vec<Attr>) -> u64 {
+    let total: u64 = 0
+    for a in attrs { total = total + attr_byte_size(a) }
+    total
+}
+
+// Bytes the set would occupy after upserting `clean` (a same-key
+// replacement, case-insensitive, does not double-count).
+fn attr_set_projected_bytes(attrs: Vec<Attr>, clean: Attr) -> u64 {
+    let total = attr_set_bytes(attrs) + attr_byte_size(clean)
+    for a in attrs {
+        if ascii_lower(a.key) == ascii_lower(clean.key) {
+            return total - attr_byte_size(a)
+        }
+    }
+    total
+}
+
+fn cap_attrs_to_byte_budget(attrs: Vec<Attr>, budget: u64) -> Vec<Attr> {
+    let out = Vec.new<Attr>()
+    let used: u64 = 0
+    for a in attrs {
+        let size = attr_byte_size(a)
+        if used + size > budget { continue }
+        used = used + size
+        out.push(a.clone())
+    }
+    out
+}
 
 fn lower_ascii(s: str) -> str {
     let buf = std.bytes.Bytes.new()
@@ -118,7 +159,9 @@ pub fn is_sensitive_key(key: str) -> bool {
         if is_alnum_byte(k.byte(fi)) { flat_buf.push_byte(k.byte(fi)) }
         fi = fi + 1
     }
-    let flat = flat_buf.to_str() ?? ""
+    // ASCII-only buffer; on the unreachable decode failure treat the
+    // key as sensitive (fail-closed), never as an empty clean key.
+    let flat = flat_buf.to_str() ?? "password"
     let compounds = Vec.new<str>()
     compounds.push("apikey"); compounds.push("privatekey")
     compounds.push("accesstoken"); compounds.push("refreshtoken")
@@ -243,7 +286,9 @@ pub fn is_sensitive_key(key: str) -> bool {
         }
         if reach_sens[n] { return true }
     }
-    let seg = ""
+    // Segment built as bytes (ERR-003: no raw UTF-8 byte-slicing;
+    // only ASCII alphanumerics reach the buffer, lowercased).
+    let seg_buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
         let at_end = i >= decoded.len()
@@ -253,14 +298,13 @@ pub fn is_sensitive_key(key: str) -> bool {
             && ((decoded.byte(i - 1) >= 97 && decoded.byte(i - 1) <= 122)
                 || (decoded.byte(i - 1) >= 48 && decoded.byte(i - 1) <= 57))
         if at_end || !is_alnum_byte(b) || camel {
+            let seg = seg_buf.to_str() ?? "password"
             if sensitive_segment(seg) { return true }
-            seg = ""
+            seg_buf = std.bytes.Bytes.new()
             if at_end { break }
             if !is_alnum_byte(b) { i = i + 1; continue }
         }
-        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
-        seg.push("${decoded[i..i + 1]}")
-        if lb != b { seg = lower_ascii(seg) }
+        seg_buf.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
         i = i + 1
     }
     false
@@ -457,9 +501,10 @@ fn keyword_match_len(lower: str, at: u64, word: str) -> u64 {
     hi - at
 }
 
-fn secret_keyword_len(lower: str, orig: str, at: u64) -> u64 {
-    // Longest first so "authorization" wins over "auth", and
-    // multiword non-English forms win over their last word.
+// Built ONCE per sanitize_text call and passed in (OTEL-04): the
+// previous form rebuilt this ~90-entry Vec at every byte position
+// of the scanned text.
+fn secret_keywords() -> Vec<str> {
     let words = Vec.new<str>()
     words.push("authorization"); words.push("access_token")
     words.push("client_assertion"); words.push("client-assertion")
@@ -516,7 +561,23 @@ fn secret_keyword_len(lower: str, orig: str, at: u64) -> u64 {
     words.push("\u{643}\u{644}\u{645}\u{629} \u{627}\u{644}\u{633}\u{631}")
     words.push("\u{5e1}\u{5d9}\u{5e1}\u{5de}\u{5d4}")
     words.push("\u{631}\u{645}\u{632} \u{639}\u{628}\u{648}\u{631}")
+    words
+}
+
+fn secret_keyword_len(lower: str, orig: str, at: u64, words: Vec<str>) -> u64 {
+    // Longest first so "authorization" wins over "auth", and
+    // multiword non-English forms win over their last word.
+    // First-byte dispatch (OTEL-01/04 CPU): only keywords that can
+    // start at this byte are matched, instead of ~90 matcher calls
+    // per byte. An accented first letter still reaches its ASCII
+    // keyword via accented_base, as keyword_match_len allows.
+    let first = lower.byte(at)
+    let first_base = if first >= 128 {
+        accented_base(utf8_cp_at(lower, at))
+    } else { first.to_u64() }
     for w in words {
+        if w.byte(0) != first
+            && w.byte(0).to_u64() != first_base { continue }
         let matched = keyword_match_len(lower, at, w)
         if matched > 0 {
             let after = at + matched
@@ -1174,6 +1235,7 @@ fn opaque_token_end(orig: str, at: u64) -> u64 {
 pub fn sanitize_text(s: str) -> str {
     let input = normalize_text_encoding(truncate_str(s, max_text_len()))
     let lower = lower_ascii(input)
+    let keywords = secret_keywords()
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
@@ -1342,8 +1404,11 @@ pub fn sanitize_text(s: str) -> str {
         // ("userpassword=x", "clientsecret=x"): secret_keyword_len
         // already rejects lowercase continuations, so "author=x" and
         // "tokenizer=x" stay clean while the inner keyword redacts.
-        if true {
-            let kw = secret_keyword_len(lower, input, i)
+        // Keywords start with a letter (ASCII or non-Latin); other
+        // bytes cannot match, so do not scan the keyword list there.
+        if (lower.byte(i) >= 97 && lower.byte(i) <= 122)
+            || lower.byte(i) >= 128 {
+            let kw = secret_keyword_len(lower, input, i, keywords)
             if kw > 0 {
                 let after = i + kw
                 let compound = after < input.len() && is_alnum_byte(input.byte(after))
@@ -1426,7 +1491,7 @@ pub fn sanitize_text(s: str) -> str {
         buf.push_byte(input.byte(i))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? redacted_value()
 }
 
 // ---------- per-signal attribute allowlist ----------
@@ -1655,6 +1720,10 @@ pub fn normalize_attrs(attrs: Vec<Attr>, cap: u64) -> NormalizedAttrs {
             dropped = dropped + 1
             continue
         }
+        if attr_set_projected_bytes(out, clean) > max_attr_set_bytes() {
+            dropped = dropped + 1
+            continue
+        }
         // upsert_attr is defined in traces.blood (same namespace).
         let next = upsert_attr(out, clean)
         out = next
@@ -1722,6 +1791,10 @@ fn normalize_attrs_impl(signal: u64, attrs: Vec<Attr>, cap: u64, caller_entries:
         let clean = sanitize_attr_for(signal, a, caller_entries)
         let exists = find_attr_ci(out, clean.key) is .Some(_)
         if !exists && out.len() >= cap {
+            dropped = dropped + 1
+            continue
+        }
+        if attr_set_projected_bytes(out, clean) > max_attr_set_bytes() {
             dropped = dropped + 1
             continue
         }

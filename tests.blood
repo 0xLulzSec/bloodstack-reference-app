@@ -1,12 +1,26 @@
 namespace bloodstack_reference_app
 
 fn test_app() -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    App.new(blood_security.bytes_of("reference-app-test-secret-0123456789"), "app.wal", 1893456000)?
+    App.new_demo(blood_security.bytes_of("reference-app-fixture-secret-0123456789"), "app.wal", 1893456000)?
 }
 
 // A second boot over the same durable files: restart simulation.
 fn restart_app() -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     test_app()?
+}
+
+// Operator-supplied production user table for anchor boots:
+// ana with the never-issued dummy hash (no known password),
+// so production validation accepts it while demo hashes and
+// the demo password do not work.
+fn operator_users() -> Vec<User> {
+    let users = Vec.new<User>()
+    users.push(User {
+        email: "ana@example.com",
+        name: "Ana",
+        password_hash: dummy_password_hash(),
+    })
+    users
 }
 
 // A state-changing request as a real browser adapter delivers
@@ -413,12 +427,12 @@ test "seeded passwords are argon2id with distinct salts" {
 test "boot refuses short secret and empty queue path" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let short: i64 = try {
-            let _ = App.new(blood_security.bytes_of("short"), "app.wal", 1893456000)?
+            let _ = App.new(blood_security.bytes_of("short"), "app.wal", 1893456000, operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert short == 599
         let empty_path: i64 = try {
-            let _ = App.new(blood_security.bytes_of("reference-app-test-secret-0123456789"), "", 1893456000)?
+            let _ = App.new(blood_security.bytes_of("reference-app-fixture-secret-0123456789"), "", 1893456000, operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert empty_path == 599
@@ -1439,8 +1453,8 @@ test "negative coordinated audit rollback is caught by external anchor" {
         // With the externally pinned seq=2 head, boot refuses.
         let outcome: i64 = try {
             let _ = App.new_with_external_anchor(
-                blood_security.bytes_of("reference-app-test-secret-0123456789"),
-                "app.wal", 1893456000, 2, anchor_hash)?
+                blood_security.bytes_of("reference-app-fixture-secret-0123456789"),
+                "app.wal", 1893456000, 2, anchor_hash, operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert outcome == 599
@@ -1448,22 +1462,22 @@ test "negative coordinated audit rollback is caught by external anchor" {
         // a wrong hash at a reached seq refuses.
         let head_hash = head_snapshot.split(" ")[1][5..head_snapshot.split(" ")[1].len()].clone()
         let pinned = App.new_with_external_anchor(
-            blood_security.bytes_of("reference-app-test-secret-0123456789"),
-            "app.wal", 1893456000, 1, head_hash)?
+            blood_security.bytes_of("reference-app-fixture-secret-0123456789"),
+            "app.wal", 1893456000, 1, head_hash, operator_users())?
         assert pinned.audit_seq == 1
         let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
         let wrong: i64 = try {
             let _ = App.new_with_external_anchor(
-                blood_security.bytes_of("reference-app-test-secret-0123456789"),
-                "app.wal", 1893456000, 1, zeros)?
+                blood_security.bytes_of("reference-app-fixture-secret-0123456789"),
+                "app.wal", 1893456000, 1, zeros, operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert wrong == 599
         // A non-genesis hash pinned at seq=0 is malformed input.
         let bad_pin: i64 = try {
             let _ = App.new_with_external_anchor(
-                blood_security.bytes_of("reference-app-test-secret-0123456789"),
-                "app.wal", 1893456000, 0, head_hash)?
+                blood_security.bytes_of("reference-app-fixture-secret-0123456789"),
+                "app.wal", 1893456000, 0, head_hash, operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert bad_pin == 599
@@ -1696,7 +1710,7 @@ test "negative csrf epoch cap exhaustion is partitioned by pool" {
 
 test "negative state anchor covers revoked and outbox rollback" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
-        let secret = blood_security.bytes_of("reference-app-test-secret-0123456789")
+        let secret = blood_security.bytes_of("reference-app-fixture-secret-0123456789")
         let app = test_app()?
         let cookie = sign_in(mut app)?
         assert drain_jobs(mut app, 0)? == 1
@@ -1731,14 +1745,14 @@ test "negative state anchor covers revoked and outbox rollback" {
             secret, "app.wal", 1893456000, 2, anchor_hash,
             revoked_count, revoked_pin[1].clone(),
             outbox_count, outbox_pin[1].clone(),
-            wal_count, wal_pin[1].clone())?
+            wal_count, wal_pin[1].clone(), operator_users())?
         assert pinned.audit_seq == 2
         let _ = login_attempt(mut app, "ana@example.com", "wrong password")?
         let ahead = App.new_with_external_state_anchor_v3(
             secret, "app.wal", 1893456000, 2, anchor_hash,
             revoked_count, revoked_pin[1].clone(),
             outbox_count, outbox_pin[1].clone(),
-            wal_count, wal_pin[1].clone())?
+            wal_count, wal_pin[1].clone(), operator_users())?
         assert ahead.audit_seq == 3
         // Roll .revoked back to its first row (the logged-out
         // session would resurrect): boot refuses, although the
@@ -1751,7 +1765,7 @@ test "negative state anchor covers revoked and outbox rollback" {
                 secret, "app.wal", 1893456000, 2, anchor_hash,
                 revoked_count, revoked_pin[1].clone(),
                 outbox_count, outbox_pin[1].clone(),
-                wal_count, wal_pin[1].clone())?
+                wal_count, wal_pin[1].clone(), operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert revoked_rollback == 599
@@ -1767,7 +1781,7 @@ test "negative state anchor covers revoked and outbox rollback" {
                 secret, "app.wal", 1893456000, 2, anchor_hash,
                 revoked_count, revoked_pin[1].clone(),
                 outbox_count, outbox_pin[1].clone(),
-                wal_count, wal_pin[1].clone())?
+                wal_count, wal_pin[1].clone(), operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert substituted == 599
@@ -1780,7 +1794,7 @@ test "negative state anchor covers revoked and outbox rollback" {
                 secret, "app.wal", 1893456000, 2, anchor_hash,
                 revoked_count, revoked_pin[1].clone(),
                 outbox_count, outbox_pin[1].clone(),
-                wal_count, wal_pin[1].clone())?
+                wal_count, wal_pin[1].clone(), operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert outbox_rollback == 599
@@ -1791,15 +1805,15 @@ test "negative state anchor covers revoked and outbox rollback" {
             secret, "app.wal", 1893456000, 2, anchor_hash,
             revoked_count, revoked_pin[1].clone(),
             outbox_count, outbox_pin[1].clone(),
-            wal_count, wal_pin[1].clone())?
-        let replay = handle(mut restored, request("GET", "/", "en-US", cookie))?
+            wal_count, wal_pin[1].clone(), operator_users())?
+        let replay = handle_at(mut restored, request("GET", "/", "en-US", cookie), 1893456000)?
         assert replay.body.contains("Hello, guest!")
         // A non-genesis hash pinned at count 0 is malformed.
         let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
         let bad_pin: i64 = try {
             let _ = App.new_with_external_state_anchor_v3(
                 secret, "app.wal", 1893456000, 0, zeros,
-                0, zeros, 0, zeros, 0, anchor_hash)?
+                0, zeros, 0, zeros, 0, anchor_hash, operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert bad_pin == 599
@@ -2132,7 +2146,7 @@ test "negative sign out everywhere kills every subject session only" {
 
 test "negative planted subject epoch rows and pre-epoch sessions refused" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
-        let secret = blood_security.bytes_of("reference-app-test-secret-0123456789")
+        let secret = blood_security.bytes_of("reference-app-fixture-secret-0123456789")
         let app = test_app()?
         let _ = sign_in(mut app)?
         // A pre-epoch session (old data shape, valid MAC) is
@@ -2183,7 +2197,7 @@ test "negative planted subject epoch rows and pre-epoch sessions refused" {
 
 test "negative wal rollback substitution and deletion refuse pinned boot" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
-        let secret = blood_security.bytes_of("reference-app-test-secret-0123456789")
+        let secret = blood_security.bytes_of("reference-app-fixture-secret-0123456789")
         let app = test_app()?
         let _ = sign_in(mut app)?
         assert drain_jobs(mut app, 0)? == 1
@@ -2208,7 +2222,7 @@ test "negative wal rollback substitution and deletion refuse pinned boot" {
             secret, "app.wal", 1893456000, seq, anchor_hash,
             revoked_count, revoked_pin[1].clone(),
             outbox_count, outbox_pin[1].clone(),
-            wal_count, wal_pin[1].clone())?
+            wal_count, wal_pin[1].clone(), operator_users())?
         assert pinned.audit_seq == seq
         let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
         let payload = "v1|${welcome_idempotency_key("ana@example.com")}|ana@example.com"
@@ -2217,7 +2231,7 @@ test "negative wal rollback substitution and deletion refuse pinned boot" {
             secret, "app.wal", 1893456000, seq, anchor_hash,
             revoked_count, revoked_pin[1].clone(),
             outbox_count, outbox_pin[1].clone(),
-            wal_count, wal_pin[1].clone())?
+            wal_count, wal_pin[1].clone(), operator_users())?
         assert ahead.audit_seq == seq
         // Roll the WAL back to its first record (the dispatched
         // job would vanish while outbox says D): boot refuses.
@@ -2229,7 +2243,7 @@ test "negative wal rollback substitution and deletion refuse pinned boot" {
                 secret, "app.wal", 1893456000, seq, anchor_hash,
                 revoked_count, revoked_pin[1].clone(),
                 outbox_count, outbox_pin[1].clone(),
-                wal_count, wal_pin[1].clone())?
+                wal_count, wal_pin[1].clone(), operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert rollback == 599
@@ -2249,7 +2263,7 @@ test "negative wal rollback substitution and deletion refuse pinned boot" {
                 secret, "app.wal", 1893456000, seq, anchor_hash,
                 revoked_count, revoked_pin[1].clone(),
                 outbox_count, outbox_pin[1].clone(),
-                wal_count, wal_pin[1].clone())?
+                wal_count, wal_pin[1].clone(), operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert substituted == 599
@@ -2260,7 +2274,7 @@ test "negative wal rollback substitution and deletion refuse pinned boot" {
                 secret, "app.wal", 1893456000, seq, anchor_hash,
                 revoked_count, revoked_pin[1].clone(),
                 outbox_count, outbox_pin[1].clone(),
-                wal_count, wal_pin[1].clone())?
+                wal_count, wal_pin[1].clone(), operator_users())?
             200
         } catch { std.Malformed { .. } => 599, _ => ? }
         assert deleted == 599
@@ -2274,7 +2288,7 @@ test "negative wal rollback substitution and deletion refuse pinned boot" {
             secret, "app.wal", 1893456000, seq, anchor_hash,
             revoked_count, revoked_pin[1].clone(),
             outbox_count, outbox_pin[1].clone(),
-            wal_count, wal_pin[1].clone())?
+            wal_count, wal_pin[1].clone(), operator_users())?
         assert torn_boot.audit_seq == seq
         let torn_export: i64 = try {
             let _ = state_anchor(app)?
@@ -2286,7 +2300,7 @@ test "negative wal rollback substitution and deletion refuse pinned boot" {
             secret, "app.wal", 1893456000, seq, anchor_hash,
             revoked_count, revoked_pin[1].clone(),
             outbox_count, outbox_pin[1].clone(),
-            wal_count, wal_pin[1].clone())?
+            wal_count, wal_pin[1].clone(), operator_users())?
         assert restored.audit_seq == seq
     }
 }
@@ -2577,5 +2591,165 @@ test "negative r7 limiter refill boundary and early refusals" {
         app.now = app.now + 1
         assert login_attempt(mut app, "ana@example.com", "correct horse battery staple")?.status == 303
         assert login_attempt(mut app, "ana@example.com", "correct horse battery staple")?.status == 401
+    }
+}
+
+test "production boot rejects demo secret demo users and tmp state" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // Known-public demo secret, even with operator users.
+        let demo_secret: i64 = try {
+            let _ = App.new(
+                blood_security.bytes_of("reference-app-demo-secret-0123456789"),
+                "app.wal", 1893456000, operator_users())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert demo_secret == 599
+        // Known-public test secret on the production path.
+        let test_secret: i64 = try {
+            let _ = App.new(
+                blood_security.bytes_of("reference-app-test-secret-0123456789"),
+                "app.wal", 1893456000, operator_users())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert test_secret == 599
+        // Public demo accounts on the production path.
+        let demo_accts: i64 = try {
+            let _ = App.new(
+                blood_security.bytes_of("operator-generated-secret-0123456789ab"),
+                "app.wal", 1893456000, demo_users())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert demo_accts == 599
+        // Predictable world-writable state path.
+        let tmp_path: i64 = try {
+            let _ = App.new(
+                blood_security.bytes_of("operator-generated-secret-0123456789ab"),
+                "/tmp/bloodstack-reference-app.wal", 1893456000,
+                operator_users())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert tmp_path == 599
+        // Empty and duplicate-email user tables.
+        let empty_users: i64 = try {
+            let _ = App.new(
+                blood_security.bytes_of("operator-generated-secret-0123456789ab"),
+                "app.wal", 1893456000, Vec.new<User>())?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert empty_users == 599
+        let dup = operator_users()
+        dup.push(User {
+            email: "ana@example.com",
+            name: "Ana Clone",
+            password_hash: demo_password_hash(),
+        })
+        let dup_outcome: i64 = try {
+            let _ = App.new(
+                blood_security.bytes_of("operator-generated-secret-0123456789ab"),
+                "app.wal", 1893456000, dup)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert dup_outcome == 599
+        // Positive edge: operator user with a freshly hashed
+        // operator password boots and signs in via handle_at;
+        // the public demo password does not work for her.
+        let users = Vec.new<User>()
+        users.push(User {
+            email: "ana@example.com",
+            name: "Ana",
+            password_hash: blood_security.hash_password_argon2id(
+                "operator-chosen-password-42")?,
+        })
+        let app = App.new(
+            blood_security.bytes_of("operator-generated-secret-0123456789ab"),
+            "app.wal", 1893456000, users)?
+        let home = handle_at(mut app, request("GET", "/", "en-US", ""), 1893456000)?
+        assert home.status == 200
+        let bad = browser_request(
+            "POST", "/login", "en-US",
+            home.set_cookie.split(";")[0].clone())
+        bad.form.insert("csrf", csrf_from(home.body))
+        bad.form.insert("email", "ana@example.com")
+        bad.form.insert("password", "correct horse battery staple")
+        assert handle_at(mut app, bad, 1893456000)?.status == 401
+        let home2 = handle_at(mut app, request("GET", "/", "en-US", ""), 1893456000)?
+        let good = browser_request(
+            "POST", "/login", "en-US",
+            home2.set_cookie.split(";")[0].clone())
+        good.form.insert("csrf", csrf_from(home2.body))
+        good.form.insert("email", "ana@example.com")
+        good.form.insert("password", "operator-chosen-password-42")
+        assert handle_at(mut app, good, 1893456000)?.status == 303
+    }
+}
+
+test "production app refuses frozen clock and expires by handle_at" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let users = Vec.new<User>()
+        users.push(User {
+            email: "ana@example.com",
+            name: "Ana",
+            password_hash: blood_security.hash_password_argon2id(
+                "operator-chosen-password-42")?,
+        })
+        let app = App.new(
+            blood_security.bytes_of("operator-generated-secret-0123456789ab"),
+            "app.wal", 1893456000, users)?
+        // Plain handle() on a production app: fail closed, no
+        // session minted on the frozen boot-time clock.
+        let frozen = handle(mut app, request("GET", "/", "en-US", ""))?
+        assert frozen.status == 500
+        assert frozen.set_cookie.is_empty()
+        // Non-positive adapter clock: also fail closed.
+        assert handle_at(mut app, request("GET", "/", "en-US", ""), 0)?.status == 500
+        // Sign in at t, still signed in at t+3599, expired at
+        // t+3601 -- expiry follows the adapter clock, and a
+        // plain handle() in between cannot revive it.
+        let home = handle_at(mut app, request("GET", "/", "en-US", ""), 1893456000)?
+        let login = browser_request(
+            "POST", "/login", "en-US",
+            home.set_cookie.split(";")[0].clone())
+        login.form.insert("csrf", csrf_from(home.body))
+        login.form.insert("email", "ana@example.com")
+        login.form.insert("password", "operator-chosen-password-42")
+        let signed = handle_at(mut app, login, 1893456000)?
+        assert signed.status == 303
+        let cookie = signed.set_cookie.split(";")[0].clone()
+        let alive = handle_at(
+            mut app, request("GET", "/", "en-US", cookie), 1893456000 + 3599)?
+        assert alive.body.contains("Hello, ana@example.com!")
+        assert handle(mut app, request("GET", "/", "en-US", cookie))?.status == 500
+        let expired = handle_at(
+            mut app, request("GET", "/", "en-US", cookie), 1893456000 + 3601)?
+        assert expired.body.contains("Hello, guest!")
+        // Worker clock: production drain_jobs refuses 0.
+        let drain: i64 = try {
+            let _ = drain_jobs(mut app, 0)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert drain == 599
+        assert drain_jobs(mut app, 1893456000000)? >= 0
+    }
+}
+
+test "home page is one bounded page even at quota scale" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let i: i64 = 1
+        loop {
+            if i > 51 { break }
+            app.notes.push(Note {
+                id: i, owner: "ana@example.com",
+                title: "Bounded note ${i}",
+            })
+            i = i + 1
+        }
+        app.next_note_id = 52
+        let page1 = handle(mut app, request("GET", "/", "en-US", cookie))?
+        assert page1.body.contains("Bounded note 50<")
+        assert !page1.body.contains("Bounded note 51<")
+        assert page1.body.contains("51 notes")
+        assert page1.body.contains("/?cursor=")
     }
 }

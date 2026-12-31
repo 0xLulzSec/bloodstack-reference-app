@@ -385,7 +385,10 @@ fn template_allowed(e: Engine, name: str) -> bool {
 }
 
 // Register a template, validating first: a source that fails to
-// parse never replaces a working template of the same name.
+// parse or that this engine's lint policy rejects never replaces
+// a working template of the same name, and a rejected source is
+// not stored at all -- relaxing strict/lint afterwards must not
+// resurrect a template the host was told was refused.
 pub fn Engine.add_checked(mut e: Engine, name: str, source: str) -> Result<u64, str> {
     if !valid_template_name(name) {
         return .Err("invalid template name: ${name}")
@@ -406,10 +409,10 @@ pub fn Engine.add_checked(mut e: Engine, name: str, source: str) -> Result<u64, 
         return .Err(message)
     }
     let lint_error = compiled.lint_error.clone()
-    e.compiled.insert(name.clone(), compiled)
     if lint_enforced(e, lint_error) {
         return .Err(lint_error)
     }
+    e.compiled.insert(name.clone(), compiled)
     .Ok(1)
 }
 
@@ -1372,24 +1375,32 @@ fn css_hex_escape(cp: u64) -> str {
 fn css_escape(s: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(s.len() + 16)
     let i: u64 = 0
+    // Character position (not byte offset) and the first codepoint,
+    // for the CSS identifier-start rules below.
+    let pos: u64 = 0
+    let first_cp: u64 = 0
     loop {
         if i >= s.len() { break }
         let decoded = decode_cp(s, i)
         let cp = decoded.0
         let safe_char = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
             (cp >= 48 && cp <= 57) || cp == 45 || cp == 95
-        if safe_char && i > 0 {
-            push_cp(mut buf, cp)
-        } else if safe_char && cp >= 48 && cp <= 57 {
-            // A leading digit is escaped as its hex codepoint
-            // ('0' is \30 , not the decimal \48 which CSS would
-            // read back as 'H').
-            buf.push_str(css_hex_escape(cp))
-        } else if safe_char {
+        let digit = cp >= 48 && cp <= 57
+        // A digit cannot start a CSS identifier, and neither can
+        // a digit right after a leading hyphen ("-1a" is not an
+        // identifier; "--1" is a custom-property name and stays).
+        // Such digits are escaped as their hex codepoint ('0' is
+        // \30 , not the decimal \48 which CSS reads back as 'H').
+        // A lone "-" is not an identifier either.
+        let bad_start = (digit && (pos == 0 || (pos == 1 && first_cp == 45))) ||
+            (cp == 45 && pos == 0 && decoded.1 >= s.len())
+        if safe_char && !bad_start {
             push_cp(mut buf, cp)
         } else {
             buf.push_str(css_hex_escape(cp))
         }
+        if pos == 0 { first_cp = cp }
+        pos = pos + 1
         i = i + decoded.1
     }
     buf.to_str() ?? "".clone()
@@ -1969,7 +1980,76 @@ fn entity_codepoint(body: str) -> u64 {
     0
 }
 
+// Replace with the output budget enforced BEFORE allocating the
+// result: count exact non-overlapping occurrences first, compute
+// the exact result length with overflow-safe arithmetic, and
+// refuse over-budget results instead of building them (a chained
+// replace could otherwise amplify a small string toward
+// gigabytes, and consuming the result with |length/|first would
+// bypass the rendered-output cap entirely). A no-match or
+// shrinking replace is judged by its exact result, not by a
+// worst-case bound, so large replacement strings that never land
+// are not refused.
+fn replace_capped(s: str, from: str, to: str) -> Result<str, str> {
+    let count: u64 = 0
+    let pos: u64 = 0
+    loop {
+        let found = find_opt(s, from, pos)
+        if found is .None { break }
+        let at = match found { .Some(idx) => idx, .None => pos }
+        count = count + 1
+        pos = at + from.len()
+    }
+    if count == 0 {
+        if s.len() > MAX_TEMPLATE_OUTPUT_BYTES {
+            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+        }
+        return .Ok(s.clone())
+    }
+    if to.len() >= from.len() {
+        // Result is at least s.len() and grows by
+        // count * (to.len() - from.len()).
+        if s.len() > MAX_TEMPLATE_OUTPUT_BYTES {
+            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+        }
+        let extra_per = to.len() - from.len()
+        if extra_per > 0 &&
+            count > (MAX_TEMPLATE_OUTPUT_BYTES - s.len()) / extra_per {
+            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+        }
+    } else {
+        // Shrinking: exact result, and count * shrink <= s.len()
+        // because every occurrence lies inside s, so no overflow.
+        let result_len = s.len() - count * (from.len() - to.len())
+        if result_len > MAX_TEMPLATE_OUTPUT_BYTES {
+            return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+        }
+    }
+    .Ok(s.replace(from, to))
+}
+
 fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, v: Value, filter: Filter) -> Result<(Value, bool), str> {
+    let r = apply_filter_inner(e, ctx, mut stack, mut env, v, filter)
+    if r is .Err(msg) { return .Err(msg.clone()) }
+    let pair = match r { .Ok(x) => x, .Err(_) => (Value.Null, false) }
+    // Intermediate-string budget: no filter may hand the next
+    // stage a string past the output cap. Replace/join check
+    // before allocating (unbounded amplification); the remaining
+    // filters amplify by a bounded factor, so checking the
+    // result here keeps every chain step within a small multiple
+    // of the cap instead of compounding without limit.
+    let result_len = match pair.0 {
+        .Text(t) => t.len(),
+        .Safe(t) => t.len(),
+        _ => 0,
+    }
+    if result_len > MAX_TEMPLATE_OUTPUT_BYTES {
+        return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+    }
+    .Ok(pair)
+}
+
+fn apply_filter_inner(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut env: Env, v: Value, filter: Filter) -> Result<(Value, bool), str> {
     let was_safe = is_safe(v)
     match filter {
         .Raw => {
@@ -2078,6 +2158,25 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
                 .Text(t) => { for x in char_values(t) { parts.push(escape_value(x)) } },
                 .Safe(t) => { for x in char_values(t) { parts.push(escape_value(x)) } },
                 _ => return .Err("join needs a list, map, or string".clone()),
+            }
+            // Same pre-allocation budget as replace: a long list
+            // with a large separator must not build an over-cap
+            // string just to have the output check refuse it.
+            let joined_len: u64 = 0
+            let part_index: u64 = 0
+            loop {
+                if part_index >= parts.len() { break }
+                if part_index > 0 {
+                    if sep.len() > MAX_TEMPLATE_OUTPUT_BYTES - joined_len {
+                        return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+                    }
+                    joined_len = joined_len + sep.len()
+                }
+                if parts[part_index].len() > MAX_TEMPLATE_OUTPUT_BYTES - joined_len {
+                    return .Err("template output exceeds ${MAX_TEMPLATE_OUTPUT_BYTES} byte budget")
+                }
+                joined_len = joined_len + parts[part_index].len()
+                part_index = part_index + 1
             }
             .Ok((.Safe(std.text.join(parts, sep)), true))
         },
@@ -2209,7 +2308,10 @@ fn apply_filter(e: Engine, ctx: Map<str, Value>, mut stack: Vec<LoopItems>, mut 
             if from.is_empty() {
                 return .Err("replace needs a non-empty search string".clone())
             }
-            .Ok((text_or_safe(display(v).replace(from, to), was_safe), was_safe))
+            let replaced = replace_capped(display(v), from, to)
+            if replaced is .Err(msg) { return .Err(msg.clone()) }
+            let replaced_text = match replaced { .Ok(t) => t, .Err(_) => "".clone() }
+            .Ok((text_or_safe(replaced_text, was_safe), was_safe))
         },
         .First => match v {
             .List(xs) => {

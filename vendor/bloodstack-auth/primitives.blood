@@ -92,5 +92,9 @@ pub fn sanitize_log_field(s: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Buffer holds only ASCII or bytes copied from a valid str,
+    // so it is valid UTF-8 by construction; Err is unreachable
+    // and still fails closed to empty rather than partial text.
+    let buf_r = try buf.to_str()
+    match buf_r { .Ok(v) => v, .Err(_) => "" }
 }

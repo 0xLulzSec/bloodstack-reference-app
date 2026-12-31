@@ -630,6 +630,20 @@ pub fn Meter.record_histogram_ctx(mut m: Meter, name: str, description: str, uni
             target = m.histograms[idx].points.len() - 1
         }
     }
+    // Hand-built point guards (OTEL-03): a short bucket_counts vec
+    // would trap on indexing, count/bucket at u64::MAX would trap
+    // on +1, and invalid stored bounds render invalid OTLP.
+    if !valid_bounds(m.histograms[idx].bounds)
+        || m.histograms[idx].points[target].bucket_counts.len()
+            != m.histograms[idx].bounds.len() + 1
+        || bucket >= m.histograms[idx].points[target].bucket_counts.len()
+        || m.histograms[idx].points[target].count
+            == 18446744073709551615
+        || m.histograms[idx].points[target].bucket_counts[bucket]
+            == 18446744073709551615 {
+        m.dropped_recordings = m.dropped_recordings + 1
+        return false
+    }
     if !finite(m.histograms[idx].points[target].sum + value) {
         m.dropped_recordings = m.dropped_recordings + 1
         return false
@@ -704,8 +718,14 @@ pub fn histogram_quantile(bounds: Vec<f64>, p: HistPoint, q: f64) -> Option<f64>
     if p.count == 0 || !finite(q) || q < 0.0 || q > 1.0 { return .None }
     if !valid_bounds(bounds) { return .None }
     if p.bucket_counts.len() != bounds.len() + 1 { return .None }
+    if !finite(p.sum) || !finite(p.min) || !finite(p.max) { return .None }
+    // Overflow-safe total (OTEL-03): hand-built counts such as
+    // [u64::MAX, 1] must return None, never trap on addition.
     let total: u64 = 0
-    for c in p.bucket_counts { total = total + c }
+    for c in p.bucket_counts {
+        if c > p.count || total > p.count - c { return .None }
+        total = total + c
+    }
     if total != p.count { return .None }
     let rank = q * p.count.to_f64()
     let seen: f64 = 0.0

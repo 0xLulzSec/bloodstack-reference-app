@@ -42,6 +42,15 @@ Notes on the selection:
   through the other. The app mints and verifies through
   `bloodstack_auth`; passwords and headers go through
   `blood_security`.
-- Updating a vendored package means re-copying its modules and
-  re-running `blood test` at the root; there is no lockfile pinning
-  these copies to an upstream revision.
+- Updating a vendored package means running
+  `scripts/sync-vendor.sh <siblings-dir>` from the repo root: it
+  re-copies the modules above from clean sibling checkouts
+  (dirty sources are refused), regenerates `vendor.lock` with
+  each source commit/branch plus the SHA-256 of every vendored
+  file, and CI verifies those hashes before check/test. Re-run
+  `blood test` at the root after a sync.
+- Last sync (2026-12-31, hardening/qc-pass): template
+  7342b86, auth 4712d0e, i18n 19b4098, queue 70f696e (main),
+  security 58b9784, otel 504d28a, orm b7fd776 -- full commits
+  in `vendor.lock`. Source packages were still being fixed in
+  parallel, so re-sync once their hardening branches land.

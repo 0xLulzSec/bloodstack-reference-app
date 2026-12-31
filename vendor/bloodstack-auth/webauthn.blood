@@ -11,7 +11,8 @@ namespace bloodstack_auth
 //
 // Scope, stated plainly:
 // - Attestation formats: "none" (attStmt must be empty) and
-//   "packed" self-attestation (no x5c) with an EdDSA signature are
+//   "packed" self-attestation (no x5c) with an EdDSA, ES256/384/512,
+//   or RS256/384/512 signature matching the credential alg is
 //   verified. Packed with an x5c chain, and every other format
 //   (tpm, android-key, android-safetynet, apple, fido-u2f), fail
 //   closed: certificate-chain and metadata validation are not
@@ -32,7 +33,11 @@ pub fn hex_encode(bs: Vec<u8>) -> str {
         buf.push_byte(hex_upper(bs[i] & 15))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Buffer holds only ASCII or bytes copied from a valid str,
+    // so it is valid UTF-8 by construction; Err is unreachable
+    // and still fails closed to empty rather than partial text.
+    let buf_r = try buf.to_str()
+    match buf_r { .Ok(v) => v, .Err(_) => "" }
 }
 
 pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
@@ -536,6 +541,27 @@ priv fn rp_id_error(rp_id: str) -> str {
             return "rp id label is malformed"
         }
     }
+    // A public suffix is not a registrable domain: an RP ID of
+    // co.uk or github.io would scope credentials to every site
+    // under it. This is a built-in list of common ICANN
+    // second-level and private suffixes, not the full PSL;
+    // callers with exotic suffixes must still check the PSL.
+    for suffix in [
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+        "com.au", "net.au", "org.au", "co.nz", "org.nz", "net.nz",
+        "com.br", "com.cn", "net.cn", "org.cn", "com.tw", "org.tw",
+        "co.jp", "co.kr", "co.in", "com.mx", "com.ar", "com.co",
+        "co.za", "com.sg", "com.hk", "com.pl", "com.tr", "com.vn",
+        "github.io", "gitlab.io", "herokuapp.com", "appspot.com",
+        "firebaseapp.com", "web.app", "netlify.app", "vercel.app",
+        "pages.dev", "workers.dev", "s3.amazonaws.com",
+        "azurewebsites.net", "cloudfront.net", "blogspot.com",
+        "wordpress.com", "tumblr.com", "githubusercontent.com",
+    ] {
+        if rp_id == suffix {
+            return "rp id must not be a public suffix"
+        }
+    }
     ""
 }
 
@@ -552,7 +578,9 @@ priv fn origin_host(origin: str) -> str {
         let close = (try authority.find("]")).ok()
         if close is .None { return "" }
         let ci = close ?? 0
-        return authority[0..ci + 1].clone()
+        let bracketed = authority[0..ci].clone()
+        bracketed.push("]")
+        return bracketed
     }
     let colon = (try authority.find(":")).ok()
     if colon is .Some(ci) {
@@ -595,6 +623,8 @@ priv fn origin_error(origin: str, rp_id: str) -> str {
     if host == rp_id { return "" }
     if host.ends_with(".${rp_id}") { return "" }
     if rp_id == "localhost" && host.ends_with(".localhost") { return "" }
+    if rp_id == "localhost"
+        && (host == "[::1]" || host == "127.0.0.1") { return "" }
     "origin host is not within the rp id scope"
 }
 
@@ -1006,6 +1036,10 @@ pub fn parse_client_extension_outputs(json: str) -> Result<WebAuthnExtensions, s
     for name in keys {
         e = extension_name_error(name)
         if !e.is_empty() { return .Err(e) }
+        if name != "credProps" && name != "appid"
+            && name != "largeBlob" {
+            return .Err("unknown client extension output is refused: ${name}")
+        }
         out.names.push(name.clone())
     }
     if keys.contains("credProps") {
@@ -1129,6 +1163,8 @@ priv fn extensions_from_cbor(map: CborValue, raw: Vec<u8>) -> Result<WebAuthnExt
                 return .Err("appid extension must be a boolean")
             }
             out.appid_used = value.bool_value
+        } else if key.text_value != "largeBlob" {
+            return .Err("unknown authenticator extension is refused")
         } else if key.text_value == "largeBlob" {
             if value.kind != "map" {
                 return .Err("largeBlob extension must be a map")
@@ -1414,6 +1450,12 @@ pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json
     }
     e = check_auth_data_common(ceremony, auth)
     if !e.is_empty() { return .Err(e) }
+    // The appid extension changes the effective RP ID hash;
+    // this package does not apply it, so an assertion claiming
+    // it was used is refused rather than silently mis-scoped.
+    if auth.extensions.appid_used {
+        return .Err("appid extension is not applied by this package")
+    }
     if !cose_alg_supported(auth.cose_key.alg) {
         return .Err("credential alg cannot be verified by this package")
     }
@@ -1631,6 +1673,12 @@ pub fn verify_webauthn_authentication(ceremony: WebAuthnCeremony, stored: Stored
     }
     e = check_auth_data_common(ceremony, auth)
     if !e.is_empty() { return .Err(e) }
+    // The appid extension changes the effective RP ID hash;
+    // this package does not apply it, so an assertion claiming
+    // it was used is refused rather than silently mis-scoped.
+    if auth.extensions.appid_used {
+        return .Err("appid extension is not applied by this package")
+    }
     let key_r = parse_cose_key(stored.public_key_cose)
     let key = match key_r {
         .Ok(v) => v,

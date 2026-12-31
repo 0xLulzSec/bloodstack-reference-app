@@ -170,5 +170,5 @@ pub fn sanitize_log_field(s: str) -> str {
             i = i + 1
         }
     }
-    buf.to_str() ?? ""
+    str_from_valid_bytes(buf)
 }
