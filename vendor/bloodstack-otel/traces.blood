@@ -60,7 +60,8 @@ pub fn attrs_key(input: Vec<Attr>) -> str {
         let i: u64 = 0
         loop {
             if i >= attrs.len() { break }
-            if !used[i] && (best >= attrs.len() || attrs[i].key < attrs[best].key) { best = i }
+            if !used[i] && (best >= attrs.len()
+                || ascii_lower(attrs[i].key) < ascii_lower(attrs[best].key)) { best = i }
             i = i + 1
         }
         used[best] = true
@@ -71,7 +72,11 @@ pub fn attrs_key(input: Vec<Attr>) -> str {
             else { a.s.clone() }
         let tag = if a.kind == 1 { "i" } else if a.kind == 2 { "f" }
             else if a.kind == 3 { "b" } else { "s" }
-        out.push("${a.key.len()}:${a.key}=${tag}:${v.len()}:${v};")
+        // Canonical lowercase key (OTEL-02): dedup is case-insensitive,
+        // so identity must be too — "http.route" and "HTTP.ROUTE"
+        // with the same value are ONE series, not two.
+        let canon_key = ascii_lower(a.key)
+        out.push("${canon_key.len()}:${canon_key}=${tag}:${v.len()}:${v};")
         n = n + 1
     }
     out
@@ -143,7 +148,7 @@ pub fn json_escape(s: str) -> str {
         } else { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "[REDACTED]"
 }
 
 pub fn json_str(s: str) -> str { "\"${json_escape(s)}\"" }
@@ -165,7 +170,13 @@ pub fn attr_json(raw: Attr) -> str {
 }
 
 pub fn attr_json_for(signal: u64, raw: Attr, caller_entries: Vec<str>) -> str {
-    let a = sanitize_attr_for(signal, raw, caller_entries)
+    attr_json_clean(sanitize_attr_for(signal, raw, caller_entries))
+}
+
+// Renders an attribute that has ALREADY passed sanitize_attr_for /
+// normalize_attrs_for. attrs_json_for uses this so export does not
+// re-sanitise (and re-scan) every attribute a second time (OTEL-04).
+fn attr_json_clean(a: Attr) -> str {
     if a.kind == 1 {
         return "{\"key\":${json_str(a.key)},\"value\":{\"intValue\":\"${a.i}\"}}"
     }
@@ -192,7 +203,7 @@ pub fn attrs_json_for(signal: u64, attrs: Vec<Attr>, caller_entries: Vec<str>) -
     loop {
         if i >= clean.len() { break }
         if i > 0 { out.push(",") }
-        out.push(attr_json_for(signal, clean[i], caller_entries))
+        out.push(attr_json_clean(clean[i]))
         i = i + 1
     }
     out.push("]")
@@ -614,11 +625,22 @@ pub fn max_span_links() -> u64 { 128 }
 // span: 128 events x 128 attrs x 1 KiB values would otherwise make
 // a single span export megabytes, times 4096 buffered spans.
 pub fn max_span_event_link_attrs() -> u64 { 2048 }
+// Byte twin of the count budget (OTEL-01): 2048 attrs x 1 KiB values
+// is still 2 MiB per span; cumulative event/link attribute bytes
+// are capped too.
+pub fn max_span_event_link_attr_bytes() -> u64 { 65536 }
 
 fn span_event_link_attr_total(s: Span) -> u64 {
     let total: u64 = 0
     for e in s.events { total = total + e.attrs.len() }
     for l in s.links { total = total + l.attrs.len() }
+    total
+}
+
+fn span_event_link_attr_bytes(s: Span) -> u64 {
+    let total: u64 = 0
+    for e in s.events { total = total + attr_set_bytes(e.attrs) }
+    for l in s.links { total = total + attr_set_bytes(l.attrs) }
     total
 }
 
@@ -648,7 +670,12 @@ pub fn Span.set_attr(mut s: Span, attr: Attr) {
         s.dropped_attrs = s.dropped_attrs + 1
         return
     }
-    s.attrs = upsert_attr(s.attrs, sanitize_attr_for(signal_trace(), attr, s.allowed_keys))
+    let clean = sanitize_attr_for(signal_trace(), attr, s.allowed_keys)
+    if attr_set_projected_bytes(s.attrs, clean) > max_attr_set_bytes() {
+        s.dropped_attrs = s.dropped_attrs + 1
+        return
+    }
+    s.attrs = upsert_attr(s.attrs, clean)
 }
 pub fn Span.set_str(mut s: Span, key: str, value: str) { s.set_attr(attr_str(key, value)) }
 pub fn Span.set_int(mut s: Span, key: str, value: i64) { s.set_attr(attr_int(key, value)) }
@@ -666,6 +693,11 @@ pub fn Span.add_event(mut s: Span, name: str, time_ns: u64, attrs: Vec<Attr>) {
     let budget = if used >= max_span_event_link_attrs() { 0 }
         else { max_span_event_link_attrs() - used }
     let kept = cap_attrs_to_budget(clean.attrs, budget)
+    let byte_budget = if span_event_link_attr_bytes(s)
+        >= max_span_event_link_attr_bytes() { 0 }
+        else { max_span_event_link_attr_bytes()
+            - span_event_link_attr_bytes(s) }
+    kept = cap_attrs_to_byte_budget(kept, byte_budget)
     let budget_dropped = clean.attrs.len() - kept.len()
     s.events.push(SpanEvent {
         name: truncate_str(sanitize_text(name), 256), time_ns: time_ns,
@@ -684,6 +716,11 @@ pub fn Span.add_link(mut s: Span, context: SpanContext, attrs: Vec<Attr>) {
     let budget = if used >= max_span_event_link_attrs() { 0 }
         else { max_span_event_link_attrs() - used }
     let kept = cap_attrs_to_budget(clean.attrs, budget)
+    let byte_budget = if span_event_link_attr_bytes(s)
+        >= max_span_event_link_attr_bytes() { 0 }
+        else { max_span_event_link_attr_bytes()
+            - span_event_link_attr_bytes(s) }
+    kept = cap_attrs_to_byte_budget(kept, byte_budget)
     let budget_dropped = clean.attrs.len() - kept.len()
     s.links.push(SpanLink {
         context: context.clone(), attrs: kept,
@@ -769,7 +806,12 @@ pub fn Resource.with_attr(mut r: Resource, attr: Attr) {
         r.dropped_attrs = r.dropped_attrs + 1
         return
     }
-    r.attrs = upsert_attr(r.attrs, sanitize_attr_for(signal_resource(), attr, r.allowed_keys))
+    let clean = sanitize_attr_for(signal_resource(), attr, r.allowed_keys)
+    if attr_set_projected_bytes(r.attrs, clean) > max_attr_set_bytes() {
+        r.dropped_attrs = r.dropped_attrs + 1
+        return
+    }
+    r.attrs = upsert_attr(r.attrs, clean)
 }
 
 // Allowlist one extra resource attribute key (exact) or prefix.
@@ -813,6 +855,11 @@ pub struct Tracer {
 
 pub fn max_finished_spans() -> u64 { 4096 }
 pub fn default_max_recording_per_second() -> u64 { 10000 }
+// Hard ceiling clamped at USE (OTEL-03): the fields are pub, so a
+// hand-built/mutated Tracer with sampler_permille = u64::MAX or a
+// huge rate limit must not disable sampling/rate limiting past
+// what the setters allow.
+pub fn max_recording_per_second_cap() -> u64 { 20000 }
 
 fn clamp_permille(n: u64) -> u64 { if n > 1000 { 1000 } else { n } }
 
@@ -890,7 +937,9 @@ pub fn Tracer.with_remote_parent_permille(mut t: Tracer, permille: u64) {
 }
 
 pub fn Tracer.with_rate_limit(mut t: Tracer, max_per_second: u64) {
-    t.max_recording_per_second = max_per_second
+    t.max_recording_per_second = if max_per_second > max_recording_per_second_cap() {
+        max_recording_per_second_cap()
+    } else { max_per_second }
 }
 
 // Keyed sampling bucket. An unkeyed hash of the trace ID lets an
@@ -939,7 +988,10 @@ fn trace_permille_keyed(trace_id: str, salt: u64) -> u64 {
 // Admits a recording span under the per-second rate limit. Excess
 // spans become non-recording (and unsampled downstream).
 priv fn Tracer.admit(mut t: Tracer, start_ns: u64) -> bool {
-    if t.max_recording_per_second == 0 {
+    let rate_limit = if t.max_recording_per_second > max_recording_per_second_cap() {
+        max_recording_per_second_cap()
+    } else { t.max_recording_per_second }
+    if rate_limit == 0 {
         t.rate_limited = t.rate_limited + 1
         return false
     }
@@ -953,7 +1005,7 @@ priv fn Tracer.admit(mut t: Tracer, start_ns: u64) -> bool {
         t.window_start_ns = start_ns
         t.window_count = 0
     }
-    if t.window_count >= t.max_recording_per_second {
+    if t.window_count >= rate_limit {
         t.rate_limited = t.rate_limited + 1
         return false
     }
@@ -963,7 +1015,7 @@ priv fn Tracer.admit(mut t: Tracer, start_ns: u64) -> bool {
 
 pub fn Tracer.start_root(mut t: Tracer, name: str, kind: u64, start_ns: u64) -> Span {
     let trace_id = t.ids.next_trace_id()
-    let sampled = trace_permille_keyed(trace_id, sampling_salt(t)) < t.sampler_permille && t.admit(start_ns)
+    let sampled = trace_permille_keyed(trace_id, sampling_salt(t)) < clamp_permille(t.sampler_permille) && t.admit(start_ns)
     let ctx = SpanContext {
         trace_id: trace_id, span_id: t.ids.next_span_id(),
         sampled: sampled, tracestate: "", remote: false,
@@ -980,10 +1032,10 @@ pub fn Tracer.start_child(mut t: Tracer, parent: SpanContext, name: str, kind: u
     // sits under sampler_permille in the same bucket, so its
     // children still inherit; trusting an upstream wholesale stays
     // available via with_remote_parent_permille(1000).
-    let cap = if parent.remote { t.remote_parent_permille }
-        else if t.sampler_permille > t.remote_parent_permille {
-            t.sampler_permille
-        } else { t.remote_parent_permille }
+    let cap = if parent.remote { clamp_permille(t.remote_parent_permille) }
+        else if clamp_permille(t.sampler_permille) > clamp_permille(t.remote_parent_permille) {
+            clamp_permille(t.sampler_permille)
+        } else { clamp_permille(t.remote_parent_permille) }
     let wanted = parent.sampled
         && trace_permille_keyed(parent.trace_id, sampling_salt(t)) < cap
     let sampled = wanted && t.admit(start_ns)
@@ -1025,9 +1077,9 @@ fn Tracer.span_admissible(t: Tracer, s: Span) -> bool {
     if !s.recording || !s.context.sampled || !s.context.is_valid() {
         return false
     }
-    let cap = if t.sampler_permille > t.remote_parent_permille {
-        t.sampler_permille
-    } else { t.remote_parent_permille }
+    let cap = if clamp_permille(t.sampler_permille) > clamp_permille(t.remote_parent_permille) {
+        clamp_permille(t.sampler_permille)
+    } else { clamp_permille(t.remote_parent_permille) }
     trace_permille_keyed(s.context.trace_id, sampling_salt(t)) < cap
 }
 
@@ -1042,8 +1094,89 @@ fn Tracer.span_buffered(t: Tracer, s: Span) -> bool {
     false
 }
 
+// Bounds a (possibly hand-built) span before it enters the finished
+// buffer (OTEL-01/03): attribute sets are normalised (count + byte
+// budget), events/links truncated to their caps with a cumulative
+// event/link attribute count+byte budget, free text truncated. A
+// hand-built span therefore cannot park megabytes per span in the
+// 4096-span buffer.
+fn cap_span_for_buffer(input: Span) -> Span {
+    let s = input.clone()
+    s.name = truncate_str(sanitize_text(s.name), 256)
+    s.status_message = truncate_str(sanitize_text(s.status_message), max_attr_value_len())
+    let clean_attrs = normalize_attrs_for(
+        signal_trace(), s.attrs, max_attrs_per_set(), s.allowed_keys)
+    s.dropped_attrs = s.dropped_attrs + clean_attrs.dropped
+    s.attrs = clean_attrs.attrs
+    let events = Vec.new<SpanEvent>()
+    let attr_count: u64 = 0
+    let attr_bytes: u64 = 0
+    let examined_events: u64 = 0
+    for e in s.events {
+        examined_events = examined_events + 1
+        if examined_events > 1024 {
+            // Count the unexamined tail arithmetically.
+            s.dropped_events = s.dropped_events
+                + (s.events.len() - examined_events + 1)
+            break
+        }
+        if events.len() >= max_span_events() {
+            s.dropped_events = s.dropped_events + 1
+            continue
+        }
+        let clean = normalize_attrs_for(
+            signal_trace(), e.attrs, max_attrs_per_set(), s.allowed_keys)
+        let kept = cap_attrs_to_budget(clean.attrs,
+            if attr_count >= max_span_event_link_attrs() { 0 }
+            else { max_span_event_link_attrs() - attr_count })
+        kept = cap_attrs_to_byte_budget(kept,
+            if attr_bytes >= max_span_event_link_attr_bytes() { 0 }
+            else { max_span_event_link_attr_bytes() - attr_bytes })
+        attr_count = attr_count + kept.len()
+        attr_bytes = attr_bytes + attr_set_bytes(kept)
+        events.push(SpanEvent {
+            name: truncate_str(sanitize_text(e.name), 256),
+            time_ns: e.time_ns, attrs: kept,
+            dropped_attrs: e.dropped_attrs + clean.dropped
+                + (clean.attrs.len() - kept.len()),
+        })
+    }
+    s.events = events
+    let links = Vec.new<SpanLink>()
+    let examined_links: u64 = 0
+    for l in s.links {
+        examined_links = examined_links + 1
+        if examined_links > 1024 {
+            s.dropped_links = s.dropped_links
+                + (s.links.len() - examined_links + 1)
+            break
+        }
+        if links.len() >= max_span_links() || !l.context.is_valid() {
+            s.dropped_links = s.dropped_links + 1
+            continue
+        }
+        let clean = normalize_attrs_for(
+            signal_trace(), l.attrs, max_attrs_per_set(), s.allowed_keys)
+        let kept = cap_attrs_to_budget(clean.attrs,
+            if attr_count >= max_span_event_link_attrs() { 0 }
+            else { max_span_event_link_attrs() - attr_count })
+        kept = cap_attrs_to_byte_budget(kept,
+            if attr_bytes >= max_span_event_link_attr_bytes() { 0 }
+            else { max_span_event_link_attr_bytes() - attr_bytes })
+        attr_count = attr_count + kept.len()
+        attr_bytes = attr_bytes + attr_set_bytes(kept)
+        links.push(SpanLink {
+            context: l.context.clone(), attrs: kept,
+            dropped_attrs: l.dropped_attrs + clean.dropped
+                + (clean.attrs.len() - kept.len()),
+        })
+    }
+    s.links = links
+    s
+}
+
 pub fn Tracer.finish(mut t: Tracer, span: Span, end_ns: u64) -> bool {
-    let s = span.clone()
+    let s = cap_span_for_buffer(span)
     if !s.ended { let _ = s.end(end_ns) }
     if s.end_ns < s.start_ns { s.end_ns = s.start_ns }
     if !t.span_admissible(s) || t.span_buffered(s) {
@@ -1095,7 +1228,7 @@ pub fn Tracer.requeue(mut t: Tracer, spans: Vec<Span>) -> u64 {
         } else if t.finished.len() >= max_finished_spans() {
             t.overflow_dropped = t.overflow_dropped + 1
         } else {
-            t.finished.push(s.clone())
+            t.finished.push(cap_span_for_buffer(s))
             accepted = accepted + 1
         }
     }

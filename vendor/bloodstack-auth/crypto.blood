@@ -15,7 +15,7 @@ namespace bloodstack_auth
 // private keys. There is deliberately no signing or key generation.
 //
 // RSA keys are accepted from 2048 to 4096 bits with an odd public
-// exponent of at most 64 bits. The encoded message is compared in
+// exponent of at most 32 bits (4 bytes). The encoded message is compared in
 // full, in constant time, against the expected EMSA-PKCS1-v1_5
 // encoding, so no prefix-parsing shortcut exists. ECDSA public
 // points are checked on-curve, r and s must lie in [1, n-1], and
@@ -919,6 +919,36 @@ pub fn ecdsa_der_to_raw(der: Vec<u8>, coord_len: u64) -> Result<Vec<u8>, str> {
 // prime-order base point B (586666...66) is valid and is
 // deliberately not in this list.
 
+priv struct EdPoint {
+    x: Vec<u64>
+    y: Vec<u64>
+    z: Vec<u64>
+    t: Vec<u64>
+}
+
+// Extended-coordinate addition for the twisted Edwards curve
+// -x^2 + y^2 = 1 + d x^2 y^2 (a = -1), all values in
+// Montgomery form modulo p = 2^255 - 19. d2 is 2*d.
+priv fn ed_add(ctx: MontCtx, d2: Vec<u64>, p1: EdPoint, p2: EdPoint) -> EdPoint {
+    let a = mont_mul(ctx, mont_submod(ctx, p1.y, p1.x),
+        mont_submod(ctx, p2.y, p2.x))
+    let b = mont_mul(ctx, mont_addmod(ctx, p1.y, p1.x),
+        mont_addmod(ctx, p2.y, p2.x))
+    let c = mont_mul(ctx, mont_mul(ctx, d2, p1.t), p2.t)
+    let zz = mont_mul(ctx, p1.z, p2.z)
+    let d = mont_addmod(ctx, zz, zz)
+    let e = mont_submod(ctx, b, a)
+    let f = mont_submod(ctx, d, c)
+    let g = mont_addmod(ctx, d, c)
+    let h = mont_addmod(ctx, b, a)
+    EdPoint {
+        x: mont_mul(ctx, e, f),
+        y: mont_mul(ctx, g, h),
+        z: mont_mul(ctx, f, g),
+        t: mont_mul(ctx, e, h),
+    }
+}
+
 pub fn ed25519_point_valid(enc: Vec<u8>) -> bool {
     if enc.len() != 32 { return false }
     // y (sign bit masked) must be canonical: y < 2^255 - 19.
@@ -931,19 +961,7 @@ pub fn ed25519_point_valid(enc: Vec<u8>) -> bool {
             if enc[i] != 0xff { all_ff = false }
             i = i + 1
         }
-        // y >= 2^255 - 19 exactly when the low bytes are all
-        // 0xff and byte 0 is at least 0xed.
         if all_ff && enc[0] >= 0xed { return false }
-        if enc[0] >= 0xed {
-            let rest_ff = true
-            let j: u64 = 1
-            loop {
-                if j >= 31 { break }
-                if enc[j] != 0xff { rest_ff = false }
-                j = j + 1
-            }
-            if rest_ff { return false }
-        }
     }
     // hex_encode is uppercase; the list below is lowercase.
     let hex = std.text.ascii_lower_str(hex_encode(enc))
@@ -965,7 +983,81 @@ pub fn ed25519_point_valid(enc: Vec<u8>) -> bool {
     ] {
         if hex == bad { return false }
     }
-    true
+    // On-curve and prime-order subgroup, not just a blacklist:
+    // recover x from y (x^2 = (y^2-1)/(d y^2+1)), refusing when
+    // no x exists (e.g. y = 2), then require [L]P = identity so
+    // mixed-order points with a torsion component are refused.
+    let p_bytes = ec_hex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed")
+    let ctx = mont_ctx(p_bytes)
+    let y_be = Vec.new<u8>()
+    let yi: u64 = 0
+    loop {
+        if yi >= 32 { break }
+        let b = enc[31 - yi]
+        y_be.push(if yi == 0 { b & 0x7f } else { b })
+        yi = yi + 1
+    }
+    let y_bn = bn_from_bytes(y_be, ctx.n)
+    if bn_cmp(y_bn, ctx.m) >= 0 { return false }
+    let ym = mont_to(ctx, y_bn)
+    let one = ctx.r_mod.clone()
+    let d_mont = mont_to(ctx, bn_from_bytes(ec_hex(
+        "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3"),
+        ctx.n))
+    let y2 = mont_mul(ctx, ym, ym)
+    let u = mont_submod(ctx, y2, one)
+    let v = mont_addmod(ctx, mont_mul(ctx, d_mont, y2), one)
+    // x = (u/v)^((p+3)/8); then v x^2 must be u, or -u after
+    // multiplying x by sqrt(-1). Anything else is off-curve.
+    let v_inv = mont_pow(ctx, v, ec_hex(
+        "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeb"))
+    let ratio = mont_mul(ctx, u, v_inv)
+    let xm = mont_pow(ctx, ratio, ec_hex(
+        "0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"))
+    let vx2 = mont_mul(ctx, v, mont_mul(ctx, xm, xm))
+    if bn_cmp(vx2, u) != 0 {
+        let sqrt_m1 = mont_to(ctx, bn_from_bytes(ec_hex(
+            "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0"),
+            ctx.n))
+        xm = mont_mul(ctx, xm, sqrt_m1)
+        let vx2b = mont_mul(ctx, v, mont_mul(ctx, xm, xm))
+        if bn_cmp(vx2b, u) != 0 { return false }
+    }
+    // Negative zero: x = 0 with the sign bit set is not a
+    // canonical encoding.
+    if bn_is_zero(mont_from(ctx, xm)) && enc[31] & 0x80 != 0 {
+        return false
+    }
+    // [L]P must be the identity (x = 0, y = z in extended form).
+    let d2 = mont_addmod(ctx, d_mont, d_mont)
+    let point = EdPoint {
+        x: xm.clone(),
+        y: ym.clone(),
+        z: one.clone(),
+        t: mont_mul(ctx, xm, ym),
+    }
+    let result = EdPoint {
+        x: bn_zero(ctx.n), y: one.clone(), z: one.clone(),
+        t: bn_zero(ctx.n),
+    }
+    let order = ec_hex(
+        "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed")
+    let bi: u64 = 0
+    loop {
+        if bi >= order.len() { break }
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 { break }
+            result = ed_add(ctx, d2, result, result)
+            if (order[bi] >> (7 - bit).to_u8()) & 1 == 1 {
+                result = ed_add(ctx, d2, result, point)
+            }
+            bit = bit + 1
+        }
+        bi = bi + 1
+    }
+    bn_is_zero(result.x) && bn_cmp(result.y, result.z) == 0
+        && !bn_is_zero(result.z)
 }
 
 pub fn ed25519_signature_canonical(sig: Vec<u8>) -> bool {

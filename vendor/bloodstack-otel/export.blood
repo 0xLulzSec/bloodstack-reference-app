@@ -5,6 +5,16 @@ namespace bloodstack_otel
 // string to <collector>/v1/traces|metrics|logs with Content-Type
 // application/json. 64-bit integers are strings, per protobuf JSON.
 
+// Hard byte ceiling for one OTLP payload (OTEL-01): count caps
+// alone permit theoretical GB exports (20k points x 128 attrs x
+// 1 KiB, 4096 spans/logs likewise) and re-sanitising all of it.
+// Export stops adding items before the ceiling; the payload stays
+// valid JSON and callers batch the remainder (peek/ack).
+pub fn max_export_payload_bytes() -> u64 { 1048576 }
+// Per-span rendered ceiling: one span (attrs + 128 events + 128
+// links) cannot dominate a payload.
+pub fn max_span_export_bytes() -> u64 { 262144 }
+
 // Honest droppedAttributesCount at export (differential r3): the
 // recorded ingest count plus whatever export itself truncates
 // (over the 128 cap, invalid keys, case-duplicates) for THIS
@@ -78,19 +88,32 @@ fn span_json(s: Span) -> str {
     // Cumulative event+link attribute budget, enforced again at
     // export for hand-built spans that bypassed add_event/add_link.
     let attr_budget = max_span_event_link_attrs()
+    let attr_byte_budget = max_span_event_link_attr_bytes()
     let i: u64 = 0
+    let emitted_events: u64 = 0
+    let byte_skipped_events: u64 = 0
     loop {
         if i >= s.events.len() || i >= max_span_events() { break }
-        if i > 0 { out.push(",") }
         let e = s.events[i]
         let kept = cap_attrs_to_budget(e.attrs, attr_budget)
+        kept = cap_attrs_to_byte_budget(kept, attr_byte_budget)
+        let piece = "{\"timeUnixNano\":\"${e.time_ns}\",\"name\":${json_str(truncate_str(sanitize_text(e.name), 256))},\"attributes\":${attrs_json_for(signal_trace(), kept, s.allowed_keys)},\"droppedAttributesCount\":${honest_dropped_kept(e.attrs, kept, e.dropped_attrs, s.allowed_keys)}}"
+        if out.len() + piece.len() + 1 > max_span_export_bytes() {
+            byte_skipped_events = byte_skipped_events + 1
+            i = i + 1
+            continue
+        }
+        if emitted_events > 0 { out.push(",") }
+        out.push(piece)
+        emitted_events = emitted_events + 1
         attr_budget = attr_budget - kept.len()
-        out.push("{\"timeUnixNano\":\"${e.time_ns}\",\"name\":${json_str(truncate_str(sanitize_text(e.name), 256))},\"attributes\":${attrs_json_for(signal_trace(), kept, s.allowed_keys)},\"droppedAttributesCount\":${honest_dropped_kept(e.attrs, kept, e.dropped_attrs, s.allowed_keys)}}")
+        attr_byte_budget = attr_byte_budget - attr_set_bytes(kept)
         i = i + 1
     }
-    let skipped_events = if s.events.len() > max_span_events() {
-        s.events.len() - max_span_events()
-    } else { 0 }
+    let skipped_events = byte_skipped_events
+        + if s.events.len() > max_span_events() {
+            s.events.len() - max_span_events()
+        } else { 0 }
     out.push("],\"droppedEventsCount\":${s.dropped_events + skipped_events},\"links\":[")
     let j: u64 = 0
     let emitted_links: u64 = 0
@@ -106,14 +129,22 @@ fn span_json(s: Span) -> str {
             j = j + 1
             continue
         }
-        if emitted_links > 0 { out.push(",") }
-        out.push("{\"traceId\":${json_str(l.context.trace_id)},\"spanId\":${json_str(l.context.span_id)}")
-        if !clean_tracestate(l.context.tracestate).is_empty() {
-            out.push(",\"traceState\":${json_str(clean_tracestate(l.context.tracestate))}")
-        }
         let kept = cap_attrs_to_budget(l.attrs, attr_budget)
+        kept = cap_attrs_to_byte_budget(kept, attr_byte_budget)
+        let piece = "{\"traceId\":${json_str(l.context.trace_id)},\"spanId\":${json_str(l.context.span_id)}"
+        if !clean_tracestate(l.context.tracestate).is_empty() {
+            piece.push(",\"traceState\":${json_str(clean_tracestate(l.context.tracestate))}")
+        }
+        piece.push(",\"attributes\":${attrs_json_for(signal_trace(), kept, s.allowed_keys)},\"droppedAttributesCount\":${honest_dropped_kept(l.attrs, kept, l.dropped_attrs, s.allowed_keys)}}")
+        if out.len() + piece.len() + 1 > max_span_export_bytes() {
+            skipped_links = skipped_links + 1
+            j = j + 1
+            continue
+        }
+        if emitted_links > 0 { out.push(",") }
+        out.push(piece)
         attr_budget = attr_budget - kept.len()
-        out.push(",\"attributes\":${attrs_json_for(signal_trace(), kept, s.allowed_keys)},\"droppedAttributesCount\":${honest_dropped_kept(l.attrs, kept, l.dropped_attrs, s.allowed_keys)}}")
+        attr_byte_budget = attr_byte_budget - attr_set_bytes(kept)
         emitted_links = emitted_links + 1
         j = j + 1
     }
@@ -134,10 +165,15 @@ pub fn otlp_traces_json(resource: Resource, scope: Scope, spans: Vec<Span>) -> s
     let emitted: u64 = 0
     loop {
         // One payload carries at most a full finished-span buffer;
-        // callers batch larger volumes with peek/ack.
-        if i >= spans.len() || emitted >= max_finished_spans() { break }
+        // callers batch larger volumes with peek/ack. Examined and
+        // rendered bytes are capped too (OTEL-01): a hand-built vec
+        // of invalid/huge spans cannot make export unbounded.
+        if i >= spans.len() || emitted >= max_finished_spans()
+            || i >= 16384 { break }
         let rendered = span_json(spans[i])
         if !rendered.is_empty() {
+            if out.len() + rendered.len() + 64
+                > max_export_payload_bytes() { break }
             if emitted > 0 { out.push(",") }
             out.push(rendered)
             emitted = emitted + 1
@@ -175,13 +211,17 @@ fn point_json(p: MetricPoint, allowed_keys: Vec<str>) -> str {
     out
 }
 
-fn points_json(points: Vec<MetricPoint>, allowed_keys: Vec<str>) -> str {
+fn points_json(points: Vec<MetricPoint>, allowed_keys: Vec<str>, byte_budget: u64) -> str {
     let out = "["
     let i: u64 = 0
+    let emitted: u64 = 0
     loop {
         if i >= points.len() { break }
-        if i > 0 { out.push(",") }
-        out.push(point_json(points[i], allowed_keys))
+        let piece = point_json(points[i], allowed_keys)
+        if out.len() + piece.len() + 1 > byte_budget { break }
+        if emitted > 0 { out.push(",") }
+        out.push(piece)
+        emitted = emitted + 1
         i = i + 1
     }
     out.push("]")
@@ -192,7 +232,9 @@ fn f64_list_json(xs: Vec<f64>) -> str {
     let out = "["
     let i: u64 = 0
     loop {
-        if i >= xs.len() { break }
+        // Bounds are capped at 256 by valid_bounds; never render a
+        // hand-built list of millions (OTEL-03).
+        if i >= xs.len() || i >= 256 { break }
         if i > 0 { out.push(",") }
         out.push(json_f64(xs[i]))
         i = i + 1
@@ -205,7 +247,7 @@ fn u64_str_list_json(xs: Vec<u64>) -> str {
     let out = "["
     let i: u64 = 0
     loop {
-        if i >= xs.len() { break }
+        if i >= xs.len() || i >= 257 { break }
         if i > 0 { out.push(",") }
         out.push("\"${xs[i]}\"")
         i = i + 1
@@ -226,44 +268,91 @@ fn take_points(points: Vec<MetricPoint>, budget: u64) -> Vec<MetricPoint> {
     out
 }
 
+// A histogram point is exportable only when its shape is internally
+// consistent (OTEL-03): bucket_counts length matches bounds+1, the
+// overflow-safe bucket total equals count, and sum/min/max are
+// finite. Hand-built points failing this are skipped, never
+// rendered as invalid OTLP.
+fn hist_point_exportable(bounds: Vec<f64>, p: HistPoint) -> bool {
+    if p.bucket_counts.len() != bounds.len() + 1 { return false }
+    if !finite(p.sum) || !finite(p.min) || !finite(p.max) { return false }
+    let total: u64 = 0
+    for c in p.bucket_counts {
+        if c > p.count || total > p.count - c { return false }
+        total = total + c
+    }
+    total == p.count
+}
+
 pub fn otlp_metrics_json(m: Meter) -> str {
     let metrics = Vec.new<str>()
     // Emitted points across the payload are capped by the meter's
     // total point budget (clamped), even for hand-built meters.
+    // Rendered bytes and examined instruments are capped too
+    // (OTEL-01): count caps alone allow a GB payload.
     let point_budget = clamped_total_point_limit(m)
+    let bytes_used: u64 = 0
+    let examined: u64 = 0
     for c in m.counters {
+        examined = examined + 1
+        if examined > 100000 || point_budget == 0
+            || bytes_used >= max_export_payload_bytes() { break }
         if c.points.is_empty() || !valid_metric_name(c.name) { continue }
-        if point_budget == 0 { break }
         let kept = take_points(c.points, point_budget)
         point_budget = point_budget - kept.len()
-        metrics.push("{\"name\":${json_str(c.name)},\"description\":${json_str(truncate_str(sanitize_text(c.description), 1024))},\"unit\":${json_str(if valid_unit(c.unit) { c.unit.clone() } else { "" })},\"sum\":{\"dataPoints\":${points_json(kept, m.allowed_keys)},\"aggregationTemporality\":2,\"isMonotonic\":${c.monotonic}}}")
+        let remaining = max_export_payload_bytes() - bytes_used
+        let piece = "{\"name\":${json_str(c.name)},\"description\":${json_str(truncate_str(sanitize_text(c.description), 1024))},\"unit\":${json_str(if valid_unit(c.unit) { c.unit.clone() } else { "" })},\"sum\":{\"dataPoints\":${points_json(kept, m.allowed_keys, remaining)},\"aggregationTemporality\":2,\"isMonotonic\":${c.monotonic}}}"
+        if bytes_used + piece.len() + 1 > max_export_payload_bytes() { break }
+        bytes_used = bytes_used + piece.len() + 1
+        metrics.push(piece)
     }
     for g in m.gauges {
+        examined = examined + 1
+        if examined > 100000 || point_budget == 0
+            || bytes_used >= max_export_payload_bytes() { break }
         if g.points.is_empty() || !valid_metric_name(g.name) { continue }
-        if point_budget == 0 { break }
         let kept = take_points(g.points, point_budget)
         point_budget = point_budget - kept.len()
-        metrics.push("{\"name\":${json_str(g.name)},\"description\":${json_str(truncate_str(sanitize_text(g.description), 1024))},\"unit\":${json_str(if valid_unit(g.unit) { g.unit.clone() } else { "" })},\"gauge\":{\"dataPoints\":${points_json(kept, m.allowed_keys)}}}")
+        let remaining = max_export_payload_bytes() - bytes_used
+        let piece = "{\"name\":${json_str(g.name)},\"description\":${json_str(truncate_str(sanitize_text(g.description), 1024))},\"unit\":${json_str(if valid_unit(g.unit) { g.unit.clone() } else { "" })},\"gauge\":{\"dataPoints\":${points_json(kept, m.allowed_keys, remaining)}}}"
+        if bytes_used + piece.len() + 1 > max_export_payload_bytes() { break }
+        bytes_used = bytes_used + piece.len() + 1
+        metrics.push(piece)
     }
     for h in m.histograms {
+        examined = examined + 1
+        if examined > 100000 || point_budget == 0
+            || bytes_used >= max_export_payload_bytes() { break }
         if h.points.is_empty() || !valid_metric_name(h.name) { continue }
-        if point_budget == 0 { break }
+        // Invalid hand-built bounds (millions of bounds, non-finite,
+        // non-ascending) skip the instrument entirely (OTEL-03).
+        if !valid_bounds(h.bounds) { continue }
         let pts = "["
         let i: u64 = 0
         let emit_here = if h.points.len() > point_budget { point_budget }
             else { h.points.len() }
         point_budget = point_budget - emit_here
+        let emitted_pts: u64 = 0
         loop {
             if i >= emit_here { break }
-            if i > 0 { pts.push(",") }
             let p = h.points[i]
-            pts.push("{\"attributes\":${attrs_json_for(signal_metric(), p.attrs, m.allowed_keys)},\"startTimeUnixNano\":\"${p.start_ns}\",\"timeUnixNano\":\"${p.time_ns}\",\"count\":\"${p.count}\",\"sum\":${json_f64(p.sum)},\"bucketCounts\":${u64_str_list_json(p.bucket_counts)},\"explicitBounds\":${f64_list_json(h.bounds)},\"min\":${json_f64(p.min)},\"max\":${json_f64(p.max)}")
-            pts.push(exemplar_json(p.exemplar_trace_id, p.exemplar_span_id, p.exemplar_value, p.exemplar_time_ns))
-            pts.push("}")
             i = i + 1
+            if !hist_point_exportable(h.bounds, p) { continue }
+            let piece = "{\"attributes\":${attrs_json_for(signal_metric(), p.attrs, m.allowed_keys)},\"startTimeUnixNano\":\"${p.start_ns}\",\"timeUnixNano\":\"${p.time_ns}\",\"count\":\"${p.count}\",\"sum\":${json_f64(p.sum)},\"bucketCounts\":${u64_str_list_json(p.bucket_counts)},\"explicitBounds\":${f64_list_json(h.bounds)},\"min\":${json_f64(p.min)},\"max\":${json_f64(p.max)}"
+            piece.push(exemplar_json(p.exemplar_trace_id, p.exemplar_span_id, p.exemplar_value, p.exemplar_time_ns))
+            piece.push("}")
+            if bytes_used + pts.len() + piece.len() + 256
+                > max_export_payload_bytes() { break }
+            if emitted_pts > 0 { pts.push(",") }
+            pts.push(piece)
+            emitted_pts = emitted_pts + 1
         }
         pts.push("]")
-        metrics.push("{\"name\":${json_str(h.name)},\"description\":${json_str(truncate_str(sanitize_text(h.description), 1024))},\"unit\":${json_str(if valid_unit(h.unit) { h.unit.clone() } else { "" })},\"histogram\":{\"dataPoints\":${pts},\"aggregationTemporality\":2}}")
+        if emitted_pts == 0 { continue }
+        let piece = "{\"name\":${json_str(h.name)},\"description\":${json_str(truncate_str(sanitize_text(h.description), 1024))},\"unit\":${json_str(if valid_unit(h.unit) { h.unit.clone() } else { "" })},\"histogram\":{\"dataPoints\":${pts},\"aggregationTemporality\":2}}"
+        if bytes_used + piece.len() + 1 > max_export_payload_bytes() { break }
+        bytes_used = bytes_used + piece.len() + 1
+        metrics.push(piece)
     }
     let joined = std.text.join(metrics, ",")
     "{\"resourceMetrics\":[{\"resource\":${resource_json(m.resource)},\"scopeMetrics\":[{\"scope\":${scope_json(m.scope)},\"metrics\":[${joined}]}]}]}"
@@ -281,17 +370,23 @@ pub fn otlp_logs_json(resource: Resource, scope: Scope, records: Vec<LogRecord>)
         // forged TRACE/FATAL (differential r4), matching
         // Logger.log/requeue and invalid-span export.
         if !valid_severity(r.severity_number) { continue }
-        if emitted > 0 { out.push(",") }
-        emitted = emitted + 1
         let sev = r.severity_number
-        out.push("{\"timeUnixNano\":\"${r.time_ns}\",\"observedTimeUnixNano\":\"${r.observed_ns}\"")
-        out.push(",\"severityNumber\":${sev},\"severityText\":${json_str(severity_name(sev))}")
-        out.push(",\"body\":{\"stringValue\":${json_str(sanitize_text(r.body))}},\"attributes\":${attrs_json_for(signal_log(), r.attrs, r.allowed_keys)},\"droppedAttributesCount\":${honest_dropped_for(signal_log(), r.attrs, r.dropped_attrs, r.allowed_keys)}")
+        let piece = "{\"timeUnixNano\":\"${r.time_ns}\",\"observedTimeUnixNano\":\"${r.observed_ns}\""
+        piece.push(",\"severityNumber\":${sev},\"severityText\":${json_str(severity_name(sev))}")
+        piece.push(",\"body\":{\"stringValue\":${json_str(sanitize_text(r.body))}},\"attributes\":${attrs_json_for(signal_log(), r.attrs, r.allowed_keys)},\"droppedAttributesCount\":${honest_dropped_for(signal_log(), r.attrs, r.dropped_attrs, r.allowed_keys)}")
         if valid_trace_id(r.trace_id) && valid_span_id(r.span_id) {
             let flags: u64 = if r.sampled { 1 } else { 0 }
-            out.push(",\"traceId\":${json_str(r.trace_id)},\"spanId\":${json_str(r.span_id)},\"flags\":${flags}")
+            piece.push(",\"traceId\":${json_str(r.trace_id)},\"spanId\":${json_str(r.span_id)},\"flags\":${flags}")
         }
-        out.push("}")
+        piece.push("}")
+        // Byte ceiling (OTEL-01): stop before the payload exceeds
+        // it; remaining records stay for the next batch.
+        if out.len() + piece.len() + 64 > max_export_payload_bytes() {
+            break
+        }
+        if emitted > 0 { out.push(",") }
+        out.push(piece)
+        emitted = emitted + 1
     }
     out.push("]}]}]}")
     out
@@ -329,61 +424,227 @@ pub fn sdk_self_metrics_json(t: Tracer, l: Logger, m: Meter, now_ns: u64) -> str
 // Collector base URL guard. https anywhere; http only to loopback
 // (localhost / 127.0.0.1 / [::1]) so payloads and API keys never go
 // plaintext to a remote collector. Userinfo, query, fragment,
-// whitespace/control, and backslashes are refused.
+// whitespace/control, and backslashes are refused. Hosts are
+// canonical (OTEL-04): DNS labels without underscores or edge
+// hyphens, numeric hosts only as canonical dotted-quad IPv4 (no
+// 999.1.1.1, 0x7f.0.0.1, or 127.1 shorthand a downstream parser
+// might canonicalise differently), bracketed hosts only as real
+// IPv6. Path segments may not be "." / ".." in raw or
+// percent-encoded form, nor carry encoded separators, so
+// appending /v1/<signal> cannot be rerouted by downstream
+// normalisation. Private/metadata https collectors stay allowed
+// here (internal collectors are legitimate); callers whose base
+// URL is not fully trusted use valid_otlp_base_public /
+// otlp_endpoint_public, which also refuse private, loopback,
+// link-local, and metadata hosts.
 pub fn valid_otlp_base(base: str) -> bool {
+    otlp_base_host(base) != ""
+}
+
+pub fn valid_otlp_base_public(base: str) -> bool {
+    let host = otlp_base_host(base)
+    if host.is_empty() { return false }
+    !host_is_private_or_metadata(host)
+}
+
+fn otlp_base_host(base: str) -> str {
     let b = base.trim()
-    if b.is_empty() || b.len() > 2048 { return false }
+    if b.is_empty() || b.len() > 2048 { return "" }
     let i: u64 = 0
     loop {
         if i >= b.len() { break }
         let c = b.byte(i)
-        if c <= 32 || c >= 127 || c == 92 || c == 63 || c == 35 { return false }
+        if c <= 32 || c >= 127 || c == 92 || c == 63 || c == 35 { return "" }
         i = i + 1
     }
     let rest = ""
     let secure = false
     if b.starts_with("https://") { rest = b[8..b.len()].clone(); secure = true }
     else if b.starts_with("http://") { rest = b[7..b.len()].clone() }
-    else { return false }
-    if rest.is_empty() { return false }
-    // authority = up to first '/'
+    else { return "" }
+    if rest.is_empty() { return "" }
     let slash = (try rest.find("/")).ok() ?? rest.len()
     let authority = rest[0..slash]
-    if authority.is_empty() { return false }
-    // no userinfo
-    if (try authority.find("@")).ok() is .Some(_) { return false }
-    // host[:port]; bracketed IPv6 keeps its colons inside []
+    if authority.is_empty() { return "" }
+    if (try authority.find("@")).ok() is .Some(_) { return "" }
+    if slash < rest.len() && !valid_base_path(rest[slash..rest.len()]) {
+        return ""
+    }
     let host = authority.clone()
     if authority.starts_with("[") {
         let close = (try authority.find("]")).ok() ?? authority.len()
-        if close >= authority.len() { return false }
-        host = authority[0..close + 1].clone()
+        if close >= authority.len() { return "" }
+        host = authority[0..close].clone()
+        host.push("]")
         let tail = authority[close + 1..authority.len()]
         if !tail.is_empty() {
             if !tail.starts_with(":") || !valid_port(tail[1..tail.len()]) {
-                return false
+                return ""
             }
         }
+        if !valid_ipv6_literal(host[1..host.len() - 1]) { return "" }
     } else {
         let colon = (try authority.find(":")).ok() ?? authority.len()
         if colon < authority.len() {
             host = authority[0..colon].clone()
-            if !valid_port(authority[colon + 1..authority.len()]) { return false }
+            if !valid_port(authority[colon + 1..authority.len()]) { return "" }
         }
-        if host.is_empty() { return false }
+        if !valid_host_labels(host) { return "" }
+    }
+    if secure { return host }
+    let h = ascii_lower(host)
+    if h == "localhost" || h == "127.0.0.1" || h == "[::1]" {
+        return host
+    }
+    ""
+}
+
+fn valid_base_path(path: str) -> bool {
+    let segments = path.split("/")
+    let idx: u64 = 0
+    for seg in segments {
+        // Empty segment followed by content = "//" inside the path
+        // (normalisation differential); leading empties and a run
+        // of trailing slashes are fine (endpoint trims them).
+        if seg.is_empty() && idx > 0 {
+            let rest_empty = true
+            let ri = idx
+            loop {
+                if ri >= segments.len() { break }
+                if !segments[ri].is_empty() { rest_empty = false }
+                ri = ri + 1
+            }
+            if !rest_empty { return false }
+        }
+        let lower = ascii_lower(seg)
+        if lower == "." || lower == ".." { return false }
+        if contains_sub(lower, "%2e") || contains_sub(lower, "%2f")
+            || contains_sub(lower, "%5c") { return false }
+        idx = idx + 1
+    }
+    true
+}
+
+fn valid_host_labels(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.starts_with(".") || host.ends_with(".") { return false }
+    let labels = host.split(".")
+    let all_numeric = true
+    for label in labels {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
         let j: u64 = 0
         loop {
-            if j >= host.len() { break }
-            let c = host.byte(j)
+            if j >= label.len() { break }
+            let c = label.byte(j)
             let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
-                || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95
+                || (c >= 97 && c <= 122) || c == 45
             if !ok { return false }
+            if c < 48 || c > 57 { all_numeric = false }
             j = j + 1
         }
+        // Hex-ish numeric forms (0x7f) are not DNS labels here.
+        let lower = ascii_lower(label)
+        if lower.starts_with("0x") { return false }
     }
-    if secure { return true }
+    // A purely numeric host must be a canonical dotted quad.
+    if all_numeric { return parse_ipv4(host).len() == 4 }
+    true
+}
+
+// Canonical dotted-quad octets, or an empty vec: exactly four
+// decimal octets 0-255 with no leading zeros.
+fn parse_ipv4(host: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let parts = host.split(".")
+    if parts.len() != 4 { return out }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return Vec.new<u64>() }
+        if part.len() > 1 && part.starts_with("0") {
+            return Vec.new<u64>()
+        }
+        let v: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= part.len() { break }
+            let c = part.byte(j)
+            if c < 48 || c > 57 { return Vec.new<u64>() }
+            v = v * 10 + (c - 48).to_u64()
+            j = j + 1
+        }
+        if v > 255 { return Vec.new<u64>() }
+        out.push(v)
+    }
+    out
+}
+
+fn valid_ipv6_literal(s: str) -> bool {
+    if s.is_empty() || s.len() > 45 { return false }
+    if !contains_sub(s, ":") { return false }
+    if contains_sub(s, ":::") { return false }
+    if s.starts_with(":") && !s.starts_with("::") { return false }
+    if s.ends_with(":") && !s.ends_with("::") { return false }
+    let groups = s.split(":")
+    let nonempty: u64 = 0
+    let empties: u64 = 0
+    let gi: u64 = 0
+    for g in groups {
+        if g.is_empty() {
+            empties = empties + 1
+        } else if contains_sub(g, ".") {
+            // Embedded IPv4 only as the final group.
+            if gi + 1 != groups.len() || parse_ipv4(g).len() != 4 {
+                return false
+            }
+            nonempty = nonempty + 2
+        } else {
+            if g.len() > 4 { return false }
+            let j: u64 = 0
+            loop {
+                if j >= g.len() { break }
+                if !is_hex_byte(g.byte(j)) { return false }
+                j = j + 1
+            }
+            nonempty = nonempty + 1
+        }
+        gi = gi + 1
+    }
+    if empties > 0 {
+        // "::" compression: at most one run, total groups < 8.
+        if empties > 2 { return false }
+        return nonempty < 8
+    }
+    nonempty == 8
+}
+
+fn host_is_private_or_metadata(host: str) -> bool {
     let h = ascii_lower(host)
-    h == "localhost" || h == "127.0.0.1" || h == "[::1]"
+    if h == "localhost" || h.ends_with(".localhost")
+        || h.ends_with(".local") || h.ends_with(".internal")
+        || h == "metadata" || h == "metadata.google.internal" {
+        return true
+    }
+    if h.starts_with("[") {
+        let inner = h[1..h.len() - 1].clone()
+        if inner == "::1" || inner == "::" { return true }
+        // fe80::/10 link-local, fc00::/7 unique-local.
+        let first = inner.split(":")[0].clone()
+        if first.len() >= 2 {
+            let p = first[0..2]
+            if p == "fe" || p == "fc" || p == "fd" { return true }
+        }
+        return false
+    }
+    let octets = parse_ipv4(h)
+    if octets.len() != 4 { return false }
+    let a = octets[0]
+    let b = octets[1]
+    a == 0 || a == 10 || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 224
 }
 
 fn valid_port(port: str) -> bool {
@@ -403,8 +664,22 @@ fn valid_port(port: str) -> bool {
 // signal: "traces" | "metrics" | "logs". Trailing slashes on the base
 // are trimmed; an unknown signal or invalid base returns "".
 pub fn otlp_endpoint(base: str, signal: str) -> str {
+    otlp_endpoint_impl(base, signal, false)
+}
+
+// Endpoint for a base URL that is not fully trusted: additionally
+// refuses private/loopback/link-local/metadata collector hosts, so
+// an attacker-influenced base cannot aim payloads + API key at a
+// cloud metadata service or internal host (OTEL-04).
+pub fn otlp_endpoint_public(base: str, signal: str) -> str {
+    otlp_endpoint_impl(base, signal, true)
+}
+
+fn otlp_endpoint_impl(base: str, signal: str, public_only: bool) -> str {
     if signal != "traces" && signal != "metrics" && signal != "logs" { return "" }
-    if !valid_otlp_base(base) { return "" }
+    if public_only {
+        if !valid_otlp_base_public(base) { return "" }
+    } else if !valid_otlp_base(base) { return "" }
     let b = base.trim()
     loop {
         if b.len() <= 1 || !b.ends_with("/") { break }
@@ -450,4 +725,118 @@ pub fn otlp_headers_for(base: str, api_key: str) -> Option<Vec<Header>> {
     let headers = otlp_headers(api_key)
     if headers.is_empty() { return .None }
     .Some(headers)
+}
+
+// ---------- exporter (serialization only, no transport) ----------
+
+// One ready-to-send OTLP/HTTP JSON request: POST `body` to `url`
+// with `headers`. Building a request performs no I/O; this package
+// has no network client, batching timer, or retry loop, so nothing
+// here claims delivery. The caller owns transport and scheduling,
+// and only acks a peeked batch after its own POST succeeds.
+pub struct OtlpRequest {
+    pub signal: str
+    pub url: str
+    pub headers: Vec<Header>
+    pub body: str
+}
+
+// Minimal honest exporter: binds a validated collector base URL and
+// API key to the payload builders above, so endpoint, headers, and
+// body for a signal cannot drift apart (e.g. traces body POSTed to
+// the logs endpoint, or headers built for a different base).
+// Construction fails closed (None) on an invalid base or an invalid
+// non-empty API key; every use re-validates, because the fields are
+// pub and a hand-built or mutated exporter must not smuggle an
+// http-to-remote or metadata base past the constructor checks.
+pub struct OtlpExporter {
+    pub base: str
+    pub api_key: str
+    // True: additionally refuse private/loopback/link-local/metadata
+    // collector hosts (see valid_otlp_base_public). Use for a base
+    // URL that is not fully trusted.
+    pub public_only: bool
+}
+
+fn otlp_exporter_checked(base: str, api_key: str, public_only: bool) -> Option<OtlpExporter> {
+    let base_ok = if public_only {
+        valid_otlp_base_public(base)
+    } else {
+        valid_otlp_base(base)
+    }
+    if !base_ok { return .None }
+    if !api_key.is_empty() && !valid_api_key(api_key) { return .None }
+    .Some(OtlpExporter {
+        base: base.clone(), api_key: api_key.clone(),
+        public_only: public_only,
+    })
+}
+
+// Exporter for a deliberate collector (https anywhere, http only to
+// loopback; private collectors allowed). Pass "" as api_key for an
+// unauthenticated local collector. None on invalid base/key.
+pub fn OtlpExporter.new(base: str, api_key: str) -> Option<OtlpExporter> {
+    otlp_exporter_checked(base, api_key, false)
+}
+
+// Exporter for a base URL that is not fully trusted: private,
+// loopback, link-local, and metadata hosts are refused, so an
+// attacker-influenced base cannot aim payloads and the API key at
+// an internal service. None on invalid base/key.
+pub fn OtlpExporter.new_public(base: str, api_key: str) -> Option<OtlpExporter> {
+    otlp_exporter_checked(base, api_key, true)
+}
+
+// "<base>/v1/<signal>" for traces|metrics|logs, or "" when the
+// signal is unknown or the (possibly mutated) base no longer
+// validates under this exporter's policy.
+pub fn OtlpExporter.endpoint(e: OtlpExporter, signal: str) -> str {
+    otlp_endpoint_impl(e.base, signal, e.public_only)
+}
+
+// Content-Type (+ Authorization when a key is set), or None when
+// the base or key no longer validates. Never returns partial
+// headers a caller could POST by accident.
+pub fn OtlpExporter.headers(e: OtlpExporter) -> Option<Vec<Header>> {
+    let base_ok = if e.public_only {
+        valid_otlp_base_public(e.base)
+    } else {
+        valid_otlp_base(e.base)
+    }
+    if !base_ok { return .None }
+    let headers = otlp_headers(e.api_key)
+    if headers.is_empty() { return .None }
+    .Some(headers)
+}
+
+fn otlp_request(e: OtlpExporter, signal: str, body: str) -> Option<OtlpRequest> {
+    let url = e.endpoint(signal)
+    if url.is_empty() { return .None }
+    let headers = e.headers() ?? Vec.new<Header>()
+    if headers.is_empty() { return .None }
+    .Some(OtlpRequest {
+        signal: signal.clone(), url: url,
+        headers: headers, body: body.clone(),
+    })
+}
+
+// Traces request from the tracer's finished spans. Peek semantics:
+// nothing is drained, so a failed POST loses nothing; ack the
+// peeked count on the tracer only after the POST succeeds. None
+// when the exporter config no longer validates.
+pub fn OtlpExporter.traces_request(e: OtlpExporter, mut t: Tracer) -> Option<OtlpRequest> {
+    otlp_request(e, "traces", t.peek_json())
+}
+
+// Metrics request for the meter's current cumulative points.
+// Metrics are not drained or acked; each request is a full snapshot
+// under the payload byte ceiling.
+pub fn OtlpExporter.metrics_request(e: OtlpExporter, m: Meter) -> Option<OtlpRequest> {
+    otlp_request(e, "metrics", otlp_metrics_json(m))
+}
+
+// Logs request from the logger's buffered records, peek semantics
+// like traces_request: ack on the logger after a successful POST.
+pub fn OtlpExporter.logs_request(e: OtlpExporter, mut l: Logger) -> Option<OtlpRequest> {
+    otlp_request(e, "logs", l.peek_json())
 }

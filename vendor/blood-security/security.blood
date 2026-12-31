@@ -23,10 +23,29 @@ pub fn bytes_of(s: str) -> Vec<u8> {
     out
 }
 
-pub fn str_of(bs: Vec<u8>) -> str {
+// Decode bytes as UTF-8, fail-closed: invalid UTF-8 is an Err,
+// never "" -- collapsing it to the empty string would let two
+// different invalid inputs compare equal (and equal to a real
+// empty value) in a caller that compares the result.
+pub fn str_of(bs: Vec<u8>) -> Result<str, str> {
     let buf = std.bytes.Bytes.new()
     for b in bs { buf.push_byte(b) }
-    buf.to_str() ?? ""
+    match try buf.to_str() {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid utf-8"),
+    }
+}
+
+// For buffers this package builds itself from ASCII-only output
+// (hex, base64) or by byte-preserving transforms of a valid str
+// (redaction, log sanitizing): the contents are valid UTF-8 by
+// construction, so the Err arm is unreachable. Never use this on
+// caller-supplied bytes -- that is what str_of is for.
+fn str_from_valid_bytes(buf: std.bytes.Bytes) -> str {
+    match try buf.to_str() {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
 }
 
 fn hex_digit(n: u8) -> u8 {
@@ -39,7 +58,7 @@ pub fn hex_encode(bs: Vec<u8>) -> str {
         buf.push_byte(hex_digit(b >> 4))
         buf.push_byte(hex_digit(b & 15))
     }
-    buf.to_str() ?? ""
+    str_from_valid_bytes(buf)
 }
 
 fn hex_val(b: u8) -> i64 {
@@ -98,7 +117,7 @@ pub fn b64url_encode(bs: Vec<u8>) -> str {
         if has2 { buf.push_byte(B64.byte(b2 & 63)) }
         i = i + 3
     }
-    buf.to_str() ?? ""
+    str_from_valid_bytes(buf)
 }
 
 fn b64_val(b: u8) -> i64 {

@@ -125,9 +125,13 @@ pub fn max_in_values() -> u64 { 10000 }
 pub fn max_where_conditions() -> u64 { 1000 }
 pub fn max_columns() -> u64 { 2000 }
 pub fn max_result_rows() -> u64 { 100000 }
-// Total bytes retained for one result set (column names plus text/
-// blob payloads). Row/column/per-value caps alone still allowed
-// 100000 rows x 16 MiB; this is the memory bound that matters.
+// Total accounted bytes retained for one result set: column names
+// and text/blob payloads PLUS a conservative per-row/per-column/
+// per-value overhead charge (Vec slots, enum tags, allocation
+// headers) applied by the driver. Payload-only accounting let a
+// 2000-column integer result retain millions of Values -- hundreds
+// of MiB -- under a nominal 64 MiB cap. This is the memory bound
+// that matters, so it charges for the containers, not just bytes.
 pub fn max_result_bytes() -> u64 { 67108864 }
 
 // ---------- text validation ----------
@@ -840,7 +844,7 @@ priv fn Where.add_like_literal(mut w: Where, connector: str, column: str, litera
         w.fail("invalid identifier: ${column}")
         return
     }
-    // Bytes accumulator: slicing literal[i..i+1] would split a
+    // Bytes accumulator: byte-slicing the literal would split a
     // multi-byte UTF-8 scalar (e.g. "caf\u{e9}") and panic.
     let escaped_buf = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -856,7 +860,10 @@ priv fn Where.add_like_literal(mut w: Where, connector: str, column: str, litera
         }
         i = i + 1
     }
-    let escaped = escaped_buf.to_str() ?? ""
+    // Fail closed: a decode failure becomes a NUL sentinel the
+    // validate() below refuses, never an empty pattern that would
+    // silently widen the match.
+    let escaped = escaped_buf.to_str() ?? "\u{0}"
     let pattern = if mode == "contains" { "*${escaped}*" }
         else if mode == "starts" { "${escaped}*" }
         else if mode == "ends" { "*${escaped}" }

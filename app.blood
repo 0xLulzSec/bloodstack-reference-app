@@ -130,6 +130,15 @@ pub struct App {
     // Not pub: a caller rewinding app.now must not be able to
     // rewind this too (see clamp_now).
     now_high_water: i64
+    // Production boots (App.new / anchor constructors) require
+    // the transport adapter to supply the wall clock on every
+    // request via handle_at; plain handle() then fails closed
+    // (500) instead of running on a frozen boot-time clock.
+    // Only the explicit demo/test boot (App.new_demo) leaves
+    // this off. clock_armed is set by handle_at for exactly
+    // one request.
+    explicit_clock_required: bool
+    clock_armed: bool
     pub tracer: bloodstack_otel.Tracer
     pub login_limiters: Map<str, blood_security.RateLimiter>
     pub audit: blood_security.AuditLog
@@ -208,9 +217,10 @@ pub struct Response {
 // with blood_security.hash_password_argon2id at seed time, exactly
 // as a deployment seeds its user table. Each account has its own
 // salt, so the two encodings differ although the demo password is
-// the same. App.new refuses to boot if a seed ever regresses to a
-// weaker format (password_needs_rehash). The demo password is
-// public by design; a deployment rotates these accounts away.
+// the same. Boot refuses a seed in a weaker format
+// (password_needs_rehash). The demo password is public by
+// design: these accounts exist only behind App.new_demo, and
+// production constructors reject their hashes outright.
 pub fn demo_password_hash() -> str {
     "$$argon2id$$v=19$$m=19456,t=2,p=1$$TkG9TQZHaXrRWiDWHS7c5Q$$2nyMrugoE6w2cHCUb6CYO5P0IQOaFR3rb9bYv3Ok85g"
 }
@@ -231,13 +241,145 @@ fn seed_hash_ok(encoded: str) -> bool {
         && !blood_security.password_needs_rehash(encoded)
 }
 
-// Boot: validate configuration, seed users, then replay the
-// durable audit / revocation / outbox files beside the queue WAL.
-// Any malformed durable record fails boot (std.Malformed); state
-// is never silently reset. Restarting with the same queue_path
-// therefore keeps revocations, audit chain, and job idempotency.
-pub fn App.new(secret: Vec<u8>, queue_path: str, now: i64) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    App.new_with_external_anchor(secret, queue_path, now, 0, audit_genesis_hash())?
+// The public demo accounts. ONLY for tests and a local,
+// throwaway demo run (App.new_demo): the password is public
+// by design, so seeding these in a deployment is total auth
+// bypass. Production constructors reject these hashes.
+pub fn demo_users() -> Vec<User> {
+    let users = Vec.new<User>()
+    users.push(User {
+        email: "ana@example.com",
+        name: "Ana",
+        password_hash: demo_password_hash(),
+    })
+    // Second seeded owner so cross-owner (IDOR) isolation is
+    // demonstrable out of the box; same demo password, own salt.
+    users.push(User {
+        email: "bima@example.com",
+        name: "Bima",
+        password_hash: second_demo_password_hash(),
+    })
+    users
+}
+
+fn secret_ok(secret: Vec<u8>, allow_demo: bool) -> bool {
+    if secret.len() < 32 { return false }
+    // Known-public secrets from earlier demo/test entry points
+    // must never sign real sessions, however they are supplied.
+    let known_demo = blood_security.bytes_of(
+        "reference-app-demo-secret-0123456789")
+    if blood_security.constant_time_eq(secret, known_demo) {
+        return false
+    }
+    if !allow_demo {
+        let known_test = blood_security.bytes_of(
+            "reference-app-test-secret-0123456789")
+        if blood_security.constant_time_eq(secret, known_test) {
+            return false
+        }
+    }
+    true
+}
+
+fn user_email_ok(email: str) -> bool {
+    // Canonical form only: login normalizes trim+lowercase, so
+    // a non-canonical seed would be unreachable or ambiguous.
+    if email.len() < 3 || email.len() > 254 { return false }
+    if email.trim() != email || email.lower() != email {
+        return false
+    }
+    let parts = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    loop {
+        if i >= email.len() { break }
+        let b = email.byte(i)
+        if b < 33 || b == 127 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn users_ok(users: Vec<User>, allow_demo: bool) -> bool {
+    if users.is_empty() || users.len() > 1024 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= users.len() { break }
+        let u = users[i]
+        if !user_email_ok(u.email) { return false }
+        if u.name.is_empty() || u.name.len() > 100 { return false }
+        if !seed_hash_ok(u.password_hash) { return false }
+        if !allow_demo
+            && (u.password_hash == demo_password_hash()
+                || u.password_hash == second_demo_password_hash()) {
+            return false
+        }
+        let j: u64 = i + 1
+        loop {
+            if j >= users.len() { break }
+            if users[j].email == u.email { return false }
+            // One hash shared by two accounts means one known
+            // password opens both; refuse outside the demo.
+            if !allow_demo
+                && users[j].password_hash == u.password_hash {
+                return false
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn queue_path_ok(queue_path: str, allow_demo: bool) -> bool {
+    if queue_path.is_empty() || queue_path.len() > 4096 {
+        return false
+    }
+    if allow_demo { return true }
+    // Production state must live in an operator-owned
+    // directory: a predictable world-writable /tmp path lets a
+    // local attacker pre-plant symlinks the durable appends
+    // would follow, and parent-escaping paths leave the
+    // operator's chosen directory. (main.blood additionally
+    // requires an absolute path from the environment.)
+    if queue_path == "/tmp" || queue_path.starts_with("/tmp/")
+        || queue_path.starts_with("tmp/") {
+        return false
+    }
+    if queue_path.contains("/../") || queue_path.ends_with("/..") {
+        return false
+    }
+    true
+}
+
+// Boot (production): validate configuration and the
+// OPERATOR-SUPPLIED user table, then replay the durable
+// audit / revocation / outbox files beside the queue WAL.
+// There are no seeded accounts on this path: empty users,
+// the public demo hashes, a known-public secret, or a
+// /tmp/relative queue path all refuse boot (std.Malformed).
+// Any malformed durable record also fails boot; state is
+// never silently reset. Restarting with the same queue_path
+// therefore keeps revocations, audit chain, and job
+// idempotency. The transport adapter must call
+// handle_at(app, req, wall_now) per request (see handle).
+pub fn App.new(secret: Vec<u8>, queue_path: str, now: i64, users: Vec<User>) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    App.new_with_external_anchor(
+        secret, queue_path, now, 0, audit_genesis_hash(), users)?
+}
+
+// Boot (demo/test ONLY): seeds the public demo accounts
+// (demo_users) so tests and a local throwaway run can sign
+// in. The demo password is public by design; never expose
+// an app booted this way to a network. Even here the old
+// hardcoded demo secret is refused.
+pub fn App.new_demo(secret: Vec<u8>, queue_path: str, now: i64) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    boot_app(
+        secret, queue_path, now, 0, audit_genesis_hash(),
+        0, audit_genesis_hash(), 0, audit_genesis_hash(),
+        0, audit_genesis_hash(), demo_users(), true)?
 }
 
 // Boot with an audit head pinned OUTSIDE this host (append-only
@@ -250,10 +392,10 @@ pub fn App.new(secret: Vec<u8>, queue_path: str, now: i64) -> App needs { std.sy
 // the local files alone -- refuses boot. A local chain AHEAD of
 // the pin is normal (events since the last export); the hash at
 // the pinned seq is captured during replay and must still match.
-pub fn App.new_with_external_anchor(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn App.new_with_external_anchor(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str, users: Vec<User>) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     App.new_with_external_state_anchor(
         secret, queue_path, now, anchor_seq, anchor_hash,
-        0, audit_genesis_hash(), 0, audit_genesis_hash())?
+        0, audit_genesis_hash(), 0, audit_genesis_hash(), users)?
 }
 
 // Boot with the full durable-state pin exported by
@@ -267,11 +409,11 @@ pub fn App.new_with_external_anchor(secret: Vec<u8>, queue_path: str, now: i64, 
 // the export) boots normally: only the pinned prefix must
 // still hash the same. This v2-shaped entry point pins no WAL
 // prefix; use App.new_with_external_state_anchor_v3 for that.
-pub fn App.new_with_external_state_anchor(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str, revoked_count: u64, revoked_hash: str, outbox_count: u64, outbox_hash: str) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn App.new_with_external_state_anchor(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str, revoked_count: u64, revoked_hash: str, outbox_count: u64, outbox_hash: str, users: Vec<User>) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     App.new_with_external_state_anchor_v3(
         secret, queue_path, now, anchor_seq, anchor_hash,
         revoked_count, revoked_hash, outbox_count, outbox_hash,
-        0, audit_genesis_hash())?
+        0, audit_genesis_hash(), users)?
 }
 
 // Boot with the v3 state pin: everything above plus the queue
@@ -285,8 +427,18 @@ pub fn App.new_with_external_state_anchor(secret: Vec<u8>, queue_path: str, now:
 // refuses boot (the app itself never compacts). A torn final
 // record after the pinned prefix is the crash window the queue
 // truncates on open and does not refuse boot.
-pub fn App.new_with_external_state_anchor_v3(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str, revoked_count: u64, revoked_hash: str, outbox_count: u64, outbox_hash: str, wal_count: u64, wal_hash: str) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    if secret.len() < 32 || queue_path.is_empty() || now <= 0 {
+pub fn App.new_with_external_state_anchor_v3(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str, revoked_count: u64, revoked_hash: str, outbox_count: u64, outbox_hash: str, wal_count: u64, wal_hash: str, users: Vec<User>) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    boot_app(
+        secret, queue_path, now, anchor_seq, anchor_hash,
+        revoked_count, revoked_hash, outbox_count, outbox_hash,
+        wal_count, wal_hash, users, false)?
+}
+
+fn boot_app(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str, revoked_count: u64, revoked_hash: str, outbox_count: u64, outbox_hash: str, wal_count: u64, wal_hash: str, users: Vec<User>, allow_demo: bool) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !secret_ok(secret, allow_demo)
+        || !queue_path_ok(queue_path, allow_demo)
+        || !users_ok(users, allow_demo)
+        || now <= 0 {
         fail std.Malformed { at: 0 }
     }
     if (anchor_seq == 0 && anchor_hash != audit_genesis_hash())
@@ -304,22 +456,9 @@ pub fn App.new_with_external_state_anchor_v3(secret: Vec<u8>, queue_path: str, n
         || !seed_hash_ok(dummy_password_hash()) {
         fail std.Malformed { at: 0 }
     }
-    let users = Vec.new<User>()
-    users.push(User {
-        email: "ana@example.com",
-        name: "Ana",
-        password_hash: demo_password_hash(),
-    })
-    // Second seeded owner so cross-owner (IDOR) isolation is
-    // demonstrable out of the box; same demo password, own salt.
-    users.push(User {
-        email: "bima@example.com",
-        name: "Bima",
-        password_hash: second_demo_password_hash(),
-    })
     let app = App {
         secret: secret.clone(),
-        users: users,
+        users: users.clone(),
         notes: Vec.new<Note>(),
         next_note_id: 1,
         mail_log: Vec.new<str>(),
@@ -330,6 +469,8 @@ pub fn App.new_with_external_state_anchor_v3(secret: Vec<u8>, queue_path: str, n
         outbox_path: "${queue_path}.outbox",
         now: now,
         now_high_water: now,
+        explicit_clock_required: !allow_demo,
+        clock_armed: false,
         tracer: bloodstack_otel.Tracer.new("reference-app", "0.1.0", 42, 1000),
         login_limiters: Map.new<str, blood_security.RateLimiter>(),
         audit: blood_security.AuditLog.new(),
@@ -380,8 +521,8 @@ pub fn request(method: str, path: str, locale: str, cookie_header: str) -> Reque
     }
 }
 
-// The caller advances app.now from its wall clock, and wall
-// clocks step backwards (NTP, VM resume, operator error). A
+// handle_at sets app.now from the adapter's wall clock on
+// every production request, and wall clocks step backwards (NTP, VM resume, operator error). A
 // rewound now must never revive an expired session or CSRF
 // token, refill a login limiter, or move audit timestamps
 // backwards, so the effective time is monotonic within the
@@ -2223,7 +2364,29 @@ fn origin_ok(req: Request) -> bool {
     strip_default_port(origin_host) == strip_default_port(host)
 }
 
+// Transport entry point: the adapter supplies its wall clock
+// (unix seconds) on EVERY request. Session/CSRF expiry and
+// the login limiter all read app.now, so a production app
+// served through plain handle() would run on the frozen
+// boot-time clock -- sessions that never expire and a login
+// bucket that never refills. Production boots therefore
+// refuse plain handle() (500, fail closed); only the
+// explicit demo/test boot may use it with a hand-set clock.
+// A non-positive reading is refused the same way, and a
+// rewound reading is clamped monotonic by clamp_now.
+pub fn handle_at(mut app: App, req: Request, now: i64) -> Response needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    if now <= 0 { return respond_internal_error() }
+    app.now = now
+    app.clock_armed = true
+    let r = handle(mut app, req)?
+    app.clock_armed = false
+    r
+}
+
 pub fn handle(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    if app.explicit_clock_required && !app.clock_armed {
+        return respond_internal_error()
+    }
     clamp_now(mut app)
     let span = app.tracer.start_root(route_label(req), bloodstack_otel.kind_server(), 1700000000000000000)
     span.set_str("http.request.method", known_method(req.method))
@@ -2270,6 +2433,11 @@ pub fn handle(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sy
 // idempotency key. Malformed, unknown-kind, or unknown-recipient
 // jobs are failed (retry, then dead-letter), never acked as done.
 pub fn drain_jobs(mut app: App, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Production workers pass their wall clock in ms; 0 is
+    // the demo/test shorthand and would freeze job leases.
+    if app.explicit_clock_required && now_ms == 0 {
+        fail std.Malformed { at: 0 }
+    }
     relay_outbox(mut app)?
     let q = bloodstack_queue.Queue.open_durable(app.queue_path)?
     let done: u64 = 0

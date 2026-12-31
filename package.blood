@@ -3,7 +3,7 @@ Package {
     name: "bloodstack_reference_app"
     version: "0.1.0"
     entry: "bloodstack_reference_app.main"
-    caps: [.Stdio, .Fs, .Random]
+    caps: [.Stdio, .Fs, .Random, .Env, .Clock]
     test_caps: [.Fs, .Random]
     deps: [
         Dep { name: "bloodstack_template", source: .Path { path: "vendor/bloodstack-template" }, caps: [] }
