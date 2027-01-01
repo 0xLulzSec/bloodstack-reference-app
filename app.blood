@@ -76,6 +76,11 @@ pub const MAX_REVOKED_SESSIONS_GLOBAL: u64 = 8192
 // Unauthenticated login audit coalescing window (seconds): see
 // audit_login. Bounds durable audit writes per account/bucket.
 pub const LOGIN_AUDIT_WINDOW_SECS: i64 = 60
+// Latest plausible wall-clock reading (2100-01-01 UTC), the same
+// bound sessions/CSRF already fail past. Boot, the monotonic
+// clamp, and revocation expiries all share it, so no entry point
+// can record a garbage future the others would refuse.
+pub const MAX_PLAUSIBLE_NOW: i64 = 4102444800
 
 // Resource bounds: a note title, the notes one owner may hold,
 // and one rendered page. Without them a single account can grow
@@ -286,7 +291,7 @@ pub fn App.new_with_external_state_anchor(secret: Vec<u8>, queue_path: str, now:
 // record after the pinned prefix is the crash window the queue
 // truncates on open and does not refuse boot.
 pub fn App.new_with_external_state_anchor_v3(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_hash: str, revoked_count: u64, revoked_hash: str, outbox_count: u64, outbox_hash: str, wal_count: u64, wal_hash: str) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    if secret.len() < 32 || queue_path.is_empty() || now <= 0 {
+    if secret.len() < 32 || queue_path.is_empty() || now <= 0 || now > MAX_PLAUSIBLE_NOW {
         fail std.Malformed { at: 0 }
     }
     if (anchor_seq == 0 && anchor_hash != audit_genesis_hash())
@@ -398,7 +403,7 @@ pub fn request(method: str, path: str, locale: str, cookie_header: str) -> Reque
 fn clamp_now(mut app: App) {
     if app.now < app.now_high_water {
         app.now = app.now_high_water
-    } else if app.now <= 4102444800 {
+    } else if app.now <= MAX_PLAUSIBLE_NOW {
         app.now_high_water = app.now
     }
 }
@@ -528,6 +533,12 @@ fn revoked_subject_hash(subject: str) -> str {
 pub fn revoke_session_for_subject(mut app: App, session_id: str, expires_at: i64, subject: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     clamp_now(mut app)
     if session_id.is_empty() || expires_at <= app.now { return true }
+    // An expiry past the plausible bound would never prune and
+    // would hold a partition slot forever (across restarts too),
+    // eventually denying that subject's logout: refuse to write
+    // it, exactly like the cap. Genuine session expiries are
+    // minted under the same bound.
+    if expires_at > MAX_PLAUSIBLE_NOW { return false }
     prune_revoked(mut app)
     let hash = session_id_hash(session_id)
     for entry in app.revoked {
@@ -648,7 +659,7 @@ fn load_revoked(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.
             parts[2].clone()
         } else { "" }
         let expires_at = std.num.parse_i64(parts[1]) ?? 0
-        if expires_at <= 0 || "${expires_at}" != parts[1] {
+        if expires_at <= 0 || expires_at > MAX_PLAUSIBLE_NOW || "${expires_at}" != parts[1] {
             fail std.Malformed { at: 0 }
         }
         if expires_at <= app.now { continue }
@@ -1089,8 +1100,14 @@ fn load_outbox(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.M
             // X without a preceding P is refused, never adopted:
             // adopting it would let a planted processed key
             // silently suppress a real welcome mail. The genuine
-            // consumer always has P (written at login) before X.
-            if idx < 0 || app.outbox[idx.to_u64()].processed {
+            // consumer always has P (written at login) before X,
+            // and D before X: drain_jobs relays (writing D)
+            // before it can dequeue and process, so P -> X with
+            // no dispatch is a state only a planted row produces
+            // -- it suppresses the mail while claiming the
+            // effect already happened.
+            if idx < 0 || !app.outbox[idx.to_u64()].dispatched
+                || app.outbox[idx.to_u64()].processed {
                 fail std.Malformed { at: 0 }
             }
             app.outbox[idx.to_u64()].dispatched = true
@@ -1616,11 +1633,34 @@ fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Ran
     if !csrf_consume(mut app, pre.session_id, "login", form_get(req, "csrf")) {
         return respond(403, "csrf check failed")
     }
+    // Bound the raw email before trim/lower/HMAC/audit hashing
+    // (r8): an attacker-sized value must not make the app hash
+    // megabytes on its way to the 254-byte refusal, and padding
+    // a victim's address past the bound must not spend her
+    // limiter either. The refusal is the same uniform 401 and
+    // the audit subject is a fixed sentinel, so nothing about
+    // the account (or the input) leaks.
+    let email_raw = form_get(req, "email")
+    let password = form_get(req, "password")
+    if email_raw.len() > 4096 {
+        audit_login(mut app, "login_failed", "")?
+        return respond(401, "invalid credentials")
+    }
     // Normalize before bucket, lookup, and audit alike, so
     // case/whitespace variants are the same account everywhere
     // and cannot mint a fresh rate-limit bucket per spelling.
-    let email = form_get(req, "email").trim().lower()
-    let password = form_get(req, "password")
+    let email = email_raw.trim().lower()
+    // Oversized credentials are refused uniformly for known and
+    // unknown accounts before the limiter and before any Argon2
+    // work (r8: they used to burn a limiter token first, so
+    // oversized attempts naming the victim spent her allowance
+    // exactly like wrong passwords while paying no hash cost).
+    // Same 401, same body, same coalesced audit event either
+    // way, so the refusal does not enumerate accounts.
+    if email.len() > 254 || password.len() > 1024 {
+        audit_login(mut app, "login_failed", email)?
+        return respond(401, "invalid credentials")
+    }
     // Per-account rate limit (S20 §2.4), keyed by
     // login_limiter_key: exact for known accounts, keyed-hash
     // buckets for unknown ones. Entries are never cleared or
@@ -1667,14 +1707,6 @@ fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Ran
         if email.len() <= 254 && password.len() <= 1024 {
             let _ = blood_security.verify_password(password, dummy_password_hash())
         }
-        return respond(401, "invalid credentials")
-    }
-    // Oversized credentials are refused uniformly for known and
-    // unknown accounts before any Argon2 work, so a huge password
-    // cannot amplify hash cost and the refusal itself (same 401,
-    // same body, same audit event) does not enumerate accounts.
-    if email.len() > 254 || password.len() > 1024 {
-        audit_login(mut app, "login_failed", email)?
         return respond(401, "invalid credentials")
     }
     let found: Option<User> = .None
@@ -2099,7 +2131,11 @@ fn ipv6_inside_ok(inside: str) -> bool {
 // whitespace are refused -- the adapter passes the headers
 // verbatim and anything non-canonical fails closed.
 fn origin_host_ok(host: str) -> bool {
-    if host.is_empty() || host.len() > 253 { return false }
+    // The 253 cap is on the DNS name, not on host[:port] (r9):
+    // a maximal 253-byte name with an explicit :443 is 257
+    // bytes and used to be refused, while the same name bare
+    // passed. The outer bound is name + ":" + 5-digit port.
+    if host.is_empty() || host.len() > 259 { return false }
     if host != host.lower() { return false }
     let name = host.clone()
     if host.starts_with("[") {
@@ -2109,6 +2145,9 @@ fn origin_host_ok(host: str) -> bool {
         let close = close_opt ?? 0
         if close <= 1 { return false }
         let inside = host[1..close].clone()
+        // Longest valid literal: six 4-hex groups, colons, and
+        // a dotted-quad tail. Anything longer is not an address.
+        if inside.len() > 45 { return false }
         let rest = host[close + 1..host.len()].clone()
         if !rest.is_empty() {
             if !rest.starts_with(":") || !origin_port_ok(rest[1..rest.len()]) {
@@ -2122,7 +2161,8 @@ fn origin_host_ok(host: str) -> bool {
         if parts.len() != 2 || !origin_port_ok(parts[1]) { return false }
         name = parts[0].clone()
     }
-    if name.is_empty() || name.starts_with(".") || name.ends_with(".")
+    if name.is_empty() || name.len() > 253
+        || name.starts_with(".") || name.ends_with(".")
         || name.starts_with("-") || name.ends_with("-")
         || name.contains("..") || name.contains(".-")
         || name.contains("-.") {
@@ -2140,6 +2180,45 @@ fn origin_host_ok(host: str) -> bool {
         let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
             || b == 45 || b == 46
         if !ok { return false }
+        i = i + 1
+    }
+    // A name ending in a number is an IPv4 spelling to a URL
+    // parser, not a DNS name (r8): "999.1.1.1", "1.2.3",
+    // "2130706433", "0x7f.0.0.1" and "example.123" all match a
+    // Host header byte for byte yet none is a host a browser
+    // serializes into Origin. Only the canonical dotted quad
+    // passes; a numeric label elsewhere ("123.example.com")
+    // is an ordinary DNS name.
+    let labels = name.split(".")
+    let last = labels[labels.len() - 1].clone()
+    if label_is_numberish(last) {
+        return ipv4_tail_ok(name)
+    }
+    true
+}
+
+// Decimal digits only, or a 0x-prefixed hex number: the two
+// spellings a URL parser's ends-in-a-number check recognizes.
+// A bare "0x" counts too (r9): the WHATWG IPv4-number parser
+// strips the prefix and returns 0 for the empty remainder, so
+// "example.0x" ends in a number and is not a host a browser
+// serializes -- it used to pass here as a DNS label.
+fn label_is_numberish(label: str) -> bool {
+    if label.is_empty() { return false }
+    if label == "0x" { return true }
+    let digits = label.clone()
+    if label.starts_with("0x") {
+        digits = label[2..label.len()].clone()
+    }
+    let i: u64 = 0
+    loop {
+        if i >= digits.len() { break }
+        let b = digits.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        // A bare hex letter without the 0x prefix is a DNS
+        // label ("example.com" ends in "com"), not a number.
+        if b >= 97 && !label.starts_with("0x") { return false }
         i = i + 1
     }
     true
@@ -2218,7 +2297,12 @@ fn origin_ok(req: Request) -> bool {
     if !req.origin.starts_with("https://") { return false }
     let origin_host = req.origin[8..req.origin.len()].clone()
     if !origin_host_ok(origin_host) { return false }
-    let host = req.host.lower()
+    // Host is checked verbatim, never lowercased into shape
+    // (r8): an uppercase Host is not the canonical serialized
+    // form the Origin side already had to be, and normalizing
+    // one side only was a parser differential between the two
+    // headers the adapter copied.
+    let host = req.host.clone()
     if !origin_host_ok(host) { return false }
     strip_default_port(origin_host) == strip_default_port(host)
 }

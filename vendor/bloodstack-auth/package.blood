@@ -1,6 +1,6 @@
 Package {
     name: "bloodstack_auth"
-    version: "0.4.0"
+    version: "0.5.1"
     caps: [.Random]
     deps: []
 }

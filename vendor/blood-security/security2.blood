@@ -429,61 +429,106 @@ pub const MAX_ENCODED_HASH_BYTES: u64 = 1024
 // sharing a prefix. 1024 bytes is far above any real passphrase.
 pub const MAX_PASSWORD_BYTES: u64 = 1024
 
+// The one Argon2id strength predicate: (m, t) dominates one of
+// the five OWASP rows {(47104,1), (19456,2), (12288,3),
+// (9216,4), (7168,5)}. Verify, needs_rehash, and the limiter
+// reservation all use this single predicate, so a hash verify
+// accepts is never flagged for a downgrading rehash and a
+// reservation is never sized for work verify would refuse on
+// strength grounds. Off-curve combinations (e.g. 30000/1) are
+// refused/flagged: a documented subset of the OWASP curve,
+// not a work interpolation.
+priv fn argon2id_params_current(m: u64, t: u64) -> bool {
+    (m >= 47104 && t >= 1)
+        || (m >= 19456 && t >= 2)
+        || (m >= 12288 && t >= 3)
+        || (m >= 9216 && t >= 4)
+        || (m >= 7168 && t >= 5)
+}
+
+// Password-grade Argon2id: the raw argon2()/argon2id() entry
+// points stay primitive-grade (RFC vectors, small parameters),
+// so password storage must go through a wrapper that enforces
+// the floor before any work: (m, t) on/above one OWASP row
+// (the single predicate above), lanes locked to 1, salt at
+// least 16 bytes, tag 32..64 bytes, password 1..1024 bytes.
+// Below-floor parameters are an Err, never a weak tag.
+pub fn argon2id_password_grade(password: Vec<u8>, salt: Vec<u8>, time_cost: u64, memory_kib: u64, out_len: u64) -> Result<Vec<u8>, str> {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return .Err("password-grade password length out of range")
+    }
+    if salt.len() < 16 || salt.len() > 64 {
+        return .Err("password-grade salt length out of range")
+    }
+    if out_len < 32 || out_len > 64 {
+        return .Err("password-grade out_len out of range")
+    }
+    if !argon2id_params_current(memory_kib, time_cost) {
+        return .Err("password-grade parameters below OWASP floor")
+    }
+    argon2id(password, salt, time_cost, memory_kib, 1, out_len)
+}
+
 // Hash a password with Argon2id at the preferred parameters.
-pub fn hash_password_argon2id(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
-    // Empty / over-cap password: fail closed with "" (never
-    // verifies) before drawing salt or copying the password.
-    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES { return "" }
+// Empty / over-cap passwords and KDF failure are an Err, never
+// an empty-string sentinel a caller could store silently.
+pub fn hash_password_argon2id(password: str) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return .Err("password is empty or over the 1024-byte cap")
+    }
     let salt = random_bytes(16)?
     let pw = bytes_of(password)
     // The default parameters are inside every cap; an Err here
-    // (e.g. a password over MAX_KDF_INPUT_BYTES) fails closed with
-    // an empty string, which never verifies, instead of encoding
-    // a weak or empty tag.
+    // fails closed as an Err instead of encoding a weak or
+    // empty tag.
     let dk = match argon2id(pw, salt, DEFAULT_ARGON2_TIME_COST, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_LANES, 32) {
         .Ok(v) => v,
-        .Err(_) => { wipe_bytes(mut pw); return "" }
+        .Err(e) => { wipe_bytes(mut pw); return .Err(e) }
     }
     wipe_bytes(mut pw)
     let encoded = "$$argon2id$$v=19$$m=${DEFAULT_ARGON2_MEMORY_KIB},t=${DEFAULT_ARGON2_TIME_COST},p=${DEFAULT_ARGON2_LANES}$$${b64_encode(salt)}$$${b64_encode(dk)}"
     wipe_bytes(mut dk)
-    encoded
+    .Ok(encoded)
 }
 
 // Preferred password hash: Argon2id. Stored scrypt and PBKDF2
 // hashes still verify; rehash them on next successful login
 // when password_needs_rehash reports true.
-pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+pub fn hash_password(password: str) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
     hash_password_argon2id(password)?
 }
 
 // Format: $scrypt$n=32768,r=8,p=1$<salt b64url>$<hash b64url>
-pub fn hash_password_scrypt(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
-    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES { return "" }
+pub fn hash_password_scrypt(password: str) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return .Err("password is empty or over the 1024-byte cap")
+    }
     let salt = random_bytes(16)?
     let pw = bytes_of(password)
     let dk = match scrypt(pw, salt, DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P, 32) {
         .Ok(v) => v,
-        .Err(_) => { wipe_bytes(mut pw); return "" }
+        .Err(e) => { wipe_bytes(mut pw); return .Err(e) }
     }
     wipe_bytes(mut pw)
     let encoded = "$$scrypt$$n=${DEFAULT_SCRYPT_N},r=${DEFAULT_SCRYPT_R},p=${DEFAULT_SCRYPT_P}$$${b64url_encode(salt)}$$${b64url_encode(dk)}"
     wipe_bytes(mut dk)
-    encoded
+    .Ok(encoded)
 }
 
-pub fn hash_password_pbkdf2(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
-    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES { return "" }
+pub fn hash_password_pbkdf2(password: str) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return .Err("password is empty or over the 1024-byte cap")
+    }
     let salt = random_bytes(16)?
     let pw = bytes_of(password)
     let dk = match pbkdf2_sha256(pw, salt, DEFAULT_PBKDF2_ITERATIONS, 32) {
         .Ok(v) => v,
-        .Err(_) => { wipe_bytes(mut pw); return "" }
+        .Err(e) => { wipe_bytes(mut pw); return .Err(e) }
     }
     wipe_bytes(mut pw)
     let encoded = "$$pbkdf2-sha256$$i=${DEFAULT_PBKDF2_ITERATIONS}$$${b64url_encode(salt)}$$${b64url_encode(dk)}"
     wipe_bytes(mut dk)
-    encoded
+    .Ok(encoded)
 }
 
 fn parse_param(params: str, key: str) -> u64 {
@@ -533,8 +578,8 @@ fn phc_params_ok(params: str, keys: Vec<str>) -> bool {
 // Outcome codes for verify_login's dummy-work decision:
 // 0 = refused before any KDF work, 1 = match,
 // 2 = Argon2id ran and did not match, 3 = legacy KDF ran and
-// did not match (faster than the Argon2id default, so
-// verify_login tops it up with dummy work).
+// did not match (verify_login tops it up with dummy work;
+// legacy work is not assumed faster -- see verify_login).
 priv fn verify_password_outcome(password: str, encoded: str) -> u64 {
     if password.is_empty() || password.len() > MAX_PASSWORD_BYTES { return 0 }
     if encoded.len() > MAX_ENCODED_HASH_BYTES { return 0 }
@@ -549,8 +594,8 @@ priv fn verify_password_outcome(password: str, encoded: str) -> u64 {
         let p = parse_param(parts[3], "p")
         if p < 1 || p > MAX_ARGON2_LANES || t < 1 || t > MAX_ARGON2_TIME_COST { return 0 }
         if m < 8 * p || m > MAX_ARGON2_MEMORY_KIB || m * t > MAX_ARGON2_MEMORY_TIME { return 0 }
-        // Strength floor (OWASP): m=19456,t=2 or m=47104,t=1.
-        if !((m >= 19456 && t >= 2) || (m >= 47104 && t >= 1)) { return 0 }
+        // Strength floor: the five OWASP rows, one predicate.
+        if !argon2id_params_current(m, t) { return 0 }
         let salt = match b64_decode_capped(parts[4], 128) { .Ok(v) => v, .Err(_) => return 0 }
         let expected = match b64_decode_capped(parts[5], 128) {
             .Ok(v) => v,
@@ -630,6 +675,9 @@ priv fn verify_password_outcome(password: str, encoded: str) -> u64 {
 }
 
 
+// Raw verification only: NOT for login. It runs no dummy work,
+// so on a login path its timing reveals whether the account /
+// stored hash exists. Login must use verify_login below.
 pub fn verify_password(password: str, encoded: str) -> bool {
     verify_password_outcome(password, encoded) == 1
 }
@@ -643,18 +691,15 @@ pub fn dummy_encoded_hash() -> str {
 }
 
 // One Argon2id-default unit of work against the dummy salt/tag.
-// The password is capped at MAX_PASSWORD_BYTES for this dummy
-// input only (the real verification above already refused an
-// over-cap password outright; nothing is truncated into a match).
+// The dummy input is a fixed constant, never a slice of the
+// caller's password: slicing at MAX_PASSWORD_BYTES could split
+// a multibyte character straddling the cap, and a constant
+// input also keeps dummy work identical for every password
+// length (the real verification already refused an over-cap
+// password outright; nothing is truncated into a match).
 priv fn dummy_kdf_work(password: str) {
-    let capped = if password.len() > MAX_PASSWORD_BYTES {
-        password[0..MAX_PASSWORD_BYTES].clone()
-    } else if password.is_empty() {
-        "dummy-password".clone()
-    } else {
-        password.clone()
-    }
-    let pw = bytes_of(capped)
+    let _ = password.len()
+    let pw = bytes_of("dummy-password")
     let salt = Vec.filled<u8>(16, 0)
     let expected = Vec.filled<u8>(32, 0)
     let dk = match argon2id(pw, salt, DEFAULT_ARGON2_TIME_COST,
@@ -669,18 +714,20 @@ priv fn dummy_kdf_work(password: str) {
     wipe_bytes(mut expected)
 }
 
-// Login-path verification with anti-enumeration dummy work.
-// Pass "" (or any malformed value) as encoded when the account
-// does not exist: exactly one Argon2id-default dummy KDF runs
-// and the result is false, so response work does not reveal
-// whether the account exists, whether the stored hash is
-// damaged/hostile, or whether the password was out of policy.
-// A failed legacy (scrypt/PBKDF2) verification is topped up
-// with the same dummy work, since it can finish far faster
-// than the Argon2id default. A successful verification runs no
-// dummy (login success is observable anyway; rehash then).
-// This equalises KDF work only -- the caller still owes a
-// generic error response and existence-blind rate limiting.
+// Login-path verification with dummy work (coarse
+// equalization, not a timing guarantee). Pass "" (or any
+// malformed value) as encoded when the account does not
+// exist: exactly one Argon2id-default dummy KDF runs and the
+// result is false. A failed legacy (scrypt/PBKDF2)
+// verification is topped up with the same dummy work on top
+// of the legacy work, so it can overshoot the dummy baseline
+// (legacy parameters are not assumed faster). A stored
+// Argon2id hash at non-default parameters runs its own work
+// with no normalization, so timing can still distinguish
+// parameter/algorithm classes. A successful verification
+// runs no dummy (login success is observable anyway; rehash
+// then). The caller still owes a generic error response and
+// existence-blind rate limiting.
 pub fn verify_login(password: str, encoded: str) -> bool {
     let outcome = verify_password_outcome(password, encoded)
     if outcome == 0 || outcome == 3 {
@@ -708,9 +755,22 @@ pub fn kdf_reservation_kib(encoded: str) -> u64 {
         if p < 1 || p > MAX_ARGON2_LANES || t < 1 || t > MAX_ARGON2_TIME_COST
             || m < 8 * p || m > MAX_ARGON2_MEMORY_KIB
             || m > MAX_ARGON2_MEMORY_TIME / t
-            || !((m >= 19456 && t >= 2) || (m >= 47104 && t >= 1)) {
+            || !argon2id_params_current(m, t) {
             return dummy
         }
+        // Mirror verify's salt/tag checks: a damaged encoding is
+        // refused before KDF work, so it reserves only the dummy
+        // however large its claimed parameters are.
+        let salt = match b64_decode_capped(parts[4], 128) {
+            .Ok(v) => v, .Err(_) => return dummy }
+        let expected = match b64_decode_capped(parts[5], 128) {
+            .Ok(v) => v, .Err(_) => { wipe_bytes(mut salt); return dummy } }
+        let damaged = salt.len() < 8 || salt.len() > 64
+            || b64_encode(salt) != parts[4] || b64_encode(expected) != parts[5]
+            || expected.len() < 32 || expected.len() > 64
+        wipe_bytes(mut salt)
+        wipe_bytes(mut expected)
+        if damaged { return dummy }
         return m + m / 4 + 1024
     }
     if parts.len() == 5 && parts[0].is_empty() && parts[1] == "scrypt"
@@ -723,6 +783,17 @@ pub fn kdf_reservation_kib(encoded: str) -> u64 {
             || n > MAX_SCRYPT_PRODUCT / (r * p) {
             return dummy
         }
+        let salt = match b64url_decode_capped(parts[3], 128) {
+            .Ok(v) => v, .Err(_) => return dummy }
+        let expected = match b64url_decode_capped(parts[4], 128) {
+            .Ok(v) => v, .Err(_) => { wipe_bytes(mut salt); return dummy } }
+        let damaged = salt.len() < 16 || salt.len() > 64
+            || b64url_encode(salt) != parts[3]
+            || b64url_encode(expected) != parts[4]
+            || expected.len() < 32 || expected.len() > 64
+        wipe_bytes(mut salt)
+        wipe_bytes(mut expected)
+        if damaged { return dummy }
         // ROMix V is 128*n*r bytes = n*r/8 KiB; chunks run
         // sequentially, so p costs time, not peak memory.
         let romix_kib = n * r / 8
@@ -809,8 +880,11 @@ pub fn password_needs_rehash(encoded: str) -> bool {
     // Mirror verify_password's caps exactly: a value verify
     // refuses (over-cap memory/time/lanes or work product) must
     // never be reported as current just for being large.
-    if m < DEFAULT_ARGON2_MEMORY_KIB || m > MAX_ARGON2_MEMORY_KIB { return true }
-    if t < DEFAULT_ARGON2_TIME_COST || t > MAX_ARGON2_TIME_COST { return true }
+    // Symmetric with verify's floor (one predicate): any of the
+    // five OWASP rows is current, so 47104/1 is never rehashed
+    // down to the 19456/2 default.
+    if m > MAX_ARGON2_MEMORY_KIB || t > MAX_ARGON2_TIME_COST { return true }
+    if !argon2id_params_current(m, t) { return true }
     if p < DEFAULT_ARGON2_LANES || p > MAX_ARGON2_LANES { return true }
     if m < 8 * p || m > MAX_ARGON2_MEMORY_TIME / t { return true }
     let salt = match b64_decode_capped(parts[4], 128) { .Ok(v) => v, .Err(_) => return true }
@@ -1646,6 +1720,7 @@ pub fn RateLimiter.retry_after_ms(rl: RateLimiter, now_unix_ms: u64) -> u64 {
 // do not use a secret as a key.
 pub struct KeyedRateLimiter {
     buckets: Map<str, RateLimiter>
+    keys: Vec<str>
     capacity: f64
     refill_per_second: f64
     max_keys: u64
@@ -1663,6 +1738,7 @@ pub fn KeyedRateLimiter.new(capacity: f64, refill_per_second: f64, max_keys: u64
     }
     .Ok(KeyedRateLimiter {
         buckets: Map.new<str, RateLimiter>(),
+        keys: Vec.new<str>(),
         capacity: capacity,
         refill_per_second: refill_per_second,
         max_keys: max_keys,
@@ -1675,6 +1751,36 @@ priv fn rate_key_ok(key: str) -> bool {
     !has_control(key)
 }
 
+// True when the bucket has refilled to full by now_unix_ms:
+// such a bucket is indistinguishable from a fresh one, so
+// expiring it grants the next key nothing it would not get
+// anyway. A partially refilled bucket is never expirable --
+// evicting it would mint the missing tokens.
+priv fn bucket_full(bucket: RateLimiter, now_unix_ms: u64) -> bool {
+    let tokens = bucket.tokens
+    if now_unix_ms > bucket.last_unix_ms {
+        let elapsed = (now_unix_ms - bucket.last_unix_ms).to_f64() / 1000.0
+        tokens = tokens + elapsed * bucket.refill_per_second
+    }
+    tokens >= bucket.capacity
+}
+
+// Expire fully-refilled buckets so rotating keys cannot lock
+// out new legitimate keys forever once max_keys is reached.
+priv fn KeyedRateLimiter.sweep_full(mut limiter: KeyedRateLimiter, now_unix_ms: u64) {
+    let kept = Vec.new<str>()
+    for k in limiter.keys {
+        let existing = limiter.buckets.lookup(k)
+        if existing is .Some(bucket) && bucket_full(bucket, now_unix_ms) {
+            let _removed = limiter.buckets.remove(k)
+            if limiter.key_count > 0 { limiter.key_count = limiter.key_count - 1 }
+        } else {
+            kept.push(k.clone())
+        }
+    }
+    limiter.keys = kept
+}
+
 pub fn KeyedRateLimiter.allow(mut limiter: KeyedRateLimiter, key: str, now_unix_ms: u64) -> bool {
     if !rate_key_ok(key) { return false }
     let existing = limiter.buckets.lookup(key)
@@ -1682,6 +1788,9 @@ pub fn KeyedRateLimiter.allow(mut limiter: KeyedRateLimiter, key: str, now_unix_
         let allowed = bucket.allow(now_unix_ms)
         limiter.buckets.insert(key.clone(), bucket)
         return allowed
+    }
+    if limiter.key_count >= limiter.max_keys {
+        limiter.sweep_full(now_unix_ms)
     }
     if limiter.key_count >= limiter.max_keys { return false }
     let fresh = match RateLimiter.new(limiter.capacity,
@@ -1691,8 +1800,28 @@ pub fn KeyedRateLimiter.allow(mut limiter: KeyedRateLimiter, key: str, now_unix_
     }
     let allowed = fresh.allow(now_unix_ms)
     limiter.buckets.insert(key.clone(), fresh)
+    limiter.keys.push(key.clone())
     limiter.key_count = limiter.key_count + 1
     allowed
+}
+
+// Explicit reset after a successful login: drop the key's
+// bucket so earlier failures do not keep throttling the
+// legitimate user. Returns false for an unknown/invalid key.
+// Callers must only reset on authenticated success -- resetting
+// on failure would erase the throttle an attacker just earned.
+pub fn KeyedRateLimiter.reset(mut limiter: KeyedRateLimiter, key: str) -> bool {
+    if !rate_key_ok(key) { return false }
+    let existing = limiter.buckets.lookup(key)
+    if existing is .None { return false }
+    let _removed = limiter.buckets.remove(key)
+    let kept = Vec.new<str>()
+    for k in limiter.keys {
+        if k != key { kept.push(k.clone()) }
+    }
+    limiter.keys = kept
+    if limiter.key_count > 0 { limiter.key_count = limiter.key_count - 1 }
+    true
 }
 
 pub fn KeyedRateLimiter.retry_after_ms(limiter: KeyedRateLimiter, key: str, now_unix_ms: u64) -> u64 {
@@ -1702,6 +1831,12 @@ pub fn KeyedRateLimiter.retry_after_ms(limiter: KeyedRateLimiter, key: str, now_
         return bucket.retry_after_ms(now_unix_ms)
     }
     if limiter.key_count >= limiter.max_keys {
+        for k in limiter.keys {
+            let bucket = limiter.buckets.lookup(k)
+            if bucket is .Some(b) && bucket_full(b, now_unix_ms) {
+                return 0
+            }
+        }
         return 18446744073709551615
     }
     0

@@ -12,7 +12,7 @@ server, or a test, to those types.
 
 ```sh
 blood run    # demo: render, sign in, add a note, drain jobs, print traces
-blood test   # 78 tests over the full request flow
+blood test   # 87 tests over the full request flow
 ```
 
 Demo accounts: `ana@example.com` and `bima@example.com`, both /
@@ -158,7 +158,10 @@ the limiter bounds guessing, not hash CPU, since a limited
 attempt still pays Argon2; rotating distinct unknown accounts
 already forced that cost, and a per-IP edge limit is the CPU
 complement), oversized credentials (email > 254 or password > 1024
-bytes) refused with the same uniform 401 before any Argon2 work, a
+bytes; raw email > 4096 refused before any hashing of it)
+refused with the same uniform 401 before the limiter and
+before any Argon2 work, so oversized attempts naming the
+victim cannot spend her allowance, a
 dummy Argon2id verify for unknown accounts so response and hash
 cost do not enumerate users, email normalized (trim + lowercase)
 before bucket, lookup, and audit so spelling variants cannot mint
@@ -469,6 +472,94 @@ hash for unknown accounts, and boot refuses a seed that
   enumerate accounts. Clients must not key UX or retry logic
   off a 429 from `/login`; the `login_rate_limited` audit kind
   is unchanged server-side.
+
+## Breaking changes (r8 differential)
+
+- Host is checked verbatim, never lowercased into canonical
+  form: an uppercase `Host` (or uppercase IPv6 hex) now gets
+  403 on state-changing requests, matching the Origin side.
+  A host name ending in a number must be the canonical dotted
+  quad (`999.1.1.1`, `1.2.3`, `2130706433`, `0x7f.0.0.1`,
+  `example.123` are refused; `192.0.2.1` and `123.example.com`
+  still pass).
+- Oversized login credentials are refused before the rate
+  limiter (raw email over 4096 bytes before any hashing of
+  it), so they no longer spend the named account's allowance.
+  The refusal is unchanged: uniform 401, coalesced audit.
+- Vendored `bloodstack-auth` manifest realigned to 0.5.0
+  (modules were already byte-identical to the sibling).
+
+## Breaking changes (r9 differential)
+
+- Boot refuses a wall-clock reading past 2100-01-01
+  (`MAX_PLAUSIBLE_NOW`, the bound sessions/CSRF already used):
+  it used to seed the monotonic high-water, bricking the
+  process and pruning every revocation as expired at load.
+- `revoke_session*` refuses an expiry past the same bound
+  (returns false, writes nothing) and a `.revoked` row with
+  one refuses boot: such an entry would never prune and
+  would hold a revocation-partition slot forever.
+- An `.outbox` `P -> X` progression with no `D` refuses boot:
+  `drain_jobs` relays (writing `D`) before processing, so
+  `X` without dispatch is a planted row claiming the mail
+  already happened. Genuine `P -> D -> X` is unchanged.
+- A bare `0x` final host label (`example.0x`, `0x`) now gets
+  403 on state-changing requests: a URL parser reads it as
+  the IPv4 number 0, so it is not a host a browser serializes
+  into `Origin`. Conversely the 253-byte cap now applies to
+  the DNS name rather than `host[:port]`, so a maximal-length
+  name with an explicit `:443` on either side passes instead
+  of being refused at 257 bytes; a 254-byte name still fails.
+- Vendored `bloodstack-i18n` / `bloodstack-orm` manifests
+  realigned to 0.3.0 (modules were already byte-identical to
+  the siblings). Limiter and the remaining vendored modules
+  were probed this round with no new bypass found;
+  `bloodstack-template` / `bloodstack-queue` siblings had
+  newer in-flight edits at probe time and were deliberately
+  not re-copied mid-flight -- re-vendor once those land.
+
+## Breaking changes (r10 re-vendor)
+
+- Vendored `bloodstack-template` / `bloodstack-queue` re-copied
+  verbatim from the landed siblings (both still 0.4.0; the r9
+  in-flight edits are in). Template: whole-url filters
+  (`|url`, `|cssurl`) can no longer assemble `javascript:` /
+  `data:` / `//host` from a literal prefix/suffix or a second
+  output -- strict rendering rejects the assembly, the default
+  engine neutralizes the fragment; tier-A context lint is not
+  masked by an earlier tier-B finding, and include/block/call/
+  filter producers are writer-floored outside text positions.
+  Queue: a checksum/UTF-8-damaged WAL suffix with no
+  record-shaped successor is a torn tail (quarantined,
+  truncated, opened on the valid prefix) instead of repeated
+  corruption, with id/token counters stepped past anything the
+  suffix could have issued via chained `B` records -- a dropped
+  lease's fencing token is never reissued. Breaking: WALs
+  containing `B` records are not readable by older readers
+  (they fail closed). Middle damage stays corrupt, WAL
+  untouched.
+- `vendor.lock.json` now pins every vendored file by SHA-256
+  (modules/LICENSE verbatim from the sibling packages, narrowed
+  `package.blood` manifests pinned as-is); regenerate it on
+  every re-vendor and verify before trusting a copy.
+
+## Breaking changes (r11 re-vendor)
+
+- Vendored `blood-security`, `bloodstack-i18n`,
+  `bloodstack-queue`, and `bloodstack-template` re-copied
+  verbatim from the landed siblings (versions unchanged);
+  `vendor.lock.json` regenerated. Upstream changes now in the
+  copies include: security `hash_password*` returning
+  `Result<str, str>` and the 1 MiB `blake2b` data cap (the app
+  calls neither; `verify_password` / `password_needs_rehash`
+  are unchanged), i18n plural/ordinal entry points falling
+  back to `other` for locales outside the supported table
+  (checked variants return an explicit error), template
+  URL-assembly guards reading literal neighbours through
+  character references / tab stripping / CSS escapes, and
+  queue WAL snapshot/idempotency replay refusing duplicate
+  keys and shared fencing tokens. No app code change was
+  needed.
 
 ## Layout
 

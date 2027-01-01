@@ -336,7 +336,11 @@ pub fn Translator.plural(t: Translator, locale: str, key: str, count: i64, param
 // {count} renders the amount with that locale's separators at the
 // precision the text carries. Malformed amount text is an Err.
 pub fn Translator.plural_decimal(t: Translator, locale: str, key: str, amount: str, params: Map<str, str>) -> Result<str, str> {
-    let probe = plural_category_decimal(locale, amount)
+    // Probe only the amount grammar (through a supported locale):
+    // an unsupported requested locale must not fail here, because
+    // a supported catalog further down the chain may still serve,
+    // and an unsupported serving catalog takes "other" below.
+    let probe = plural_category_decimal("en", amount)
     if probe is .Err(msg) { return .Err(msg.clone()) }
     let text = key.clone()
     let source = locale.clone()
@@ -864,7 +868,13 @@ fn valid_language_tag(tag: str) -> bool {
 // first available locale that is not rejected serves instead; when
 // every candidate is rejected the result is "" (no acceptable
 // locale), so callers can answer accordingly instead of serving a
-// language the reader refused. Malformed entries are skipped.
+// language the reader refused. A valid tag whose q is malformed
+// (or whose piece overflows the parameter cap) is rejected as if
+// q=0, never skipped: skipping would drop a readable refusal and
+// let the default serve it. Only an invalid tag is skipped, since
+// it names no candidate that could be rejected. The price is
+// fail-closed: a malformed positive weight (q=2, q=1.001) also
+// rejects its tag instead of being read as any weight.
 pub fn negotiate_accept_language(header: str, available: Vec<str>, default_locale: str) -> str {
     // Only the first 64 KiB of the header are examined; past that
     // a piece is not scanned at all, so header size alone cannot
@@ -880,8 +890,9 @@ pub fn negotiate_accept_language(header: str, available: Vec<str>, default_local
     // rather than split whole, and at most 256 comma pieces and 16
     // parameters per piece are examined, so a megabyte of commas
     // or semicolons is never materialized or scanned quadratically.
-    // A piece carrying more parameters is malformed and skipped,
-    // so a q buried past the cap cannot be missed silently.
+    // A piece carrying more parameters is malformed and its tag
+    // is rejected (q=0), so a q buried past the cap cannot be
+    // missed silently and the tag cannot be served by default.
     let examined: u64 = 0
     let pos: u64 = 0
     loop {
@@ -942,13 +953,17 @@ pub fn negotiate_accept_language(header: str, available: Vec<str>, default_local
                     }
                 } else if ascii_lower(seg) == "q" {
                     // ";q" with no value is a broken weight, not a
-                    // weightless extension parameter: the entry is
-                    // skipped instead of reading as q=1.
+                    // weightless extension parameter: the tag is
+                    // rejected instead of reading as q=1.
                     malformed = true
                 }
             }
         }
-        if !malformed { entries.push((tag, q)) }
+        if malformed {
+            entries.push((tag, 0))
+        } else {
+            entries.push((tag, q))
+        }
     }
     let avail = Vec.new<str>()
     for a in available { push_unique(mut avail, normalize_locale(a)) }
@@ -1153,38 +1168,122 @@ fn abs_i64(n: i64) -> u64 {
 
 fn abs_f64(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
 
-// Cardinal category: zero, one, two, few, many or other, following
-// the CLDR cardinal rules for each language in the table in the
-// README (vi follows CLDR 49, where it gained a "one" category).
+// Provenance of every hand-coded table in this package that is
+// modelled on CLDR data (unpinned): cardinal and ordinal plural
+// categories, Indian digit grouping, currency fraction digits,
+// and the English 12-hour-clock region list. None of it is
+// not generated from, and not pinned to, a CLDR release or data
+// file, and
+// no CLDR version is claimed for it (unpinned, hand-coded); the
+// vi cardinal rule was hand-adjusted following CLDR 49 as a
+// reference, which is provenance, not a pin (unpinned). The rest
+// was spot-checked against ICU with the ICU version not recorded
+// (unpinned), so no ICU version is claimed either. Raising this
+// label requires a pinned CLDR snapshot, a deterministic
+// generator, and official test vectors from that snapshot in the
+// same change (unpinned until then); until then the string must
+// keep saying unpinned.
+pub fn cldr_rules_version() -> str {
+    "unpinned-hand-coded-plural-ordinal-grouping-currency-clock-vi-ref-cldr49".clone()
+}
+
+// Fail-closed version gate for callers that need an exact rules
+// provenance: only the exact string cldr_rules_version() returns
+// is accepted. A bare release claim such as a CLDR version number
+// (unpinned here, so never accepted), an empty string, or any
+// other value is an explicit error, never a silent match. The
+// error does not echo the requested value.
+pub fn cldr_rules_version_checked(requested: str) -> Result<str, str> {
+    if requested == cldr_rules_version() {
+        return .Ok(cldr_rules_version())
+    }
+    .Err("requested CLDR rules version does not match this package (unpinned hand-coded tables); see cldr_rules_version()".clone())
+}
+
+// Cardinal category: zero, one, two, few, many or other, from
+// hand-coded rules modelled on CLDR cardinal categories for each
+// language in the table in the README (unpinned, not generated
+// from a CLDR data file; vi was hand-adjusted following CLDR 49
+// as a reference, provenance not a pin, where it gained a "one"
+// category).
 // Indonesian (id) and Malay (ms) use "other" for every count;
-// English (en) uses "one" only for exactly 1. Languages without a
-// dedicated rule use the generic one/other rule. Counts are read
+// English (en) uses "one" only for exactly 1. A locale outside
+// plural_supported_locales() has no rule here: the legacy plain
+// entry points fall back to "other" (never a guessed one/other
+// rule) and the *_checked entry points return Err. Counts are read
 // by absolute value, so -1 is "one" in English. The integer entry
 // point never passes through a float, so counts past 2^53 keep
 // their exact last digits. pt-PT is the one region-sensitive rule
 // in the table and is not folded into pt.
 //
 // Categories can depend on the visible representation, not only
-// the value (CLDR operands i/v/f): en "1.0" is "other" while en 1
+// the value (the i/v/f operands in CLDR terminology, unpinned
+// hand-coded rules): en "1.0" is "other" while en 1
 // is "one", and lv "0.11" is "zero" while lv "0.110" is "other".
 // plural_category_decimal reads that representation from decimal
 // text; plural_category_f sees only the f64 value and its shortest
 // spelling, so it cannot tell 1 from 1.0.
 fn plural_lang_key(locale: str) -> str {
     let n = normalize_locale(locale)
-    if n == "pt-PT" || n.starts_with("pt-PT-") {
+    // Region detection goes through region_of, so a script subtag
+    // cannot hide the region: "pt-Latn-PT" is pt-PT, while
+    // "pt-BR" and an extension-only "pt-u-..." stay pt.
+    if language_of(n) == "pt" && region_of(n) == "PT" {
         return "pt-PT".clone()
     }
     language_of(n)
 }
 
+// The exact rule keys this package carries (31 languages plus
+// the region-sensitive pt-PT), in table order. This list is the
+// single source plural_supported and every plural/ordinal entry
+// point consult; a language enters it only with characterization
+// vectors, never by inheriting a generic fallback.
+pub fn plural_supported_locales() -> Vec<str> {
+    let out = Vec.new<str>()
+    for key in ["id", "ms", "ja", "zh", "ko", "th", "lo", "km",
+        "my", "vi", "fr", "pt", "pt-PT", "es", "it", "ca", "cs",
+        "sk", "ro", "lt", "hr", "sr", "bs", "lv", "be", "ar", "ga",
+        "cy", "ru", "uk", "pl", "en"] {
+        out.push(key.clone())
+    }
+    out
+}
+
+// True when `locale` resolves to a rule key above, through
+// normalization, aliases, script and region subtags: "en-US",
+// "pt-BR" (pt), "pt-Latn-PT" (pt-PT) and "in" (id) are
+// supported; "de", "hi", "iw" (he), "x-private" and invalid tags
+// are not.
+pub fn plural_supported(locale: str) -> bool {
+    let key = plural_lang_key(locale)
+    !key.is_empty() && plural_supported_locales().contains(key)
+}
+
+// Fail-closed locale gate for the *_checked entry points. An
+// invalid tag (normalizes to "") and a well-formed but
+// unsupported locale are distinct errors; only the normalized
+// tag is named, never the caller's raw text.
+fn check_plural_locale(locale: str) -> Result<str, str> {
+    let n = normalize_locale(locale)
+    if n.is_empty() {
+        return .Err("invalid plural locale".clone())
+    }
+    if !plural_supported(n) {
+        return .Err("unsupported plural locale: ${n}")
+    }
+    .Ok(n)
+}
+
 pub fn plural_category(locale: str, count: i64) -> str {
+    if !plural_supported(locale) { return "other".clone() }
     let n = abs_i64(count)
     let capped: u64 = if n > 10 { 11 } else { n }
     plural_category_abs(plural_lang_key(locale), capped, n % 1000000, 0, 0, false, n >= 1000000)
 }
 
 pub fn plural_category_f(locale: str, value: f64) -> str {
+    if !plural_supported(locale) { return "other".clone() }
     let a = abs_f64(value)
     // NaN and infinities have no cardinal category; "other" is the
     // safe form to render.
@@ -1192,7 +1291,8 @@ pub fn plural_category_f(locale: str, value: f64) -> str {
     // Every f64 at or past 2^52 is a whole number.
     let whole = a >= 4503599627370496.0 || a == a.to_i64().to_f64()
     if !whole {
-        // CLDR i/v/f operands from the shortest decimal spelling:
+        // i/v/f operands (CLDR terminology, unpinned hand-coded
+        // rules) from the shortest decimal spelling:
         // hr/sr/bs and lv pick their fractional category from the
         // visible fraction digits (1.1 is "one", 1.11 is lv "zero").
         let int_part = a.to_i64().to_u64()
@@ -1260,12 +1360,16 @@ pub fn plural_category_f(locale: str, value: f64) -> str {
 }
 
 // Exact-representation category from decimal text: "1", "1.0" and
-// "1.00" are different inputs here, as CLDR requires. Grammar is
+// "1.00" are different inputs here, as the hand-coded rules
+// modelled on CLDR operands require (unpinned). Grammar is
 // the decimal grammar of format_number_decimal (optional sign,
 // digits, optional fraction, optional exponent); the exponent
 // shifts the visible fraction digits, so "1.10e1" reads as 11.0.
-// Malformed text is an Err, never a guessed category.
+// Malformed text is an Err, never a guessed category, and so is
+// an invalid or unsupported locale.
 pub fn plural_category_decimal(locale: str, amount: str) -> Result<str, str> {
+    let checked = check_plural_locale(locale)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
     let parsed = parse_decimal(amount)
     if parsed is .Err(msg) { return .Err(msg.clone()) }
     let dec = match parsed {
@@ -1358,11 +1462,16 @@ pub fn plural_category_decimal(locale: str, amount: str) -> Result<str, str> {
         f_nonzero, at_least_million))
 }
 
-// The categories a locale's rule can produce, in CLDR order, so a
+// The categories a locale's rule can produce, in the category
+// order modelled on CLDR (unpinned hand-coded table), so a
 // catalog can be checked for completeness at load time.
 pub fn plural_categories(locale: str) -> Vec<str> {
-    let lang = plural_lang_key(locale)
     let names = Vec.new<str>()
+    if !plural_supported(locale) {
+        names.push("other".clone())
+        return names
+    }
+    let lang = plural_lang_key(locale)
     if lang == "ar" || lang == "cy" {
         for name in ["zero", "one", "two", "few", "many", "other"] {
             names.push(name.clone())
@@ -1400,7 +1509,8 @@ pub fn plural_categories(locale: str) -> Vec<str> {
     names
 }
 
-// CLDR ordinal category ("1st", "2nd", "3rd", "4th") for the
+// Ordinal category ("1st", "2nd", "3rd", "4th") from hand-coded
+// rules modelled on CLDR ordinal categories (unpinned) for the
 // languages in the cardinal table, read by absolute value like
 // plural_category. English splits one/two/few/other by last
 // digits; fr, ga, ro, vi, ms, lo and fil take "one" at exactly 1;
@@ -1408,9 +1518,12 @@ pub fn plural_categories(locale: str) -> Vec<str> {
 // (not 12, 13); ca takes one at 1 and 3, two at 2, few at 4; it
 // takes "many" at 8, 11, 80 and 800; cy splits zero/one/two/few/
 // many/other. Every other language in the table — ar and ru
-// included — is "other" for every count, as is any language
-// outside the table (a compatibility fallback, not a CLDR claim).
+// included — is "other" for every count. A locale outside
+// plural_supported_locales() is also "other" here (the legacy
+// safe form, not a claim of coverage) and an Err in
+// ordinal_category_checked.
 pub fn ordinal_category(locale: str, count: i64) -> str {
+    if !plural_supported(locale) { return "other".clone() }
     let lang = plural_lang_key(locale)
     let n = abs_i64(count)
     let r10 = n % 10
@@ -1462,11 +1575,16 @@ pub fn ordinal_category(locale: str, count: i64) -> str {
     "other".clone()
 }
 
-// The ordinal categories a locale's rule can produce, in CLDR
-// order, mirroring plural_categories.
+// The ordinal categories a locale's rule can produce, in the
+// category order modelled on CLDR (unpinned hand-coded table),
+// mirroring plural_categories.
 pub fn ordinal_categories(locale: str) -> Vec<str> {
-    let lang = plural_lang_key(locale)
     let names = Vec.new<str>()
+    if !plural_supported(locale) {
+        names.push("other".clone())
+        return names
+    }
+    let lang = plural_lang_key(locale)
     if lang == "cy" {
         for name in ["zero", "one", "two", "few", "many", "other"] {
             names.push(name.clone())
@@ -1492,7 +1610,49 @@ pub fn ordinal_categories(locale: str) -> Vec<str> {
     names
 }
 
-// capped is the CLDR i operand capped at 11 (every rule only
+// Checked counterparts of the plain entry points above: an
+// invalid or unsupported locale is an explicit Err instead of
+// the legacy "other" / ["other"] fallback, so a caller can tell
+// "this locale's rule says other" from "no rule for this locale".
+pub fn plural_category_checked(locale: str, count: i64) -> Result<str, str> {
+    let checked = check_plural_locale(locale)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(plural_category(locale, count))
+}
+
+pub fn plural_category_f_checked(locale: str, value: f64) -> Result<str, str> {
+    let checked = check_plural_locale(locale)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(plural_category_f(locale, value))
+}
+
+// plural_category_decimal already returns Result and is itself
+// fail-closed on locale; this alias keeps the *_checked naming
+// uniform for callers migrating to the checked surface.
+pub fn plural_category_decimal_checked(locale: str, amount: str) -> Result<str, str> {
+    plural_category_decimal(locale, amount)
+}
+
+pub fn plural_categories_checked(locale: str) -> Result<Vec<str>, str> {
+    let checked = check_plural_locale(locale)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(plural_categories(locale))
+}
+
+pub fn ordinal_category_checked(locale: str, count: i64) -> Result<str, str> {
+    let checked = check_plural_locale(locale)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(ordinal_category(locale, count))
+}
+
+pub fn ordinal_categories_checked(locale: str) -> Result<Vec<str>, str> {
+    let checked = check_plural_locale(locale)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(ordinal_categories(locale))
+}
+
+// capped is the i operand (CLDR terminology, unpinned
+// hand-coded rules) capped at 11 (every rule only
 // distinguishes integer parts up to 10), mod_million carries i's
 // exact last six digits, frac_v is the v operand, frac_f_mod100
 // is the f operand modulo 100, and f_nonzero says whether any
@@ -1506,7 +1666,9 @@ fn plural_category_abs(lang: str, capped: u64, mod_million: u64, frac_v: u64, fr
         if lang == other_only { return "other".clone() }
     }
     if lang == "vi" {
-        // CLDR 49: one when i = 0 or n = 1.
+        // vi hand-adjusted following CLDR 49 as a reference
+        // (provenance, not a pin; unpinned): one when i = 0 or
+        // n = 1.
         if n == 0 || (n == 1 && !f_nonzero) { return "one".clone() }
         return "other".clone()
     }
@@ -1635,7 +1797,9 @@ fn plural_category_abs(lang: str, capped: u64, mod_million: u64, frac_v: u64, fr
         if r10 == 1 && r100 != 11 { return "one".clone() }
         return "other".clone()
     }
-    // Generic rule, English included: one for exactly 1.
+    // English, the one supported key reaching this tail (every
+    // entry point rejects unsupported locales before here):
+    // one for exactly 1.
     if n == 1 { "one".clone() } else { "other".clone() }
 }
 
@@ -1655,10 +1819,12 @@ fn separators(locale: str) -> (str, str) {
 
 // The Indian numbering system groups the last three digits, then
 // pairs: 12345678 is "1,23,45,678" and 100000 is "1,00,000" (one
-// lakh). CLDR carries the pattern on the language, so hi, bn, ta
-// and the other languages below group this way in any region,
-// while en groups this way only in India (en-IN); kn and ur keep
-// the generic three-digit pattern even in India, matching CLDR.
+// lakh). This hand-coded list is modelled on the languages
+// CLDR carries the pattern on (unpinned, not generated from a
+// CLDR data file), so hi, bn, ta and the other languages below
+// group this way in any region, while en groups this way only
+// in India (en-IN); kn and ur keep the generic three-digit
+// pattern even in India in this unpinned hand-coded table.
 fn indian_grouping(locale: str) -> bool {
     let lang = language_of(locale)
     if lang == "en" { return region_of(locale) == "IN" }
@@ -1973,7 +2139,15 @@ pub fn format_percent(locale: str, ratio: f64, decimals: u64) -> str {
 // The exponent is the number of fraction digits the currency is
 // formatted with: 0 for IDR, JPY, KRW and the other zero-decimal
 // currencies, 3 for BHD, JOD, KWD, LYD, OMR and TND, and 2 for
-// USD, EUR and everything else, known or not.
+// USD, EUR and everything else, known or not. Source, stated
+// honestly: these are display fraction digits modelled on CLDR
+// currency data (unpinned hand-coded table, not generated from
+// or pinned to a CLDR release; see cldr_rules_version), and
+// they are not ISO 4217 minor-unit exponents. IDR is 0 here
+// against ISO 4217 exponent 2, IQD and COP are 0 against ISO
+// 4217 exponents 3 and 2, and HUF is 0 against ISO 4217
+// exponent 2, so a caller needing ledger minor units must not
+// read this table as ISO 4217.
 
 pub fn currency_exponent(code: str) -> u64 {
     let upper = ascii_upper(code.trim())
@@ -2059,6 +2233,9 @@ pub fn format_currency_decimal(locale: str, amount: str, code: str) -> Result<st
 // Exact money from integer minor units: 2675 minor USD is $26.75,
 // 1234 minor KWD is "KWD 1.234", 1234 minor JPY is "¥1,234".
 // No rounding ever runs, and the full i64 range renders exactly.
+// "Minor" here means units of the display exponent above
+// (modelled on CLDR currency data, unpinned), not ISO 4217
+// minor units: 100 minor IDR renders as Rp100, not Rp1.
 pub fn format_money_minor(locale: str, minor: i64, code: str) -> str {
     let upper = ascii_upper(code.trim())
     // The str-returning formatters cannot Err, so an invalid code
@@ -2079,6 +2256,9 @@ pub fn format_money_minor(locale: str, minor: i64, code: str) -> str {
 // 2675 and "1.234" KWD is 1234. An amount with more precision
 // than the exponent holds ("1.005" USD) is an error, never a
 // silent round, and so is an amount outside the i64 range.
+// The exponent is the display exponent above (modelled on CLDR
+// currency data, unpinned), not the ISO 4217 minor-unit
+// exponent: "1.00" IDR parses to 1, not 100.
 pub fn parse_money_minor(amount: str, code: str) -> Result<i64, str> {
     let upper = ascii_upper(code.trim())
     if !valid_currency_code(upper) {
@@ -2262,8 +2442,9 @@ pub fn format_date_short(locale: str, year: i64, month: u64, day: u64) -> str {
 }
 
 // en-US -> "1:05:09 PM"; id-ID -> "13.05.09"; en-GB "13:05:09".
-// The English regions CLDR puts on a 12-hour clock (US, CA, AU,
-// NZ, IN, PH) get AM/PM; other English regions stay 24-hour.
+// The English regions in this hand-coded list modelled on
+// CLDR clock data (unpinned) as 12-hour (US, CA, AU, NZ, IN, PH)
+// get AM/PM; other English regions stay 24-hour.
 pub fn format_time(locale: str, hour: u64, minute: u64, second: u64) -> str {
     if twelve_hour_english(locale) {
         let suffix = if hour < 12 { "AM" } else { "PM" }

@@ -845,11 +845,27 @@ fn blake2b_compress(mut h: Vec<u64>, data: Vec<u8>, offset: u64, block_len: u64,
     h[7] = h[7] ^ v7 ^ v15
 }
 
+// Public BLAKE2b data cap, aligned with MAX_KDF_INPUT_BYTES:
+// hashing is CPU work proportional to the input, so an
+// unbounded caller-supplied buffer is an unbounded work
+// request. Internal Argon2 use (blake2b_long, the H0 input
+// whose fields are each already capped) goes through the
+// private uncapped core and is not affected.
+pub const MAX_BLAKE2B_DATA_BYTES: u64 = 1048576
+
 // BLAKE2b with a digest length of 1..64 bytes. Any other length
 // is rejected before any work: 0 would be an empty "digest" a
 // careless caller could compare equal to another empty value,
-// and >64 would read past the 8-word state.
+// and >64 would read past the 8-word state. Data over
+// MAX_BLAKE2B_DATA_BYTES is likewise an Err before any work.
 pub fn blake2b(out_len: u64, data: Vec<u8>) -> Result<Vec<u8>, str> {
+    if data.len() > MAX_BLAKE2B_DATA_BYTES {
+        return .Err("blake2b data too long")
+    }
+    blake2b_uncapped(out_len, data)
+}
+
+priv fn blake2b_uncapped(out_len: u64, data: Vec<u8>) -> Result<Vec<u8>, str> {
     if out_len < 1 || out_len > 64 {
         return .Err("blake2b out_len out of range 1..64")
     }
@@ -878,9 +894,18 @@ pub fn blake2b(out_len: u64, data: Vec<u8>) -> Result<Vec<u8>, str> {
     .Ok(out)
 }
 
-// BLAKE2b-512 is always in range, so it stays infallible.
+// BLAKE2b-512 of in-cap data is always in range, so it stays
+// infallible; over-cap data returns an empty value, which
+// never equals a real 64-byte digest (fail closed, no panic).
 pub fn blake2b_512(data: Vec<u8>) -> Vec<u8> {
     match blake2b(64, data) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn blake2b_512_uncapped(data: Vec<u8>) -> Vec<u8> {
+    match blake2b_uncapped(64, data) {
         .Ok(v) => v,
         .Err(_) => Vec.new<u8>(),
     }
@@ -915,12 +940,12 @@ fn blake2b_long(out_len: u64, data: Vec<u8>) -> Result<Vec<u8>, str> {
     push_le32(mut input, out_len)
     push_bytes(mut input, data)
     if out_len <= 64 {
-        let digest = blake2b(out_len, input)
+        let digest = blake2b_uncapped(out_len, input)
         wipe_bytes(mut input)
         return digest
     }
     let out = Vec.new<u8>()
-    let v = blake2b_512(input)
+    let v = blake2b_512_uncapped(input)
     let i: u64 = 0
     loop {
         if i >= 32 { break }
@@ -932,7 +957,7 @@ fn blake2b_long(out_len: u64, data: Vec<u8>) -> Result<Vec<u8>, str> {
     let done: u64 = 1
     loop {
         if done >= chunks { break }
-        v = blake2b_512(v)
+        v = blake2b_512_uncapped(v)
         let j: u64 = 0
         loop {
             if j >= 32 { break }
@@ -942,7 +967,7 @@ fn blake2b_long(out_len: u64, data: Vec<u8>) -> Result<Vec<u8>, str> {
         done = done + 1
     }
     // The final chunk is 33..64 bytes by construction of chunks.
-    let tail = match blake2b(out_len - 32 * chunks, v) {
+    let tail = match blake2b_uncapped(out_len - 32 * chunks, v) {
         .Ok(t) => t,
         .Err(e) => {
             wipe_bytes(mut input)
@@ -1446,7 +1471,7 @@ pub fn argon2(password: Vec<u8>, salt: Vec<u8>, secret: Vec<u8>, ad: Vec<u8>, ti
     push_bytes(mut h0_input, secret)
     push_le32(mut h0_input, ad.len())
     push_bytes(mut h0_input, ad)
-    let h0 = blake2b_512(h0_input)
+    let h0 = blake2b_512_uncapped(h0_input)
     wipe_bytes(mut h0_input)
 
     let mem = Vec.filled<u64>(memory_blocks * 128, 0)

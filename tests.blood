@@ -2579,3 +2579,301 @@ test "negative r7 limiter refill boundary and early refusals" {
         assert login_attempt(mut app, "ana@example.com", "correct horse battery staple")?.status == 401
     }
 }
+
+// ---------- r8 differential: origin canonicality, limiter
+// oversized refusals, vendor drift ----------
+
+test "negative r8 uppercase host and numeric-ipv4 origins refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let token = csrf_nth_from(home.body, 0)
+        // Host used to be lowercased before the canonical check
+        // while Origin was not, so an uppercase Host (or IPv6
+        // hex) normalized into an Allow. A name ending in a
+        // number is an IPv4 spelling to a URL parser: only the
+        // canonical dotted quad is a host a browser serializes.
+        for pair in ["https://notes.example.com|NOTES.example.com",
+                "https://notes.example.com|Notes.Example.Com",
+                "https://[::ffff:192.0.2.1]|[::FFFF:192.0.2.1]",
+                "https://999.1.1.1|999.1.1.1",
+                "https://1.2.3|1.2.3",
+                "https://1.2.3.4.5|1.2.3.4.5",
+                "https://2130706433|2130706433",
+                "https://0x7f.0.0.1|0x7f.0.0.1",
+                "https://0177.0.0.1|0177.0.0.1",
+                "https://example.123|example.123",
+                "https://1.2.3.04|1.2.3.04"] {
+            let parts = pair.split("|")
+            let req = browser_request("POST", "/notes", "en-US", cookie)
+            req.origin = parts[0].clone()
+            req.host = parts[1].clone()
+            req.form.insert("csrf", token.clone())
+            req.form.insert("title", "Non-canonical origin")
+            assert handle(mut app, req)?.status == 403
+        }
+        assert app.notes.len() == 0
+        // The token survived: a canonical dotted quad and a
+        // numeric-leading DNS name still pass.
+        let quad = browser_request("POST", "/notes", "en-US", cookie)
+        quad.origin = "https://192.0.2.1"
+        quad.host = "192.0.2.1"
+        quad.form.insert("csrf", token.clone())
+        quad.form.insert("title", "Dotted quad")
+        assert handle(mut app, quad)?.status == 303
+        let home2 = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let numeric = browser_request("POST", "/notes", "en-US", cookie)
+        numeric.origin = "https://123.example.com"
+        numeric.host = "123.example.com"
+        numeric.form.insert("csrf", csrf_nth_from(home2.body, 0))
+        numeric.form.insert("title", "Numeric label")
+        assert handle(mut app, numeric)?.status == 303
+        assert app.notes.len() == 2
+    }
+}
+
+test "negative r8 oversized login refusals do not spend the limiter" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        // Oversized attempts naming the victim used to burn a
+        // limiter token before the size refusal, paying no
+        // Argon2 cost: eight of each shape, then the correct
+        // password must still sign in on a full allowance.
+        let i: u64 = 0
+        loop {
+            if i >= 8 { break }
+            let big_pw = login_attempt(mut app, "ana@example.com", long_str(2000))?
+            assert big_pw.status == 401
+            assert big_pw.body == "invalid credentials"
+            let pad = "".clone()
+            let j: u64 = 0
+            loop {
+                if j >= 5000 { break }
+                pad.push(" ")
+                j = j + 1
+            }
+            let padded = login_attempt(mut app, "${pad}ana@example.com", "correct horse battery staple")?
+            assert padded.status == 401
+            assert padded.body == "invalid credentials"
+            i = i + 1
+        }
+        // Unknown accounts get the identical oversized refusal.
+        let unknown = login_attempt(mut app, "nobody@example.com", long_str(2000))?
+        assert unknown.status == 401
+        assert unknown.body == "invalid credentials"
+        assert login_attempt(mut app, "ana@example.com", "correct horse battery staple")?.status == 303
+    }
+}
+
+test "negative r9 implausible clock revoked expiry outbox and cursor variants refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // Boot past the plausible bound used to seed the
+        // monotonic high-water with the garbage value: every
+        // later sane reading clamped back up to it (process
+        // bricked) and load_revoked pruned every revocation as
+        // expired. Boot now refuses it; the bound itself boots.
+        let outcome: i64 = try {
+            let _ = App.new(blood_security.bytes_of("reference-app-test-secret-0123456789"), "app.wal", MAX_PLAUSIBLE_NOW + 1)?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+        let edge = App.new(blood_security.bytes_of("reference-app-test-secret-0123456789"), "app.wal", MAX_PLAUSIBLE_NOW)?
+        assert edge.now == MAX_PLAUSIBLE_NOW
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // A revocation expiry past the bound would never prune
+        // and would hold a partition slot forever: refused at
+        // write (nothing durable, nothing in memory), while a
+        // genuine expiry still revokes.
+        let app = test_app()?
+        assert !revoke_session(mut app, "far-future-session", MAX_PLAUSIBLE_NOW + 1)?
+        assert app.revoked.len() == 0
+        assert revoke_session(mut app, "real-session", app.now + 3600)?
+        assert app.revoked.len() == 1
+        let restarted = restart_app()?
+        assert restarted.revoked.len() == 1
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // Planted revoked row with an implausible expiry (a
+        // never-pruning cap filler) refuses boot.
+        let hash = blood_security.sha256_hex("planted-far-future")
+        std.sys.Fs.write("app.wal.revoked", blood_security.bytes_of("${hash} ${MAX_PLAUSIBLE_NOW + 1} -\n"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // P -> X with no D: drain_jobs relays (D) before it can
+        // process, so this only comes from a planted row
+        // claiming the mail already happened. Refused at boot;
+        // the genuine P -> D -> X progression still boots.
+        let key = welcome_idempotency_key("ana@example.com")
+        std.sys.Fs.write("app.wal.outbox", blood_security.bytes_of("P ${key} welcome-mail ana@example.com\nX ${key}\n"))?
+        let outcome: i64 = try {
+            let _ = test_app()?
+            200
+        } catch { std.Malformed { .. } => 599, _ => ? }
+        assert outcome == 599
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let key = welcome_idempotency_key("ana@example.com")
+        std.sys.Fs.write("app.wal.outbox", blood_security.bytes_of("P ${key} welcome-mail ana@example.com\nD ${key}\nX ${key}\n"))?
+        let app = test_app()?
+        assert app.outbox.len() == 1
+        assert app.outbox[0].processed
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        // Cursor parser differentials beyond the r-round set:
+        // separators and encodings a proxy might normalize must
+        // not turn into a second parameter or a valid cursor.
+        let app = test_app()?
+        let ana = sign_in(mut app)?
+        let i: i64 = 1
+        loop {
+            if i > 51 { break }
+            app.notes.push(Note { id: i, owner: "ana@example.com", title: "Paged note ${i}" })
+            i = i + 1
+        }
+        app.next_note_id = 52
+        let page1 = handle(mut app, request("GET", "/", "en-US", ana))?
+        let cursor = page1.body.split("/?cursor=")[1].split("\"")[0].clone()
+        let parts = cursor.split(".")
+        for bad in ["/?cursor=${cursor};x=1", "/?cursor=${cursor}?x=1", "/?cursor=${cursor}%00", "/?cursor=${cursor}%2f", "/?cursor=V1.${parts[1]}.${parts[2]}", "/?cursor=v1.${parts[1]}.${parts[2]}00", "/?cursor=v1%2e${parts[1]}%2e${parts[2]}", "/?cursor= ${cursor}", "/?cursor=${cursor} "] {
+            let r = handle(mut app, request("GET", bad, "en-US", ana))?
+            assert r.status == 400
+            assert r.set_cookie.is_empty()
+        }
+        // The untouched cursor still pages.
+        let page2 = handle(mut app, request("GET", "/?cursor=${cursor}", "en-US", ana))?
+        assert page2.status == 200
+        assert page2.body.contains("Paged note 51<")
+    }
+}
+
+// ---------- r9 differential: origin hex-prefix label,
+// max-length host with port (limiter/vendor probed, see
+// README r9 note) ----------
+
+test "negative r9 bare 0x label refused and max-length host port passes" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = test_app()?
+        let cookie = sign_in(mut app)?
+        let home = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let token = csrf_nth_from(home.body, 0)
+        // A bare "0x" final label is an IPv4 number to a URL
+        // parser (prefix stripped, empty remainder is 0), so
+        // these match Host byte for byte yet are not hosts a
+        // browser serializes into Origin. They used to pass.
+        for pair in ["https://example.0x|example.0x",
+                "https://0x|0x",
+                "https://example.0x:443|example.0x:443"] {
+            let parts = pair.split("|")
+            let req = browser_request("POST", "/notes", "en-US", cookie)
+            req.origin = parts[0].clone()
+            req.host = parts[1].clone()
+            req.form.insert("csrf", token.clone())
+            req.form.insert("title", "Bare hex prefix origin")
+            assert handle(mut app, req)?.status == 403
+        }
+        assert app.notes.len() == 0
+        // The 253 cap belongs to the DNS name, not host[:port]:
+        // a maximal name (63.63.63.61) with an explicit :443 on
+        // either side is canonical and must pass -- it used to
+        // be refused at 257 bytes. The token survived the 403s.
+        let max_host = "${long_str(63)}.${long_str(63)}.${long_str(63)}.${long_str(61)}"
+        assert max_host.len() == 253
+        let bare_origin = browser_request("POST", "/notes", "en-US", cookie)
+        bare_origin.origin = "https://${max_host}"
+        bare_origin.host = "${max_host}:443"
+        bare_origin.form.insert("csrf", token.clone())
+        bare_origin.form.insert("title", "Max host, port on Host")
+        assert handle(mut app, bare_origin)?.status == 303
+        let home2 = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let port_origin = browser_request("POST", "/notes", "en-US", cookie)
+        port_origin.origin = "https://${max_host}:443"
+        port_origin.host = max_host.clone()
+        port_origin.form.insert("csrf", csrf_nth_from(home2.body, 0))
+        port_origin.form.insert("title", "Max host, port on Origin")
+        assert handle(mut app, port_origin)?.status == 303
+        // One byte over the name cap is still refused, port or
+        // not, and does not burn the token.
+        let home3 = handle(mut app, request("GET", "/", "en-US", cookie))?
+        let over_host = "${long_str(63)}.${long_str(63)}.${long_str(63)}.${long_str(62)}"
+        assert over_host.len() == 254
+        let over = browser_request("POST", "/notes", "en-US", cookie)
+        over.origin = "https://${over_host}:443"
+        over.host = "${over_host}:443"
+        over.form.insert("csrf", csrf_nth_from(home3.body, 0))
+        over.form.insert("title", "Overlong host")
+        assert handle(mut app, over)?.status == 403
+        assert app.notes.len() == 2
+    }
+}
+
+
+// ---------- r10 re-vendor: template wave23 url assembly +
+// queue differential WAL tail (siblings landed, re-copied) ----------
+
+test "negative r10 vendored template url fragments cannot assemble javascript scheme" {
+    // Whole-url filters used to be checked per fragment, so a
+    // literal ":alert(1)" suffix after {{ x | url }} assembled
+    // javascript: in the href. Strict now rejects the assembly;
+    // the default engine neutralizes the fragment instead of
+    // emitting a live scheme. A whole safe URL still renders.
+    let c = bloodstack_template.ctx()
+    c.insert("x", bloodstack_template.text("javascript"))
+    assert bloodstack_template.render_strict(
+        "<a href=\"{{ x | url }}:alert(1)\">y</a>", c) is .Err(_)
+    let rendered = match bloodstack_template.render(
+        "<a href=\"{{ x | url }}:alert(1)\">y</a>", c) {
+        .Ok(v) => v.clone(), .Err(m) => "ERR:${m}"
+    }
+    assert rendered == "<a href=\"javascript%3A:alert(1)\">y</a>"
+    assert !rendered.contains("href=\"javascript:")
+    let safe = bloodstack_template.ctx()
+    safe.insert("x", bloodstack_template.text("https://example.com/a?b=1"))
+    let whole = match bloodstack_template.render_strict(
+        "<a href=\"{{ x | url }}\">y</a>", safe) {
+        .Ok(v) => v.clone(), .Err(m) => "ERR:${m}"
+    }
+    assert whole == "<a href=\"https://example.com/a?b=1\">y</a>"
+}
+
+test "negative r10 vendored queue damaged lease tail fences stale holder" {
+    provide { std.sys.MemFs } {
+        // Bitrot in the acknowledged lease record (final WAL
+        // line) used to make every open report corruption. The
+        // re-vendored queue classifies a damaged suffix with no
+        // record-shaped successor as a torn tail: quarantined,
+        // truncated, job ready again -- and the dropped lease's
+        // fencing token is stepped past, never reissued, so the
+        // stale holder cannot settle the next lease.
+        let q = bloodstack_queue.Queue.open_shared("r10.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let leased = q.dequeue(0)?
+        let stale = (leased ?? q.jobs[0].clone()).lease_token
+        assert stale != 0
+        let log = std.sys.Fs.read_text("r10.wal")?
+        let damaged = "${log[0..log.len() - 12]}9${log[log.len() - 11..log.len()]}"
+        std.sys.write_text("r10.wal", damaged)?
+        let recovered = bloodstack_queue.Queue.open_shared("r10.wal")?
+        assert recovered.recovery_report().tail is .TornTail
+        assert recovered.pending_count() == 1
+        assert recovered.leased_count() == 0
+        assert recovered.quarantined_bytes() > 0
+        let reletsed = recovered.dequeue(0)?
+        let fresh = (reletsed ?? recovered.jobs[0].clone()).lease_token
+        assert fresh > stale
+        assert !recovered.ack(id, stale, 0)?
+        assert recovered.fail(id, stale, 0, "stale")? is .StaleLease
+        assert !recovered.extend_lease(id, stale, 0, 1000)?
+        assert recovered.ack(id, fresh, 0)?
+        assert !recovered.ack(id, fresh, 0)?
+        let again = bloodstack_queue.Queue.open_shared("r10.wal")?
+        assert again.pending_count() == 0
+        assert again.recovery_report().tail is .Clean
+    }
+}

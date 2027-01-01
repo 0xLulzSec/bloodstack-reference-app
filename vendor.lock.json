@@ -1,0 +1,275 @@
+{
+  "lockfile_version": 1,
+  "kind": "bloodstack-vendor-pin",
+  "note": "SHA-256 pin for every vendored file. Modules and LICENSE are verbatim copies of the same-named source package; vendor package.blood files are narrowed locally (caps/entry) and pinned as-is. Regenerate on every re-vendor; verify before trusting a copy.",
+  "toolchain": "0.0.29",
+  "packages": [
+    {
+      "dir": "blood-security",
+      "name": "blood_security",
+      "version": "0.4.1",
+      "source_package": "blood-security",
+      "files": [
+        {
+          "path": "vendor/blood-security/LICENSE",
+          "size": 1080,
+          "sha256": "2d5608f58c2442ce7bdbe4b98f957e2efce7283e4c8a146f9acdaa025612ea61",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/blood-security/argon2.blood",
+          "size": 56156,
+          "sha256": "3baa5cb11eedf42f8ec95fc3f98bf69c16ebac481266cdea34d2284347c7482c",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/blood-security/package.blood",
+          "size": 93,
+          "sha256": "f280ec49baf3e86aeadbb41108a527c6f072537e6ee8e9be4999774f6c5fe274",
+          "verbatim_from_source": false
+        },
+        {
+          "path": "vendor/blood-security/primitives.blood",
+          "size": 7147,
+          "sha256": "7a1bf676181a90cd159d6e54c43fd8c5e0a6db37dcae59da5cdf1c4dc5d3dc13",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/blood-security/security.blood",
+          "size": 8304,
+          "sha256": "eace064bd4434028cefc09364583ecea24ba8723aa9699943129dbd4916fe635",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/blood-security/security2.blood",
+          "size": 75897,
+          "sha256": "a15fa4c97fca7a3e1a9dff0c293f9cf153ad340a4ca6ba4a8ecddc2b06f605a9",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/blood-security/security3.blood",
+          "size": 50619,
+          "sha256": "6377584b1f5ad6585cba200535271a466c5e593387ada973ef8cc92503d03342",
+          "verbatim_from_source": true
+        }
+      ]
+    },
+    {
+      "dir": "bloodstack-auth",
+      "name": "bloodstack_auth",
+      "version": "0.5.1",
+      "source_package": "bloodstack-auth",
+      "files": [
+        {
+          "path": "vendor/bloodstack-auth/LICENSE",
+          "size": 1080,
+          "sha256": "2d5608f58c2442ce7bdbe4b98f957e2efce7283e4c8a146f9acdaa025612ea61",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-auth/auth.blood",
+          "size": 151420,
+          "sha256": "7ccd4710582962e482867641180c17ebb06f33e87f32e595a1ea4d2d97863ec2",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-auth/crypto.blood",
+          "size": 34456,
+          "sha256": "fe732766956d346f30e514d505d1967ffc7178edacb8b7c95a761478674423d9",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-auth/package.blood",
+          "size": 94,
+          "sha256": "5b0bec802779c598e31f87e5de170d118e9b059d7c02ee415674dd70bea639a3",
+          "verbatim_from_source": false
+        },
+        {
+          "path": "vendor/bloodstack-auth/primitives.blood",
+          "size": 3375,
+          "sha256": "3b168cd0374099ad09cc92945518ead9717a235445cffdb3be6b4dd090f1f003",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-auth/webauthn.blood",
+          "size": 65483,
+          "sha256": "f224a496ad598ef3f58ac639937a5abcaa3a722474dfc952d573b35c024dacd4",
+          "verbatim_from_source": true
+        }
+      ]
+    },
+    {
+      "dir": "bloodstack-i18n",
+      "name": "bloodstack_i18n",
+      "version": "0.3.2",
+      "source_package": "bloodstack-i18n",
+      "files": [
+        {
+          "path": "vendor/bloodstack-i18n/LICENSE",
+          "size": 1085,
+          "sha256": "1fdcac50dec30444512dde065b6bc9c9c956038b4eeffbb6bc28e0e76693dbd5",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-i18n/gettext.blood",
+          "size": 91602,
+          "sha256": "39164abffc859789945fa468188e82a34483bb0caa8ad2377134e63eb3cfcc6f",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-i18n/i18n.blood",
+          "size": 143255,
+          "sha256": "8ed8b777bcd14a4178cdab527cf9151a469b1b2ce293ad26b072e710910ab91e",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-i18n/package.blood",
+          "size": 87,
+          "sha256": "85dbcba2c0ee08b8553e6457d13e56ef025c20078f6a3bf4b2a2224d6565729d",
+          "verbatim_from_source": false
+        }
+      ]
+    },
+    {
+      "dir": "bloodstack-orm",
+      "name": "bloodstack_orm",
+      "version": "0.3.1",
+      "source_package": "bloodstack-orm",
+      "files": [
+        {
+          "path": "vendor/bloodstack-orm/LICENSE",
+          "size": 1080,
+          "sha256": "2d5608f58c2442ce7bdbe4b98f957e2efce7283e4c8a146f9acdaa025612ea61",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-orm/package.blood",
+          "size": 86,
+          "sha256": "f775dee23e5e7ba10577f52bb4976cecb9f43e618436add67911b1dc4fe6ffbc",
+          "verbatim_from_source": false
+        },
+        {
+          "path": "vendor/bloodstack-orm/query.blood",
+          "size": 73340,
+          "sha256": "d7488ed5e1159008f9e04099a0c3899f2e7138a4c2c06e0eb2042efba8dee18d",
+          "verbatim_from_source": true
+        }
+      ]
+    },
+    {
+      "dir": "bloodstack-otel",
+      "name": "bloodstack_otel",
+      "version": "0.1.1",
+      "source_package": "bloodstack-otel",
+      "files": [
+        {
+          "path": "vendor/bloodstack-otel/LICENSE",
+          "size": 1080,
+          "sha256": "2d5608f58c2442ce7bdbe4b98f957e2efce7283e4c8a146f9acdaa025612ea61",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-otel/export.blood",
+          "size": 20983,
+          "sha256": "a891b87d4403f4567c67dc2c792ea258670d098ef0b37eaa631dc168be47e32a",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-otel/logs.blood",
+          "size": 11776,
+          "sha256": "b6ff4b4b4b5d6c32b95da0a85e99cd20bdf8af97d2ca17b0c10015bf63fbb754",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-otel/metrics.blood",
+          "size": 29576,
+          "sha256": "a3880341deffd3dc080f1bd8b48849a40d56b0a62942d9e264ab366aa02e359b",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-otel/package.blood",
+          "size": 87,
+          "sha256": "4b48afa3b288b2ef75a07cf84b5945c38f1345df381f0d98f9eb6ee8ff4358a1",
+          "verbatim_from_source": false
+        },
+        {
+          "path": "vendor/bloodstack-otel/propagation.blood",
+          "size": 21558,
+          "sha256": "3314a93f40bcac7440a8d57f402788c34b30a4ba62b529b64122e6bccff7a3a8",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-otel/sanitize.blood",
+          "size": 71244,
+          "sha256": "f9ad1dfc147fd134abf155210b35d6c4bd440b7f0c1d8862b424752d7aa8cf83",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-otel/traces.blood",
+          "size": 41178,
+          "sha256": "030bd5e55032eb4b9af94058ca72c6f40e4051681d58615badb0ad86a84dc2c5",
+          "verbatim_from_source": true
+        }
+      ]
+    },
+    {
+      "dir": "bloodstack-queue",
+      "name": "bloodstack_queue",
+      "version": "0.4.1",
+      "source_package": "bloodstack-queue",
+      "files": [
+        {
+          "path": "vendor/bloodstack-queue/LICENSE",
+          "size": 1086,
+          "sha256": "4491fd3d6872b162a256358a60cc90caee9297f38ad153e7c6263f22d05102eb",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-queue/package.blood",
+          "size": 91,
+          "sha256": "08a8a912035439b00131ef07f8f8f61c4d0cf994abf41a90e41c383c88b1ca42",
+          "verbatim_from_source": false
+        },
+        {
+          "path": "vendor/bloodstack-queue/queue.blood",
+          "size": 135479,
+          "sha256": "df1f97e28aad172b4f781134d075779da4af30163b32258084cac55caedeaff0",
+          "verbatim_from_source": true
+        }
+      ]
+    },
+    {
+      "dir": "bloodstack-template",
+      "name": "bloodstack_template",
+      "version": "0.4.1",
+      "source_package": "bloodstack-template",
+      "files": [
+        {
+          "path": "vendor/bloodstack-template/LICENSE",
+          "size": 1080,
+          "sha256": "2d5608f58c2442ce7bdbe4b98f957e2efce7283e4c8a146f9acdaa025612ea61",
+          "verbatim_from_source": true
+        },
+        {
+          "path": "vendor/bloodstack-template/package.blood",
+          "size": 91,
+          "sha256": "e8b843eb64ce7f03fd1b570d831587e6c18402d5b35e470d14c0a304ac95e579",
+          "verbatim_from_source": false
+        },
+        {
+          "path": "vendor/bloodstack-template/template.blood",
+          "size": 354853,
+          "sha256": "c68b7801485004fa3402c520a154da9151eedaff6db2436accbc2662243930c9",
+          "verbatim_from_source": true
+        }
+      ]
+    }
+  ],
+  "extra_files": [
+    {
+      "path": "vendor/README.md",
+      "size": 3659,
+      "sha256": "66ac3977f58b00b09e03569c00f01fba4107a246129a561fcccbfe7389fbe504"
+    }
+  ]
+}
