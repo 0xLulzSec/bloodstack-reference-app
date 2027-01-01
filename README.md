@@ -5,8 +5,11 @@ A small notes application in pure Blood that composes the packages in
 behind a CSRF check, queue a welcome-mail job, and export request
 traces. It is a reference for wiring the pieces together, not a
 deployable service: the handler is transport-free (`Request` /
-`Response` values in `app.blood`), so a caller adapts its own HTTP
-server, or a test, to those types.
+`Response` values in `app.blood`), and `http.blood` adds a real
+loopback-only HTTP/1.1 transport (`serve_loopback`, or
+`BLOODSTACK_REFERENCE_APP_PORT` with `blood run`) adapting sockets
+to those types. It binds 127.0.0.1 only, sequentially, with no TLS:
+anything non-loopback still needs a TLS-terminating proxy in front.
 
 ## Run
 
@@ -45,7 +48,7 @@ boot-time clock.
 | Passwords + headers | `blood_security` | Argon2id seeded hashes (distinct salts) + `verify_password`, `security_headers_for("https")` plus an explicit `Content-Type` on every response, hash-chained `AuditLog` forwarded to a durable sink |
 | Locales | `bloodstack_i18n` | `en-US` and `id-ID` catalogs, Accept-Language negotiation, pluralized note count |
 | Background jobs | `bloodstack_queue` | Welcome mail via transactional outbox + deterministic idempotency key, drained by `drain_jobs` into `mail_log`; duplicate deliveries acked without re-sending |
-| SQL shape | `bloodstack_orm` | Insert/select built with the query builder; rows themselves stay in memory |
+| SQL shape | `bloodstack_orm` | Insert/select built with the query builder; note rows persist in the app's own HMAC-chained `.notes` file (below) |
 | Traces | `bloodstack_otel` | One server span per request, exported as OTLP JSON by `traces_json` |
 
 Routes: `GET /` (optionally `?cursor=<signed cursor>`),
@@ -176,7 +179,10 @@ the limiter bounds guessing, not hash CPU, since a limited
 attempt still pays Argon2; rotating distinct unknown accounts
 already forced that cost, and a per-IP edge limit is the CPU
 complement), oversized credentials (email > 254 or password > 1024
-bytes) refused with the same uniform 401 before any Argon2 work, a
+bytes; raw email > 4096 refused before any hashing of it)
+refused with the same uniform 401 before the limiter and
+before any Argon2 work, so oversized attempts naming the
+victim cannot spend her allowance, a
 dummy Argon2id verify for unknown accounts so response and hash
 cost do not enumerate users, email normalized (trim + lowercase)
 before bucket, lookup, and audit so spelling variants cannot mint
@@ -193,8 +199,9 @@ and a duplicate cookie name is refused rather than first/last-wins.
 
 ## Durable state (beside the queue WAL)
 
-Notes and users are in memory, but the security/job state that
-must survive a restart is append-only files next to `queue_path`,
+Users are operator-supplied at boot; notes and the security/job
+state that must survive a restart are append-only files next to
+`queue_path`,
 each record flushed to stable storage before the operation that
 caused it is reported done. All of it fails closed: a malformed
 or torn record refuses boot (`std.Malformed`) instead of silently
@@ -309,6 +316,34 @@ resetting state.
   would also receive the key as its idempotency key; SMTP itself
   is still not sent, see Limits.)
 
+- `<queue_path>.notes` — note creates/deletes as HMAC-chained
+  records (hex owner/title, creation second). Replay validates
+  the chain, seeded owner, title rules, per-owner quota, and
+  strictly increasing ids; a forged/reordered/torn record
+  refuses boot. `next_note_id` is restored past the highest id
+  ever issued, deleted or not.
+- `<queue_path>.limiter` — login-limiter bucket spends,
+  HMAC-chained milli-token state (5 attempts, refill 1/10s).
+  Only spends are persisted (fsynced before the attempt is
+  judged), so a restart never refills an allowance; refill
+  accrual lost in a crash is stricter, never looser. Buckets
+  refilled to full expire in compaction.
+- `compact_state(app)` — operator compaction/expiry in one
+  atomic-per-file pass: live notes only (a ghost create/delete
+  pair preserves the next id when the highest id was deleted),
+  expired revocations dropped, minimal outbox rows (processed
+  keys are never expired away — that would resend mail),
+  full limiter buckets expired, expired CSRF epochs pruned,
+  and the audit file replaced by one MACed checkpoint line
+  (then `.audit-head` by the single head line; a crash between
+  them still boots). Compaction rewrites pinned files exactly
+  like queue compaction: re-export `state_anchor(app)`
+  afterwards or the next pinned boot refuses.
+- Durable clock floor: boot's monotonic floor starts at the
+  highest timestamp proven by durable notes/limiter records,
+  so rolling the wall clock back across a restart cannot
+  revive a session that expired after the last durable event.
+
 Entropy: session and CSRF values are minted only through the
 `*_random` constructors (operating-system randomness). An OS
 randomness failure propagates as `std.os.Errno` and no page,
@@ -320,9 +355,12 @@ hash for unknown accounts, and boot refuses a seed that
 
 ## GLUE-GAP list (composition gaps, after Luna wave-2 08/S20)
 
-- G1: no HTTP server/router/form parser in the packages; `handle`
-  is transport-free and the caller owns sockets, parsing, client IP
-  (so the login rate limit keys on account, not IP+account).
+- G1: no HTTP server/router/form parser in the packages; the app
+  now ships its own loopback transport (`http.blood`: strict
+  HTTP/1.1 parser, form decoder, `serve_loopback`), but it is
+  sequential, TLS-less, and loopback-only, and `Request` still
+  carries no client IP (so the login rate limit keys on account,
+  not IP+account; a per-IP edge limit remains the complement).
 - G2: template/ORM/i18n value types differ; note rows are converted
   to template maps by hand.
 - G6: queue payload is still a bare `str` in the package; the app
@@ -330,8 +368,9 @@ hash for unknown accounts, and boot refuses a seed that
   outbox, and the idempotent consumer itself. A shared job-schema
   helper in a core package would delete that glue.
 - ORM is query-builder only here: SQL is built and shown in
-  `App.last_sql`, rows stay in memory (schema/connection modules
-  could not be vendored, see above). No persistence claim.
+  `App.last_sql`; note persistence is the app's own `.notes`
+  file, not an ORM driver (schema/connection modules could not
+  be vendored, see above).
 - Mail stops at a queued job + `mail_log` line; no SMTP is sent.
 - Sessions are signed tokens plus a server-side revocation
   denylist and per-subject epoch (above). There is still no
@@ -341,24 +380,21 @@ hash for unknown accounts, and boot refuses a seed that
 
 ## Limits
 
-- In-memory users and notes; what survives a restart is the queue
-  WAL plus the audit/revoked/outbox files above. Notes created
-  before a restart are gone (ORM is query-builder only here).
-- Login limiter buckets are in-memory only: a restart refills
-  every account's five-attempt allowance (and the CSRF epoch
-  pools reset with it), so restart frequency bounds guessing
-  only together with the per-IP edge limit in G1. Persisting
-  limiter state needs a durable, anchored store like the
-  revoked/outbox files, which the app does not implement yet.
+- Users are operator-supplied at boot (no user store); notes,
+  limiter buckets, and the security/job state survive a restart
+  in the durable files above. CSRF epoch pools are still
+  per-process: a token minted before a restart does not verify
+  after it (fail-closed, re-render the form).
 - The demo password is public and its Argon2id seed hashes are in
   the source. They are reachable only through `App.new_demo`;
   production constructors reject those hashes and the previously
   published demo/test secrets at boot. An operator must still
   generate a fresh secret and passwords -- a blocklist cannot
   enumerate every string that ever appeared in a checkout.
-- The audit file grows without bound until the operator rotates
-  it; boot verifies the full chain, so a huge file makes boot
-  proportionally slow. No checkpoint/compaction yet.
+- The audit file grows until the operator runs
+  `compact_state(app)` (checkpoint line, above) or rotates it;
+  boot verifies the chain from the last checkpoint. Compaction
+  is operator-triggered, not automatic/scheduled.
 - Coordinated rollback of the durable files to a consistent
   earlier state is not detectable from the local files alone:
   single-file audit truncation is (anchor above), and rollback of
@@ -386,9 +422,11 @@ hash for unknown accounts, and boot refuses a seed that
   or duplicate outbox rows (boot then refuses the audit chain).
   Run one process, or put the files behind a real database.
 - The outbox processed-key set is bounded by known recipients
-  (unknown-recipient jobs dead-letter), but a deployment with
-  unbounded job kinds needs key expiry/compaction, which the app
-  does not implement.
+  (unknown-recipient jobs dead-letter) and compacted to minimal
+  rows by `compact_state`; processed keys themselves never
+  expire (expiring one would resend its mail), so a deployment
+  with unbounded job kinds still needs a key-retention policy
+  this app does not implement.
 - Span timestamps are fixed values, and traces are returned as a JSON
   string for the caller to post to a collector; nothing is exported
   over the network.
@@ -402,12 +440,17 @@ hash for unknown accounts, and boot refuses a seed that
   login limiter, or move audit timestamps backwards, and a
   transient implausible future reading fails that request closed
   without bricking the process. Across a restart the floor is
-  the boot time, so a clock rolled back before a restart can
-  still revive a session until its expiry; that needs a trusted
-  time source or a durable clock file.
-- No HTTP server is included. Headers, cookies, status codes, and
-  redirects are all present on `Response`; binding them to a socket
-  is the caller's job.
+  the highest durable-record timestamp (notes/limiter), so a
+  rollback can only revive a session that expired after the
+  last durable event and before the restart; closing that
+  residual window needs a trusted time source.
+- The HTTP transport is loopback-only, sequential, and TLS-less
+  (5s stall budget per connection, 64 KiB request cap, no
+  keep-alive/chunked bodies). `http://` origins are accepted
+  only for loopback hosts; everything else still requires
+  `https://`. Exposing it beyond loopback needs a
+  TLS-terminating proxy that preserves Origin/Host/
+  Sec-Fetch-Site verbatim.
 
 ## Breaking changes (r3 differential)
 
@@ -509,6 +552,94 @@ hash for unknown accounts, and boot refuses a seed that
 - Vendored modules are pinned in `vendor.lock` (source commits
   on `hardening/qc-pass`, queue on `main`) and verified in CI.
 
+## Breaking changes (r8 differential)
+
+- Host is checked verbatim, never lowercased into canonical
+  form: an uppercase `Host` (or uppercase IPv6 hex) now gets
+  403 on state-changing requests, matching the Origin side.
+  A host name ending in a number must be the canonical dotted
+  quad (`999.1.1.1`, `1.2.3`, `2130706433`, `0x7f.0.0.1`,
+  `example.123` are refused; `192.0.2.1` and `123.example.com`
+  still pass).
+- Oversized login credentials are refused before the rate
+  limiter (raw email over 4096 bytes before any hashing of
+  it), so they no longer spend the named account's allowance.
+  The refusal is unchanged: uniform 401, coalesced audit.
+- Vendored `bloodstack-auth` manifest realigned to 0.5.0
+  (modules were already byte-identical to the sibling).
+
+## Breaking changes (r9 differential)
+
+- Boot refuses a wall-clock reading past 2100-01-01
+  (`MAX_PLAUSIBLE_NOW`, the bound sessions/CSRF already used):
+  it used to seed the monotonic high-water, bricking the
+  process and pruning every revocation as expired at load.
+- `revoke_session*` refuses an expiry past the same bound
+  (returns false, writes nothing) and a `.revoked` row with
+  one refuses boot: such an entry would never prune and
+  would hold a revocation-partition slot forever.
+- An `.outbox` `P -> X` progression with no `D` refuses boot:
+  `drain_jobs` relays (writing `D`) before processing, so
+  `X` without dispatch is a planted row claiming the mail
+  already happened. Genuine `P -> D -> X` is unchanged.
+- A bare `0x` final host label (`example.0x`, `0x`) now gets
+  403 on state-changing requests: a URL parser reads it as
+  the IPv4 number 0, so it is not a host a browser serializes
+  into `Origin`. Conversely the 253-byte cap now applies to
+  the DNS name rather than `host[:port]`, so a maximal-length
+  name with an explicit `:443` on either side passes instead
+  of being refused at 257 bytes; a 254-byte name still fails.
+- Vendored `bloodstack-i18n` / `bloodstack-orm` manifests
+  realigned to 0.3.0 (modules were already byte-identical to
+  the siblings). Limiter and the remaining vendored modules
+  were probed this round with no new bypass found;
+  `bloodstack-template` / `bloodstack-queue` siblings had
+  newer in-flight edits at probe time and were deliberately
+  not re-copied mid-flight -- re-vendor once those land.
+
+## Breaking changes (r10 re-vendor)
+
+- Vendored `bloodstack-template` / `bloodstack-queue` re-copied
+  verbatim from the landed siblings (both still 0.4.0; the r9
+  in-flight edits are in). Template: whole-url filters
+  (`|url`, `|cssurl`) can no longer assemble `javascript:` /
+  `data:` / `//host` from a literal prefix/suffix or a second
+  output -- strict rendering rejects the assembly, the default
+  engine neutralizes the fragment; tier-A context lint is not
+  masked by an earlier tier-B finding, and include/block/call/
+  filter producers are writer-floored outside text positions.
+  Queue: a checksum/UTF-8-damaged WAL suffix with no
+  record-shaped successor is a torn tail (quarantined,
+  truncated, opened on the valid prefix) instead of repeated
+  corruption, with id/token counters stepped past anything the
+  suffix could have issued via chained `B` records -- a dropped
+  lease's fencing token is never reissued. Breaking: WALs
+  containing `B` records are not readable by older readers
+  (they fail closed). Middle damage stays corrupt, WAL
+  untouched.
+- `vendor.lock.json` now pins every vendored file by SHA-256
+  (modules/LICENSE verbatim from the sibling packages, narrowed
+  `package.blood` manifests pinned as-is); regenerate it on
+  every re-vendor and verify before trusting a copy.
+
+## Breaking changes (r11 re-vendor)
+
+- Vendored `blood-security`, `bloodstack-i18n`,
+  `bloodstack-queue`, and `bloodstack-template` re-copied
+  verbatim from the landed siblings (versions unchanged);
+  `vendor.lock.json` regenerated. Upstream changes now in the
+  copies include: security `hash_password*` returning
+  `Result<str, str>` and the 1 MiB `blake2b` data cap (the app
+  calls neither; `verify_password` / `password_needs_rehash`
+  are unchanged), i18n plural/ordinal entry points falling
+  back to `other` for locales outside the supported table
+  (checked variants return an explicit error), template
+  URL-assembly guards reading literal neighbours through
+  character references / tab stripping / CSS escapes, and
+  queue WAL snapshot/idempotency replay refusing duplicate
+  keys and shared fencing tokens. No app code change was
+  needed.
+
 ## Layout
 
 - `app.blood` — the application: `App`, `handle`, `drain_jobs`
@@ -533,5 +664,5 @@ hash for unknown accounts, and boot refuses a seed that
   1.5 CPUs; the same flow used ~59 ms user CPU in an earlier run),
   so treat these as contention-inflated, not a performance claim.
   Max child RSS 12.3 MiB.
-- No RPS figure: there is no HTTP server (G1), so requests/second
+- No RPS figure: the loopback transport is sequential, so requests/second
   is not measurable for this app and is not claimed.

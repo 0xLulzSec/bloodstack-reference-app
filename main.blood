@@ -23,7 +23,7 @@ namespace bloodstack_reference_app
 //                                       operator-owned directory
 //                                       (not /tmp)
 // Run with: blood run
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let secret_text = match std.sys.Env.var("BLOODSTACK_REFERENCE_APP_SECRET") {
         .Some(v) => v,
         .None => "",
@@ -59,10 +59,34 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env, st
     users.push(User {
         email: email.clone(),
         name: "Operator",
-        password_hash: blood_security.hash_password_argon2id(password)?,
+        password_hash: match blood_security.hash_password_argon2id(password)? {
+            .Ok(v) => v,
+            .Err(_) => fail std.Malformed { at: 0 },
+        },
     })
     let app = App.new(
         blood_security.bytes_of(secret_text), queue_path, now, users)?
+
+    // Optional real transport: BLOODSTACK_REFERENCE_APP_PORT
+    // binds the loopback HTTP server (127.0.0.1 only) and
+    // serves until killed. Without it, the scripted flow
+    // below runs once and exits.
+    let port_text = match std.sys.Env.var("BLOODSTACK_REFERENCE_APP_PORT") {
+        .Some(v) => v,
+        .None => "",
+    }
+    if !port_text.is_empty() {
+        let port = std.num.parse_u64(port_text) ?? 0
+        if port == 0 || port > 65535 || "${port}" != port_text {
+            std.sys.Stdio.write_out(
+                "refusing to start: BLOODSTACK_REFERENCE_APP_PORT must be 1..65535\n")?
+            fail std.Malformed { at: 0 }
+        }
+        std.sys.Stdio.write_out(
+            "serving http://127.0.0.1:${port} (loopback only)\n")?
+        let _served = serve_loopback(mut app, port.to_u16(), 0)
+        return
+    }
 
     let home = handle_at(mut app, request("GET", "/", "id-ID", ""), wall_now_secs())?
     std.sys.Stdio.write_out("GET / -> ${home.status}\n${home.body}\n\n")?

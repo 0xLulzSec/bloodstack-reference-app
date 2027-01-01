@@ -1,10 +1,10 @@
 /// Reference end-to-end application composed from the vendored packages in vendor/.
 Package {
     name: "bloodstack_reference_app"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bloodstack_reference_app.main"
-    caps: [.Stdio, .Fs, .Random, .Env, .Clock]
-    test_caps: [.Fs, .Random]
+    caps: [.Stdio, .Fs, .Random, .Env, .Clock, .Net]
+    test_caps: [.Fs, .Random, .Net, .Clock, .Scheduler]
     deps: [
         Dep { name: "bloodstack_template", source: .Path { path: "vendor/bloodstack-template" }, caps: [] }
         Dep { name: "bloodstack_auth", source: .Path { path: "vendor/bloodstack-auth" }, caps: [.Random] }

@@ -17,6 +17,8 @@ namespace bloodstack_reference_app
 //                         plus subject-epoch bumps (sign out
 //                         everywhere; see revoke_subject_sessions)
 //   <queue_path>.outbox   transactional-outbox + processed-job keys
+//   <queue_path>.notes    HMAC-chained note create/delete records
+//   <queue_path>.limiter  HMAC-chained login-limiter bucket state
 // A malformed or torn record in any of them refuses boot
 // (std.Malformed) instead of resetting state. Session/CSRF entropy
 // is operating-system randomness via the *_random constructors; an
@@ -76,6 +78,11 @@ pub const MAX_REVOKED_SESSIONS_GLOBAL: u64 = 8192
 // Unauthenticated login audit coalescing window (seconds): see
 // audit_login. Bounds durable audit writes per account/bucket.
 pub const LOGIN_AUDIT_WINDOW_SECS: i64 = 60
+// Latest plausible wall-clock reading (2100-01-01 UTC), the same
+// bound sessions/CSRF already fail past. Boot, the monotonic
+// clamp, and revocation expiries all share it, so no entry point
+// can record a garbage future the others would refuse.
+pub const MAX_PLAUSIBLE_NOW: i64 = 4102444800
 
 // Resource bounds: a note title, the notes one owner may hold,
 // and one rendered page. Without them a single account can grow
@@ -103,6 +110,20 @@ pub const MAX_LOGIN_CSRF_EPOCHS: u64 = 1024
 // current at mint time, and a successful use advances the epoch,
 // so every token minted before that use -- the submitted one and
 // any stale tab's copy -- stops verifying.
+// Durable login-limiter bucket: milli-tokens (5000 = the full
+// 5-attempt allowance, refill 100 milli-tokens/second = the old
+// 0.1 tokens/second) and the second it was last spent. Only
+// spends are persisted; refill accrual lost in a crash makes
+// the bucket stricter after restart, never looser.
+pub struct LoginBucket {
+    pub tokens_milli: i64
+    pub updated_at: i64
+}
+
+pub const LOGIN_BUCKET_CAPACITY_MILLI: i64 = 5000
+pub const LOGIN_BUCKET_REFILL_MILLI_PER_SEC: i64 = 100
+pub const LOGIN_BUCKET_COST_MILLI: i64 = 1000
+
 pub struct CsrfEpoch {
     pub epoch: u64
     pub expires_at: i64
@@ -125,6 +146,8 @@ pub struct App {
     pub audit_path: str
     pub revoked_path: str
     pub outbox_path: str
+    pub notes_path: str
+    pub limiter_path: str
     pub now: i64
     // Highest plausible app.now ever observed by this process.
     // Not pub: a caller rewinding app.now must not be able to
@@ -186,6 +209,22 @@ pub struct App {
     // are bounded by users + 1024 unknown buckets, per kind.
     pub audit_login_windows: Map<str, i64>
     pub audit_login_suppressed: Map<str, u64>
+    // Durable notes/limiter chains (count + head), maintained
+    // on replay and every append like revoked/outbox.
+    pub notes_chain_count: u64
+    pub notes_chain_hash: str
+    pub limiter_chain_count: u64
+    pub limiter_chain_hash: str
+    pub login_buckets: Map<str, LoginBucket>
+    // Note id (decimal text) -> creation second, for the
+    // durable clock floor and compaction record fidelity.
+    pub note_created_at: Map<str, i64>
+    // Highest timestamp proven by durable records at boot.
+    // The monotonic clock floor starts here, so rolling the
+    // wall clock back across a restart cannot revive a
+    // session/CSRF token that expired after the last durable
+    // event (see README Limits for the residual window).
+    pub durable_clock_floor: i64
 }
 
 pub struct Request {
@@ -438,7 +477,7 @@ fn boot_app(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_
     if !secret_ok(secret, allow_demo)
         || !queue_path_ok(queue_path, allow_demo)
         || !users_ok(users, allow_demo)
-        || now <= 0 {
+        || now <= 0 || now > MAX_PLAUSIBLE_NOW {
         fail std.Malformed { at: 0 }
     }
     if (anchor_seq == 0 && anchor_hash != audit_genesis_hash())
@@ -467,6 +506,8 @@ fn boot_app(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_
         audit_path: "${queue_path}.audit",
         revoked_path: "${queue_path}.revoked",
         outbox_path: "${queue_path}.outbox",
+        notes_path: "${queue_path}.notes",
+        limiter_path: "${queue_path}.limiter",
         now: now,
         now_high_water: now,
         explicit_clock_required: !allow_demo,
@@ -496,11 +537,26 @@ fn boot_app(secret: Vec<u8>, queue_path: str, now: i64, anchor_seq: u64, anchor_
         external_wal_hash: wal_hash.clone(),
         audit_login_windows: Map.new<str, i64>(),
         audit_login_suppressed: Map.new<str, u64>(),
+        notes_chain_count: 0,
+        notes_chain_hash: audit_genesis_hash(),
+        limiter_chain_count: 0,
+        limiter_chain_hash: audit_genesis_hash(),
+        login_buckets: Map.new<str, LoginBucket>(),
+        note_created_at: Map.new<str, i64>(),
+        durable_clock_floor: 0,
     }
     load_revoked(mut app)?
     load_audit_chain(mut app)?
     load_outbox(mut app)?
+    load_notes(mut app)?
+    load_limiter(mut app)?
     load_wal_pin(mut app)?
+    if app.durable_clock_floor > app.now_high_water {
+        app.now_high_water = app.durable_clock_floor
+    }
+    if app.now < app.now_high_water {
+        app.now = app.now_high_water
+    }
     app
 }
 
@@ -539,7 +595,7 @@ pub fn request(method: str, path: str, locale: str, cookie_header: str) -> Reque
 fn clamp_now(mut app: App) {
     if app.now < app.now_high_water {
         app.now = app.now_high_water
-    } else if app.now <= 4102444800 {
+    } else if app.now <= MAX_PLAUSIBLE_NOW {
         app.now_high_water = app.now
     }
 }
@@ -625,6 +681,251 @@ fn append_outbox_line(mut app: App, line: str) needs { std.sys.Fs } fails { std.
     app.outbox_chain_count = app.outbox_chain_count + 1
 }
 
+// ---------- durable notes + login limiter ----------
+
+fn hex_of_text(s: str) -> str {
+    blood_security.hex_encode(blood_security.bytes_of(s))
+}
+
+fn text_of_hex(s: str) -> Option<str> {
+    if s.is_empty() || s.len() % 2 != 0 || s.len() > 8192 {
+        return .None
+    }
+    let bytes = match blood_security.hex_decode(s) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    // Canonical lowercase hex only: the app never writes any
+    // other spelling, so a second spelling is tamper evidence.
+    if blood_security.hex_encode(bytes) != s { return .None }
+    try { .Some(str.from_utf8(bytes)?) } catch { _ => .None }
+}
+
+fn canonical_i64(text: str) -> i64 {
+    if text.is_empty() || text.len() > 18 { return 0 }
+    let value = std.num.parse_i64(text) ?? 0
+    if value <= 0 || "${value}" != text { return 0 }
+    value
+}
+
+fn note_record_mac(app: App, payload: str) -> str {
+    state_chain_hash(app.secret, "notes", app.notes_chain_hash, payload)
+}
+
+fn append_note_line(mut app: App, payload: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = "${payload} ${note_record_mac(app, payload)}"
+    append_durable(app.notes_path, line)?
+    app.notes_chain_hash = state_chain_hash(
+        app.secret, "notes", app.notes_chain_hash, line)
+    app.notes_chain_count = app.notes_chain_count + 1
+}
+
+// Replay <queue_path>.notes: HMAC-chained create/delete
+// records. Every record must MAC-verify against the running
+// chain, name a seeded owner, carry a title the create route
+// would accept today, and keep ids strictly increasing; a
+// delete must name a live note of that owner. Anything else
+// (forged, reordered, duplicated, torn, unknown owner, over
+// quota) refuses boot instead of adopting planted notes.
+fn load_notes(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let max_id: i64 = 0
+    for line in read_state_lines(app.notes_path)? {
+        let parts = line.split(" ")
+        if parts.len() < 2 || !is_hex64(parts[parts.len() - 1]) {
+            fail std.Malformed { at: 0 }
+        }
+        let mac = parts[parts.len() - 1].clone()
+        let payload = line[0..line.len() - 65].clone()
+        if !blood_security.constant_time_eq_str(
+            note_record_mac(app, payload), mac) {
+            fail std.Malformed { at: 0 }
+        }
+        app.notes_chain_hash = state_chain_hash(
+            app.secret, "notes", app.notes_chain_hash, line)
+        app.notes_chain_count = app.notes_chain_count + 1
+        if parts[0] == "C" && parts.len() == 6 {
+            let id = canonical_i64(parts[1])
+            let owner = match text_of_hex(parts[2]) {
+                .Some(v) => v,
+                .None => fail std.Malformed { at: 0 },
+            }
+            let title = match text_of_hex(parts[3]) {
+                .Some(v) => v,
+                .None => fail std.Malformed { at: 0 },
+            }
+            let created_at = canonical_i64(parts[4])
+            if id <= max_id || created_at <= 0
+                || created_at > MAX_PLAUSIBLE_NOW
+                || !known_subject(app, owner)
+                || title != title.trim() || !title_ok(title) {
+                fail std.Malformed { at: 0 }
+            }
+            let owned: u64 = 0
+            for n in app.notes {
+                if n.owner == owner { owned = owned + 1 }
+            }
+            if owned >= MAX_NOTES_PER_OWNER {
+                fail std.Malformed { at: 0 }
+            }
+            max_id = id
+            app.notes.push(Note {
+                id: id, owner: owner, title: title })
+            app.note_created_at.insert("${id}", created_at)
+            if created_at > app.durable_clock_floor {
+                app.durable_clock_floor = created_at
+            }
+        } else if parts[0] == "D" && parts.len() == 5 {
+            let id = canonical_i64(parts[1])
+            let owner = match text_of_hex(parts[2]) {
+                .Some(v) => v,
+                .None => fail std.Malformed { at: 0 },
+            }
+            let deleted_at = canonical_i64(parts[3])
+            if id <= 0 || id > max_id || deleted_at <= 0
+                || deleted_at > MAX_PLAUSIBLE_NOW
+                || owned_note(app, owner, id) is .None {
+                fail std.Malformed { at: 0 }
+            }
+            let kept = Vec.new<Note>()
+            for n in app.notes {
+                if n.id != id { kept.push(n.clone()) }
+            }
+            app.notes = kept
+            if deleted_at > app.durable_clock_floor {
+                app.durable_clock_floor = deleted_at
+            }
+        } else {
+            fail std.Malformed { at: 0 }
+        }
+    }
+    if max_id >= 9223372036854775807 {
+        fail std.Malformed { at: 0 }
+    }
+    app.next_note_id = max_id + 1
+}
+
+fn limiter_record_mac(app: App, payload: str) -> str {
+    state_chain_hash(app.secret, "limiter", app.limiter_chain_hash, payload)
+}
+
+fn limiter_bucket_key_ok(app: App, key: str) -> bool {
+    if key.starts_with("acct:") {
+        return known_subject(app, key[5..key.len()])
+    }
+    if key.starts_with("unknown:b") {
+        let n = canonical_i64(key[9..key.len()])
+        return n >= 1 && n <= 1023
+            || key == "unknown:b0"
+    }
+    false
+}
+
+// Replay <queue_path>.limiter: the latest HMAC-chained spend
+// per bucket wins. Buckets that have refilled to full by boot
+// time are expired (indistinguishable from fresh, so dropping
+// them grants nothing); a partially refilled bucket is kept
+// exactly, so a restart never refills an allowance.
+fn load_limiter(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in read_state_lines(app.limiter_path)? {
+        let parts = line.split(" ")
+        if parts.len() != 5 || parts[0] != "L1"
+            || !is_hex64(parts[4]) {
+            fail std.Malformed { at: 0 }
+        }
+        let payload = line[0..line.len() - 65].clone()
+        if !blood_security.constant_time_eq_str(
+            limiter_record_mac(app, payload), parts[4]) {
+            fail std.Malformed { at: 0 }
+        }
+        app.limiter_chain_hash = state_chain_hash(
+            app.secret, "limiter", app.limiter_chain_hash, line)
+        app.limiter_chain_count = app.limiter_chain_count + 1
+        let key = match text_of_hex(parts[1]) {
+            .Some(v) => v,
+            .None => fail std.Malformed { at: 0 },
+        }
+        let tokens = std.num.parse_i64(parts[2]) ?? -1
+        let updated_at = canonical_i64(parts[3])
+        if !limiter_bucket_key_ok(app, key)
+            || tokens < 0
+            || tokens >= LOGIN_BUCKET_CAPACITY_MILLI
+            || "${tokens}" != parts[2]
+            || updated_at <= 0
+            || updated_at > MAX_PLAUSIBLE_NOW {
+            fail std.Malformed { at: 0 }
+        }
+        app.login_buckets.insert(key, LoginBucket {
+            tokens_milli: tokens, updated_at: updated_at })
+        if updated_at > app.durable_clock_floor {
+            app.durable_clock_floor = updated_at
+        }
+    }
+    if app.login_buckets.len() > app.users.len() + 1024 {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+fn login_bucket_refilled(bucket: LoginBucket, now: i64) -> i64 {
+    if now <= bucket.updated_at { return bucket.tokens_milli }
+    let elapsed = now - bucket.updated_at
+    // 50 seconds refills a whole bucket; cap the multiply so a
+    // far-future clock cannot overflow into a negative grant.
+    if elapsed >= 50 { return LOGIN_BUCKET_CAPACITY_MILLI }
+    let tokens = bucket.tokens_milli
+        + elapsed * LOGIN_BUCKET_REFILL_MILLI_PER_SEC
+    if tokens > LOGIN_BUCKET_CAPACITY_MILLI {
+        LOGIN_BUCKET_CAPACITY_MILLI
+    } else {
+        tokens
+    }
+}
+
+// Spend one login attempt from the durable bucket (and from
+// any legacy in-memory limiter a caller seeded, which must
+// also allow). The spend is appended + fsynced before the
+// attempt is judged, so killing the process mid-login cannot
+// refund it. A denied attempt writes nothing: its refill
+// accrual is simply lost on restart, which is stricter.
+fn login_bucket_allow(mut app: App, bucket: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    clamp_now(mut app)
+    match app.login_limiters.lookup(bucket) {
+        .Some(legacy) => {
+            if !blood_security.RateLimiter.allow(
+                mut legacy, app.now.to_u64() * 1000) {
+                app.login_limiters.insert(bucket.clone(), legacy)
+                return false
+            }
+            app.login_limiters.insert(bucket.clone(), legacy)
+        },
+        .None => {},
+    }
+    let current = match app.login_buckets.lookup(bucket) {
+        .Some(existing) => existing,
+        .None => LoginBucket {
+            tokens_milli: LOGIN_BUCKET_CAPACITY_MILLI,
+            updated_at: app.now },
+    }
+    let tokens = login_bucket_refilled(current, app.now)
+    if tokens < LOGIN_BUCKET_COST_MILLI {
+        app.login_buckets.insert(bucket.clone(), LoginBucket {
+            tokens_milli: tokens, updated_at: app.now })
+        return false
+    }
+    let remaining = tokens - LOGIN_BUCKET_COST_MILLI
+    let payload = "L1 ${hex_of_text(bucket)} ${remaining} ${app.now}"
+    let line = "${payload} ${limiter_record_mac(app, payload)}"
+    append_durable(app.limiter_path, line)?
+    app.limiter_chain_hash = state_chain_hash(
+        app.secret, "limiter", app.limiter_chain_hash, line)
+    app.limiter_chain_count = app.limiter_chain_count + 1
+    app.login_buckets.insert(bucket.clone(), LoginBucket {
+        tokens_milli: remaining, updated_at: app.now })
+    if app.now > app.durable_clock_floor {
+        app.durable_clock_floor = app.now
+    }
+    true
+}
+
 // ---------- session revocation ----------
 
 fn session_id_hash(session_id: str) -> str {
@@ -669,6 +970,12 @@ fn revoked_subject_hash(subject: str) -> str {
 pub fn revoke_session_for_subject(mut app: App, session_id: str, expires_at: i64, subject: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     clamp_now(mut app)
     if session_id.is_empty() || expires_at <= app.now { return true }
+    // An expiry past the plausible bound would never prune and
+    // would hold a partition slot forever (across restarts too),
+    // eventually denying that subject's logout: refuse to write
+    // it, exactly like the cap. Genuine session expiries are
+    // minted under the same bound.
+    if expires_at > MAX_PLAUSIBLE_NOW { return false }
     prune_revoked(mut app)
     let hash = session_id_hash(session_id)
     for entry in app.revoked {
@@ -789,7 +1096,7 @@ fn load_revoked(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.
             parts[2].clone()
         } else { "" }
         let expires_at = std.num.parse_i64(parts[1]) ?? 0
-        if expires_at <= 0 || "${expires_at}" != parts[1] {
+        if expires_at <= 0 || expires_at > MAX_PLAUSIBLE_NOW || "${expires_at}" != parts[1] {
             fail std.Malformed { at: 0 }
         }
         if expires_at <= app.now { continue }
@@ -1034,10 +1341,50 @@ pub fn state_anchor_valid(secret: Vec<u8>, line: str) -> bool {
     blood_security.constant_time_eq_str(expect, line)
 }
 
+fn audit_checkpoint_mac(secret: Vec<u8>, seq: u64, hash: str) -> str {
+    blood_security.hex_encode(blood_security.hmac_sha256(
+        secret,
+        blood_security.bytes_of(
+            "bloodstack-reference-app/audit-checkpoint/v1\n${seq}\n${hash}"),
+    ))
+}
+
 fn load_audit_chain(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     // Hash the replay passes at the externally pinned seq.
     let pinned_hash = audit_genesis_hash()
+    let checkpoint_seq: u64 = 0
     for line in read_state_lines(app.audit_path)? {
+        // Compaction checkpoint (compact_state): one MACed line
+        // standing for the verified prefix seq 1..=n ending at
+        // hash. Only ever the first line; the chain continues
+        // from it exactly as from the uncompacted prefix.
+        if line.starts_with("checkpoint ") {
+            let cparts = line.split(" ")
+            if app.audit_seq != 0 || checkpoint_seq != 0
+                || cparts.len() != 4
+                || !cparts[1].starts_with("seq=")
+                || !cparts[2].starts_with("hash=")
+                || !cparts[3].starts_with("mac=") {
+                fail std.Malformed { at: 0 }
+            }
+            let cseq_text = cparts[1][4..cparts[1].len()]
+            let cseq = std.num.parse_u64(cseq_text) ?? 0
+            let chash = cparts[2][5..cparts[2].len()]
+            if cseq == 0 || "${cseq}" != cseq_text
+                || !is_hex64(chash)
+                || !blood_security.constant_time_eq_str(
+                    cparts[3][4..cparts[3].len()],
+                    audit_checkpoint_mac(app.secret, cseq, chash)) {
+                fail std.Malformed { at: 0 }
+            }
+            checkpoint_seq = cseq
+            app.audit_seq = cseq
+            app.audit_prev_hash = chash.clone()
+            if cseq == app.external_anchor_seq {
+                pinned_hash = chash.clone()
+            }
+            continue
+        }
         let parts = line.split(" ")
         if parts.len() < 4
             || !parts[0].starts_with("seq=")
@@ -1073,6 +1420,14 @@ fn load_audit_chain(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, 
     // refuses boot, however consistent the local files look.
     if app.audit_seq < app.external_anchor_seq
         || !blood_security.constant_time_eq_str(pinned_hash, app.external_anchor_hash) {
+        fail std.Malformed { at: 0 }
+    }
+    // A pin inside the compacted prefix can no longer be
+    // checked line-by-line: refuse and make the operator
+    // re-export state_anchor/audit_anchor after compacting
+    // (the same rule queue compaction already had).
+    if checkpoint_seq > 0 && app.external_anchor_seq > 0
+        && app.external_anchor_seq < checkpoint_seq {
         fail std.Malformed { at: 0 }
     }
     // Anchor check: the audit file must reach the anchored head.
@@ -1230,8 +1585,14 @@ fn load_outbox(mut app: App) needs { std.sys.Fs } fails { std.sys.IoError, std.M
             // X without a preceding P is refused, never adopted:
             // adopting it would let a planted processed key
             // silently suppress a real welcome mail. The genuine
-            // consumer always has P (written at login) before X.
-            if idx < 0 || app.outbox[idx.to_u64()].processed {
+            // consumer always has P (written at login) before X,
+            // and D before X: drain_jobs relays (writing D)
+            // before it can dequeue and process, so P -> X with
+            // no dispatch is a state only a planted row produces
+            // -- it suppresses the mail while claiming the
+            // effect already happened.
+            if idx < 0 || !app.outbox[idx.to_u64()].dispatched
+                || app.outbox[idx.to_u64()].processed {
                 fail std.Malformed { at: 0 }
             }
             app.outbox[idx.to_u64()].dispatched = true
@@ -1757,11 +2118,34 @@ fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Ran
     if !csrf_consume(mut app, pre.session_id, "login", form_get(req, "csrf")) {
         return respond(403, "csrf check failed")
     }
+    // Bound the raw email before trim/lower/HMAC/audit hashing
+    // (r8): an attacker-sized value must not make the app hash
+    // megabytes on its way to the 254-byte refusal, and padding
+    // a victim's address past the bound must not spend her
+    // limiter either. The refusal is the same uniform 401 and
+    // the audit subject is a fixed sentinel, so nothing about
+    // the account (or the input) leaks.
+    let email_raw = form_get(req, "email")
+    let password = form_get(req, "password")
+    if email_raw.len() > 4096 {
+        audit_login(mut app, "login_failed", "")?
+        return respond(401, "invalid credentials")
+    }
     // Normalize before bucket, lookup, and audit alike, so
     // case/whitespace variants are the same account everywhere
     // and cannot mint a fresh rate-limit bucket per spelling.
-    let email = form_get(req, "email").trim().lower()
-    let password = form_get(req, "password")
+    let email = email_raw.trim().lower()
+    // Oversized credentials are refused uniformly for known and
+    // unknown accounts before the limiter and before any Argon2
+    // work (r8: they used to burn a limiter token first, so
+    // oversized attempts naming the victim spent her allowance
+    // exactly like wrong passwords while paying no hash cost).
+    // Same 401, same body, same coalesced audit event either
+    // way, so the refusal does not enumerate accounts.
+    if email.len() > 254 || password.len() > 1024 {
+        audit_login(mut app, "login_failed", email)?
+        return respond(401, "invalid credentials")
+    }
     // Per-account rate limit (S20 §2.4), keyed by
     // login_limiter_key: exact for known accounts, keyed-hash
     // buckets for unknown ones. Entries are never cleared or
@@ -1772,23 +2156,9 @@ fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Ran
     // carries no client IP, so there is no IP+account key as a
     // deployment would use.
     let bucket = login_limiter_key(app, email)
-    let limiter = match app.login_limiters.lookup(bucket) {
-        .Some(existing) => existing,
-        .None => match blood_security.RateLimiter.new(5.0, 0.1, app.now.to_u64() * 1000) {
-            .Ok(fresh) => fresh,
-            // Fail closed: no limiter, no login attempt -- and
-            // indistinguishable from a wrong password, like
-            // every other login refusal below.
-            .Err(_) => {
-                if email.len() <= 254 && password.len() <= 1024 {
-                    let _ = blood_security.verify_password(password, dummy_password_hash())
-                }
-                return respond(401, "invalid credentials")
-            },
-        },
-    }
-    let allowed = blood_security.RateLimiter.allow(mut limiter, app.now.to_u64() * 1000)
-    app.login_limiters.insert(bucket, limiter)
+    // Durable bucket: the spend is fsynced before the attempt
+    // is judged, so a restart cannot refill the allowance.
+    let allowed = login_bucket_allow(mut app, bucket)?
     if !allowed {
         audit_login(mut app, "login_rate_limited", email)?
         // Uniform refusal, never a distinct 429: unknown
@@ -1808,14 +2178,6 @@ fn login(mut app: App, req: Request) -> Response needs { std.sys.Fs, std.sys.Ran
         if email.len() <= 254 && password.len() <= 1024 {
             let _ = blood_security.verify_password(password, dummy_password_hash())
         }
-        return respond(401, "invalid credentials")
-    }
-    // Oversized credentials are refused uniformly for known and
-    // unknown accounts before any Argon2 work, so a huge password
-    // cannot amplify hash cost and the refusal itself (same 401,
-    // same body, same audit event) does not enumerate accounts.
-    if email.len() > 254 || password.len() > 1024 {
-        audit_login(mut app, "login_failed", email)?
         return respond(401, "invalid credentials")
     }
     let found: Option<User> = .None
@@ -1971,8 +2333,18 @@ fn create_note(mut app: App, req: Request) -> Response needs { std.sys.Fs } fail
     // note that cannot be audited is not created.
     audit(mut app, "note_created", session.subject)?
     let id = app.next_note_id
+    // Durable before visible: the HMAC-chained record is on
+    // stable storage before the note exists in memory, so a
+    // reported create survives restart and a failed append
+    // creates nothing.
+    append_note_line(mut app,
+        "C ${id} ${hex_of_text(session.subject)} ${hex_of_text(title)} ${app.now}")?
     app.next_note_id = id + 1
     app.notes.push(Note { id: id, owner: session.subject.clone(), title: title.clone() })
+    app.note_created_at.insert("${id}", app.now)
+    if app.now > app.durable_clock_floor {
+        app.durable_clock_floor = app.now
+    }
     let built = bloodstack_orm.insert_into("notes")
         .set("id", bloodstack_orm.int(id))
         .set("owner", bloodstack_orm.text(session.subject))
@@ -2075,6 +2447,8 @@ fn delete_note(mut app: App, req: Request) -> Response needs { std.sys.Fs } fail
         .None => return respond(404, "not found"),
     }
     audit(mut app, "note_deleted", session.subject)?
+    append_note_line(mut app,
+        "D ${id} ${hex_of_text(session.subject)} ${app.now}")?
     let kept = Vec.new<Note>()
     for n in app.notes {
         if n.id != id { kept.push(n.clone()) }
@@ -2240,7 +2614,11 @@ fn ipv6_inside_ok(inside: str) -> bool {
 // whitespace are refused -- the adapter passes the headers
 // verbatim and anything non-canonical fails closed.
 fn origin_host_ok(host: str) -> bool {
-    if host.is_empty() || host.len() > 253 { return false }
+    // The 253 cap is on the DNS name, not on host[:port] (r9):
+    // a maximal 253-byte name with an explicit :443 is 257
+    // bytes and used to be refused, while the same name bare
+    // passed. The outer bound is name + ":" + 5-digit port.
+    if host.is_empty() || host.len() > 259 { return false }
     if host != host.lower() { return false }
     let name = host.clone()
     if host.starts_with("[") {
@@ -2250,6 +2628,9 @@ fn origin_host_ok(host: str) -> bool {
         let close = close_opt ?? 0
         if close <= 1 { return false }
         let inside = host[1..close].clone()
+        // Longest valid literal: six 4-hex groups, colons, and
+        // a dotted-quad tail. Anything longer is not an address.
+        if inside.len() > 45 { return false }
         let rest = host[close + 1..host.len()].clone()
         if !rest.is_empty() {
             if !rest.starts_with(":") || !origin_port_ok(rest[1..rest.len()]) {
@@ -2263,7 +2644,8 @@ fn origin_host_ok(host: str) -> bool {
         if parts.len() != 2 || !origin_port_ok(parts[1]) { return false }
         name = parts[0].clone()
     }
-    if name.is_empty() || name.starts_with(".") || name.ends_with(".")
+    if name.is_empty() || name.len() > 253
+        || name.starts_with(".") || name.ends_with(".")
         || name.starts_with("-") || name.ends_with("-")
         || name.contains("..") || name.contains(".-")
         || name.contains("-.") {
@@ -2281,6 +2663,45 @@ fn origin_host_ok(host: str) -> bool {
         let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
             || b == 45 || b == 46
         if !ok { return false }
+        i = i + 1
+    }
+    // A name ending in a number is an IPv4 spelling to a URL
+    // parser, not a DNS name (r8): "999.1.1.1", "1.2.3",
+    // "2130706433", "0x7f.0.0.1" and "example.123" all match a
+    // Host header byte for byte yet none is a host a browser
+    // serializes into Origin. Only the canonical dotted quad
+    // passes; a numeric label elsewhere ("123.example.com")
+    // is an ordinary DNS name.
+    let labels = name.split(".")
+    let last = labels[labels.len() - 1].clone()
+    if label_is_numberish(last) {
+        return ipv4_tail_ok(name)
+    }
+    true
+}
+
+// Decimal digits only, or a 0x-prefixed hex number: the two
+// spellings a URL parser's ends-in-a-number check recognizes.
+// A bare "0x" counts too (r9): the WHATWG IPv4-number parser
+// strips the prefix and returns 0 for the empty remainder, so
+// "example.0x" ends in a number and is not a host a browser
+// serializes -- it used to pass here as a DNS label.
+fn label_is_numberish(label: str) -> bool {
+    if label.is_empty() { return false }
+    if label == "0x" { return true }
+    let digits = label.clone()
+    if label.starts_with("0x") {
+        digits = label[2..label.len()].clone()
+    }
+    let i: u64 = 0
+    loop {
+        if i >= digits.len() { break }
+        let b = digits.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        // A bare hex letter without the 0x prefix is a DNS
+        // label ("example.com" ends in "com"), not a number.
+        if b >= 97 && !label.starts_with("0x") { return false }
         i = i + 1
     }
     true
@@ -2356,10 +2777,35 @@ fn origin_ok(req: Request) -> bool {
         return !req.sec_fetch_site.is_empty()
     }
     if req.origin.is_empty() || req.host.is_empty() { return false }
-    if !req.origin.starts_with("https://") { return false }
-    let origin_host = req.origin[8..req.origin.len()].clone()
+    // https everywhere, except http on a loopback host: the
+    // bundled loopback server (serve_loopback) is a secure
+    // context in browsers, and a real browser there sends
+    // Origin: http://127.0.0.1:<port>. http to any other host
+    // is still refused, never normalized into an Allow.
+    let origin_host = if req.origin.starts_with("https://") {
+        req.origin[8..req.origin.len()].clone()
+    } else if req.origin.starts_with("http://") {
+        let h = req.origin[7..req.origin.len()].clone()
+        let bare = if h.starts_with("[::1]") {
+            "[::1]".clone()
+        } else {
+            h.split(":")[0].clone()
+        }
+        if bare != "127.0.0.1" && bare != "localhost"
+            && bare != "[::1]" {
+            return false
+        }
+        h
+    } else {
+        return false
+    }
     if !origin_host_ok(origin_host) { return false }
-    let host = req.host.lower()
+    // Host is checked verbatim, never lowercased into shape
+    // (r8): an uppercase Host is not the canonical serialized
+    // form the Origin side already had to be, and normalizing
+    // one side only was a parser differential between the two
+    // headers the adapter copied.
+    let host = req.host.clone()
     if !origin_host_ok(host) { return false }
     strip_default_port(origin_host) == strip_default_port(host)
 }
@@ -2490,6 +2936,244 @@ pub fn drain_jobs(mut app: App, now_ms: u64) -> u64 needs { std.sys.Fs } fails {
         }
     }
     done
+}
+
+
+// ---------- compaction / expiry ----------
+
+pub struct CompactionReport {
+    pub notes_before: u64
+    pub notes_after: u64
+    pub revoked_before: u64
+    pub revoked_after: u64
+    pub outbox_before: u64
+    pub outbox_after: u64
+    pub limiter_before: u64
+    pub limiter_after: u64
+    pub audit_before: u64
+    pub audit_after: u64
+    pub csrf_epochs_pruned: u64
+}
+
+fn rewrite_state_file(path: str, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "".clone()
+    for line in lines {
+        text.push("${line}\n")
+    }
+    // Atomic neighbour-file + flush + rename + directory
+    // flush: a crash leaves the old file or the new file,
+    // never a torn mix, and both replay to the same state.
+    std.sys.Fs.write_durable(
+        path, blood_security.bytes_of(text), std.os.SyncMode.Stable)?
+}
+
+// Operator compaction + expiry, in one fail-closed pass:
+// - .notes: live notes only (tombstones and deleted creates
+//   dropped), re-chained from genesis, ids/owners/titles and
+//   creation seconds preserved, next id unchanged in effect
+//   because a trailing delete keeps its id via a tombstone
+//   only when it holds the highest id (see below).
+// - .revoked: expired session rows dropped; subject-epoch
+//   rows re-emitted 1..=epoch so replay validation is
+//   unchanged. Refuses (Malformed, nothing written for this
+//   file) if an epoch is absurdly large to re-emit.
+// - .outbox: minimal P[/D][/X] per entry. Processed keys are
+//   never expired away: dropping an X would resend mail.
+// - .limiter: buckets refilled to full by now are expired;
+//   partially refilled buckets are kept exactly.
+// - .audit: replaced by one MACed checkpoint line for the
+//   verified prefix, then .audit-head by the single head
+//   line (in that order, so a crash between them still
+//   boots: the old anchor reaches the checkpoint head).
+// - CSRF epoch pools: expired entries pruned in memory.
+// Compaction rewrites files an external state_anchor pin
+// covers, exactly like queue compaction: re-export the pin
+// afterwards or the next pinned boot refuses (fail closed).
+// Each file is replaced atomically; a crash mid-pass leaves
+// a mix of old/new files that all replay to the same state.
+pub fn compact_state(mut app: App) -> CompactionReport needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    clamp_now(mut app)
+    let report = CompactionReport {
+        notes_before: app.notes_chain_count,
+        notes_after: 0,
+        revoked_before: app.revoked_chain_count,
+        revoked_after: 0,
+        outbox_before: app.outbox_chain_count,
+        outbox_after: 0,
+        limiter_before: app.limiter_chain_count,
+        limiter_after: 0,
+        audit_before: app.audit_seq,
+        audit_after: app.audit_seq,
+        csrf_epochs_pruned: 0,
+    }
+    // Notes.
+    let note_lines = Vec.new<str>()
+    let chain = audit_genesis_hash()
+    let highest_live: i64 = 0
+    // Replay requires strictly increasing ids: emit sorted.
+    let sorted_notes = Vec.new<Note>()
+    for n in app.notes {
+        let placed = false
+        let rebuilt = Vec.new<Note>()
+        for m in sorted_notes {
+            if !placed && n.id < m.id {
+                rebuilt.push(n.clone())
+                placed = true
+            }
+            rebuilt.push(m.clone())
+        }
+        if !placed { rebuilt.push(n.clone()) }
+        sorted_notes = rebuilt
+    }
+    for n in sorted_notes {
+        if n.id > highest_live { highest_live = n.id }
+        let created = app.note_created_at.lookup("${n.id}") ?? app.now
+        let payload = "C ${n.id} ${hex_of_text(n.owner)} ${hex_of_text(n.title)} ${created}"
+        let mac = state_chain_hash(app.secret, "notes", chain, payload)
+        let line = "${payload} ${mac}"
+        chain = state_chain_hash(app.secret, "notes", chain, line)
+        note_lines.push(line)
+    }
+    // Preserve next_note_id across compaction: if the highest
+    // id ever issued was deleted, a bare live-notes file would
+    // reissue it. Keep one tombstone pair for that id (create
+    // + delete under the first seeded owner) so replay's
+    // max-id is unchanged. The pair is MACed like any record.
+    if app.next_note_id > 1 && highest_live < app.next_note_id - 1 {
+        let ghost = app.next_note_id - 1
+        // The ghost create must pass replay's per-owner quota.
+        let owner = "".clone()
+        for u in app.users {
+            let owned: u64 = 0
+            for n in app.notes {
+                if n.owner == u.email { owned = owned + 1 }
+            }
+            if owned < MAX_NOTES_PER_OWNER && owner.is_empty() {
+                owner = u.email.clone()
+            }
+        }
+        if owner.is_empty() { fail std.Malformed { at: 0 } }
+        let created = app.note_created_at.lookup("${ghost}") ?? app.now
+        let payload = "C ${ghost} ${hex_of_text(owner)} ${hex_of_text("compacted")} ${created}"
+        let mac = state_chain_hash(app.secret, "notes", chain, payload)
+        let line = "${payload} ${mac}"
+        chain = state_chain_hash(app.secret, "notes", chain, line)
+        note_lines.push(line)
+        let dpayload = "D ${ghost} ${hex_of_text(owner)} ${app.now}"
+        let dmac = state_chain_hash(app.secret, "notes", chain, dpayload)
+        let dline = "${dpayload} ${dmac}"
+        chain = state_chain_hash(app.secret, "notes", chain, dline)
+        note_lines.push(dline)
+    }
+    rewrite_state_file(app.notes_path, note_lines)?
+    report.notes_after = note_lines.len()
+    app.notes_chain_count = note_lines.len()
+    app.notes_chain_hash = chain
+    // Revoked + subject epochs.
+    prune_revoked(mut app)
+    let revoked_lines = Vec.new<str>()
+    let rchain = audit_genesis_hash()
+    for entry in app.revoked {
+        let part = if entry.subject_hash.is_empty() {
+            "-".clone()
+        } else {
+            entry.subject_hash.clone()
+        }
+        let line = "${entry.session_id_hash} ${entry.expires_at} ${part}"
+        rchain = state_chain_hash(app.secret, "revoked", rchain, line)
+        revoked_lines.push(line)
+    }
+    for u in app.users {
+        let epoch = subject_epoch(app, u.email)
+        if epoch > 10000 { fail std.Malformed { at: 0 } }
+        let e: u64 = 1
+        loop {
+            if e > epoch { break }
+            let line = "S ${subject_epoch_hash(u.email)} ${e}"
+            rchain = state_chain_hash(app.secret, "revoked", rchain, line)
+            revoked_lines.push(line)
+            e = e + 1
+        }
+    }
+    rewrite_state_file(app.revoked_path, revoked_lines)?
+    report.revoked_after = revoked_lines.len()
+    app.revoked_chain_count = revoked_lines.len()
+    app.revoked_chain_hash = rchain
+    // Outbox.
+    let outbox_lines = Vec.new<str>()
+    let ochain = audit_genesis_hash()
+    for entry in app.outbox {
+        let pline = "P ${entry.key} welcome-mail ${entry.email}"
+        ochain = state_chain_hash(app.secret, "outbox", ochain, pline)
+        outbox_lines.push(pline)
+        if entry.dispatched || entry.processed {
+            let dline = "D ${entry.key}"
+            ochain = state_chain_hash(app.secret, "outbox", ochain, dline)
+            outbox_lines.push(dline)
+        }
+        if entry.processed {
+            let xline = "X ${entry.key}"
+            ochain = state_chain_hash(app.secret, "outbox", ochain, xline)
+            outbox_lines.push(xline)
+        }
+    }
+    rewrite_state_file(app.outbox_path, outbox_lines)?
+    report.outbox_after = outbox_lines.len()
+    app.outbox_chain_count = outbox_lines.len()
+    app.outbox_chain_hash = ochain
+    // Limiter expiry.
+    let limiter_lines = Vec.new<str>()
+    let lchain = audit_genesis_hash()
+    let kept_buckets = Map.new<str, LoginBucket>()
+    app.login_buckets.for_each({ key, bucket =>
+        let tokens = login_bucket_refilled(bucket, app.now)
+        if tokens < LOGIN_BUCKET_CAPACITY_MILLI {
+            kept_buckets.insert(key.clone(), LoginBucket {
+                tokens_milli: tokens, updated_at: app.now })
+        }
+    })
+    let bucket_keys = Vec.new<str>()
+    kept_buckets.for_each({ key, _bucket =>
+        bucket_keys.push(key.clone())
+    })
+    bucket_keys.sort()
+    for key in bucket_keys {
+        let bucket = match kept_buckets.lookup(key) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let payload = "L1 ${hex_of_text(key)} ${bucket.tokens_milli} ${bucket.updated_at}"
+        let mac = state_chain_hash(app.secret, "limiter", lchain, payload)
+        let line = "${payload} ${mac}"
+        lchain = state_chain_hash(app.secret, "limiter", lchain, line)
+        limiter_lines.push(line)
+    }
+    rewrite_state_file(app.limiter_path, limiter_lines)?
+    report.limiter_after = limiter_lines.len()
+    app.limiter_chain_count = limiter_lines.len()
+    app.limiter_chain_hash = lchain
+    app.login_buckets = kept_buckets
+    // Audit checkpoint.
+    if app.audit_seq > 0 {
+        let checkpoint = "checkpoint seq=${app.audit_seq} hash=${app.audit_prev_hash} mac=${audit_checkpoint_mac(app.secret, app.audit_seq, app.audit_prev_hash)}"
+        let audit_lines = Vec.new<str>()
+        audit_lines.push(checkpoint)
+        rewrite_state_file(app.audit_path, audit_lines)?
+        let head_lines = Vec.new<str>()
+        head_lines.push(audit_head_line(
+            app, app.audit_seq, app.audit_prev_hash))
+        rewrite_state_file(audit_head_path(app), head_lines)?
+        report.audit_after = 1
+    }
+    // CSRF epoch expiry.
+    let before_epochs = app.csrf_epochs.len()
+        + app.csrf_login_epochs.len()
+    app.csrf_epochs = prune_epoch_map(app.csrf_epochs, app.now)
+    app.csrf_login_epochs = prune_epoch_map(
+        app.csrf_login_epochs, app.now)
+    report.csrf_epochs_pruned = before_epochs
+        - app.csrf_epochs.len() - app.csrf_login_epochs.len()
+    report
 }
 
 pub fn traces_json(mut app: App) -> str {

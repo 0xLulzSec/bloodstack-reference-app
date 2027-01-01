@@ -11,17 +11,45 @@ namespace bloodstack_queue
 // Appends never rewrite the log; the only whole-file writes are
 // compaction and quarantine copies, both atomic replacements.
 //
-// Replay is strict and explicit. A torn final record (a crash
-// mid-append: bytes with no terminating newline at end of file) is
-// copied to `<path>.quarantine`, truncated from the WAL, and reported
-// through `quarantined_bytes()`; the queue then opens on the valid
-// prefix. A complete record that fails its checksum, is not valid
-// UTF-8, carries an out-of-range field, or describes an illegal state
+// Replay is strict and explicit. A torn final record is copied to
+// `<path>.quarantine` (a previous, different quarantine is archived
+// to `<path>.quarantine.<n>` first, never overwritten), truncated
+// from the WAL, and reported through
+// `quarantined_bytes()` / `recovery_report()`; the queue then opens
+// on the valid prefix. Torn means either bytes with no terminating
+// newline at end of file (crash mid-append), or a checksum/UTF-8
+// damaged suffix with no record-shaped successor after it (a sector
+// hole in an append that was never acknowledged: the damaged record
+// is the tail, proven by the absence of anything written after it).
+// Damage with a shaped successor, a destroyed newline merging two
+// records, a blank line, snapshot-internal damage, a generation
+// downgrade, or a checksum-valid record describing an illegal state
 // transition is corruption, not a torn write: opening fails with
 // `std.Malformed` at the record offset, the bad suffix is copied to
 // `<path>.quarantine`, and the WAL itself is left untouched until the
 // operator calls `Queue.repair_quarantine(path)` to truncate it to the
 // valid prefix. Nothing is silently dropped either way.
+//
+// One ambiguity is inherent: a complete final record whose checksum
+// was damaged after it was acknowledged is byte-identical to an
+// unacknowledged sector-hole append, so it too opens on the prefix
+// with the record quarantined. The recovery report (TornTail,
+// bytes_quarantined, first_bad_offset) is the operator signal to
+// inspect the quarantine. What recovery must never do is reuse the
+// dropped record's job id or fencing token -- a stale lease holder
+// presenting the old token must not settle a later lease that was
+// reissued the same token. So truncating a quarantined suffix (torn
+// recovery at open/refresh, and operator repair) writes B
+// counter-advance records stepping the counters past anything the
+// suffix could have issued, in the same atomic replacement as the
+// truncation itself: a crash leaves either the old WAL (suffix
+// intact, recovery reruns and recomputes the full advance) or the
+// valid prefix plus the complete B sequence, never a partial
+// advance that would reissue a dropped id or token. Ids and tokens
+// stay never-reused across recovery and repair, at the price of a
+// counter gap. One advance is capped at MAX_COUNTER_ADVANCE_STEPS
+// records; a suffix claiming counters further ahead fails closed
+// with the WAL untouched.
 //
 // Sole-owner lease recovery at open is itself persisted: one V
 // record per recovered lease is appended under the lock before open
@@ -102,6 +130,14 @@ pub const MAX_JOB_ATTEMPTS: u64 = 1000
 // that dies cannot wedge a job under a near-infinite deadline.
 // Workers needing longer heartbeat before the deadline.
 pub const MAX_LEASE_TIMEOUT_MS: u64 = 86400000
+// Cap on B counter-advance steps one torn recovery / repair may
+// write (one step per record). A quarantined suffix claiming
+// counters further ahead than this -- a crafted snapshot header,
+// say -- fails closed with std.Malformed and the WAL untouched
+// instead of amplifying a few damaged bytes into an unbounded
+// B-record write. The quarantine copy is preserved for the
+// operator; see README honest limits.
+pub const MAX_COUNTER_ADVANCE_STEPS: u64 = 4000000
 
 pub struct Job {
     pub id: u64
@@ -571,6 +607,238 @@ fn parse_record(line: str, chain_prev: u64, seen_gen: u64) -> Option<(Vec<str>, 
     .Some((fields, want ?? 0, 1))
 }
 
+
+// ---------- torn-tail classification + counter guard ----------
+
+// True when `line` carries a checksum that validates under SOME
+// generation (chained, plain CRC-32C, or legacy). A parse failure
+// with a valid checksum is a generation downgrade, never a torn
+// write: torn bytes cannot mint a valid checksum.
+fn crc_valid_any_gen(line: str, chain_prev: u64) -> bool {
+    let parts = line.split("\t")
+    if parts.len() < 2 { return false }
+    let tag = parts[parts.len() - 1]
+    if !tag.starts_with("#") { return false }
+    let body = std.text.join(parts.slice(0, parts.len() - 1), "\t")
+    if tag.starts_with("#c") {
+        let want = parse_num(tag[2..tag.len()])
+        if want is .None || (want ?? 0) > 4294967295 { return false }
+        let value = want ?? 0
+        return chain_crc(chain_prev, body) == value || crc32c(body) == value
+    }
+    let want = parse_num(tag[1..tag.len()])
+    if want is .None { return false }
+    legacy_checksum(body) == (want ?? 0)
+}
+
+// True when a line has the shape of a WAL record (known op, numeric
+// second field except G whose second field is a key, checksum tag).
+// Kind/payload/key/error fields are escaped (no raw tab/newline), so
+// a fragment starting mid-record cannot fake this shape; a shaped
+// line after a bad record is evidence a successor was written, i.e.
+// the bad record is middle, not tail.
+fn record_shape_line(line: str) -> bool {
+    let parts = line.split("\t")
+    if parts.len() < 3 { return false }
+    let op = parts[0]
+    let known = op == "E" || op == "L" || op == "A" || op == "F"
+        || op == "D" || op == "V" || op == "X" || op == "R"
+        || op == "K" || op == "G" || op == "P" || op == "T"
+        || op == "N" || op == "S" || op == "B"
+    if !known { return false }
+    if op != "G" && parse_num(parts[1]) is .None { return false }
+    let tag = parts[parts.len() - 1]
+    if tag.starts_with("#c") {
+        let want = parse_num(tag[2..tag.len()])
+        return !(want is .None) && (want ?? 0) <= 4294967295
+    }
+    if tag.starts_with("#") {
+        return !(parse_num(tag[1..tag.len()]) is .None)
+    }
+    false
+}
+
+// True when the raw suffix contains an embedded successor pattern
+// TAB #c<digits> <sep> <op> TAB <digit>: a destroyed newline merging
+// two records leaves the first record's tag embedded mid-line with
+// the successor right after it, so dropping the merged line would
+// silently drop two records. Byte-level, so it also works when the
+// merged line is not valid UTF-8. Rare false positive: a genuine
+// tail record whose fields literally spell that pattern (e.g.
+// kind="#c123", payload="E") fails closed as corrupt instead of
+// torn -- operator repair, never silent loss.
+fn suffix_has_embedded_successor(raw: Vec<u8>, start: u64) -> bool {
+    let i = start
+    loop {
+        if i + 6 >= raw.len() { break }
+        if raw[i] == 9 && raw[i + 1] == 35 && raw[i + 2] == 99 {
+            let j = i + 3
+            loop {
+                if j >= raw.len() || raw[j] < 48 || raw[j] > 57 { break }
+                j = j + 1
+            }
+            if j > i + 3 && j + 3 < raw.len()
+                && raw[j + 2] == 9 && raw[j + 3] >= 48 && raw[j + 3] <= 57 {
+                let op = raw[j + 1]
+                if op == 69 || op == 76 || op == 65 || op == 70
+                    || op == 68 || op == 86 || op == 88 || op == 82
+                    || op == 75 || op == 71 || op == 80 || op == 84
+                    || op == 78 || op == 83 || op == 66 {
+                    return true
+                }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// True when any line at/after `start` (including a final
+// unterminated fragment) has record shape.
+fn suffix_has_record_shape(raw: Vec<u8>, start: u64) -> bool {
+    let offset = start
+    loop {
+        if offset >= raw.len() { break }
+        let end = offset
+        loop {
+            if end >= raw.len() || raw[end] == 10 { break }
+            end = end + 1
+        }
+        let line = match try std.bytes.to_str(raw.slice(offset, end)) {
+            .Ok(text) => text,
+            .Err(_) => "",
+        }
+        if record_shape_line(line) { return true }
+        offset = end + 1
+    }
+    false
+}
+
+// Counter targets after dropping a quarantined suffix: at least one
+// past the prefix counters (the suffix's first record could have
+// issued exactly those, however damaged its fields), and past every
+// id/token a record-shaped line in the suffix claims to have issued.
+// E/L claims are bounded by how many such records the suffix holds
+// (ids/tokens are issued sequentially, so a forged claim far ahead
+// cannot jump the counters); S/K claims are bounded the same way
+// unless the suffix is the whole file, where a compacted log's
+// counters legitimately sit far past the prefix and snapshot S/K
+// ids/tokens plus the header/trailer are taken as claimed. A
+// mid-log N claim is ignored: it is the forged-counter shape
+// replay already rejects. Dropped B steps are summed (see below).
+fn suffix_counter_targets(raw: Vec<u8>, start: u64, next_id: u64, next_token: u64) -> (u64, u64) {
+    let target_id = if next_id < std.u64.MAX { next_id + 1 } else { next_id }
+    let target_token = if next_token < std.u64.MAX { next_token + 1 } else { next_token }
+    let e_count: u64 = 0
+    let l_count: u64 = 0
+    let s_count: u64 = 0
+    let b_id_steps: u64 = 0
+    let b_token_steps: u64 = 0
+    let offset = start
+    let first = true
+    loop {
+        if offset >= raw.len() { break }
+        let end = offset
+        loop {
+            if end >= raw.len() || raw[end] == 10 { break }
+            end = end + 1
+        }
+        let line = match try std.bytes.to_str(raw.slice(offset, end)) {
+            .Ok(text) => text,
+            .Err(_) => "",
+        }
+        if record_shape_line(line) {
+            let parts = line.split("\t")
+            let op = parts[0]
+            if op == "E" {
+                e_count = e_count + 1
+                let claimed = saturating_add(parse_num(parts[1]) ?? 0, 1)
+                let bound = next_id + e_count + 1
+                let cand = if claimed < bound { claimed } else { bound }
+                if cand > target_id { target_id = cand }
+            } else if op == "L" {
+                l_count = l_count + 1
+                if parts.len() >= 4 {
+                    let claimed = saturating_add(parse_num(parts[2]) ?? 0, 1)
+                    let bound = next_token + l_count + 1
+                    let cand = if claimed < bound { claimed } else { bound }
+                    if cand > target_token { target_token = cand }
+                }
+            } else if op == "S" || op == "K" {
+                // Snapshot records only ever sit at the start of
+                // the file (compaction replaces the whole WAL), so
+                // their id/token claims are taken as claimed only
+                // when the suffix is the whole file. An S/K-shaped
+                // line after an operational prefix is damage or a
+                // forgery: bound its claim by record count like
+                // E/L, so a few damaged bytes cannot amplify into
+                // an unbounded counter advance. The default
+                // prefix+1 target already steps past whatever the
+                // damaged operational record itself issued.
+                s_count = s_count + 1
+                let claimed = saturating_add(parse_num(parts[1]) ?? 0, 1)
+                let bound = next_id + s_count + 1
+                let cand = if start == 0 || claimed < bound {
+                    claimed
+                } else {
+                    bound
+                }
+                if cand > target_id {
+                    target_id = cand
+                }
+                if op == "S" && parts.len() >= 11 {
+                    let claimed_t = saturating_add(
+                        parse_num(parts[9]) ?? 0, 1)
+                    let bound_t = next_token + s_count + 1
+                    let cand_t = if start == 0 || claimed_t < bound_t {
+                        claimed_t
+                    } else {
+                        bound_t
+                    }
+                    if cand_t > target_token {
+                        target_token = cand_t
+                    }
+                }
+            } else if op == "B" && parts.len() >= 3 {
+                // Dropped B records are evidence the counters had
+                // already advanced past the original suffix: sum
+                // their (valid, at most one) steps so repairing a
+                // damaged B sequence does not lose a step and
+                // reissue what the guard had skipped.
+                let id_step = parse_num(parts[1]) ?? 0
+                let t_step = parse_num(parts[2]) ?? 0
+                if id_step == 1 { b_id_steps = b_id_steps + 1 }
+                if t_step == 1 { b_token_steps = b_token_steps + 1 }
+            } else if first && start == 0 && op == "N" && parts.len() >= 3 {
+                let claimed = parse_num(parts[1]) ?? 0
+                if claimed > target_id {
+                    target_id = claimed
+                }
+                let claimed_token = parse_num(parts[2]) ?? 0
+                if claimed_token > target_token {
+                    target_token = claimed_token
+                }
+            } else if op == "T" && parts.len() >= 5 && start == 0 {
+                let claimed = parse_num(parts[3]) ?? 0
+                if claimed > target_id {
+                    target_id = claimed
+                }
+                let claimed_token = parse_num(parts[4]) ?? 0
+                if claimed_token > target_token {
+                    target_token = claimed_token
+                }
+            }
+        }
+        first = false
+        offset = end + 1
+    }
+    let b_target_id = saturating_add(next_id, b_id_steps)
+    if b_target_id > target_id { target_id = b_target_id }
+    let b_target_t = saturating_add(next_token, b_token_steps)
+    if b_target_t > target_token { target_token = b_target_t }
+    (target_id, target_token)
+}
+
 // ---------- queue lifecycle ----------
 
 // Open (or create) the queue stored in the WAL file at `path`,
@@ -702,7 +970,16 @@ pub fn Queue.repair_quarantine(path: str) -> u64 needs { std.sys.Fs } fails { st
     let (valid_len, _valid_text, status) = probe.replay(raw)
     if status == REPLAY_OK { return 0 }
     let kept = quarantine_suffix(path, raw, valid_len)?
-    truncate_wal(path, valid_len)?
+    // Advance the counters past anything the dropped suffix could
+    // have issued, persisted as B records on the valid prefix, so
+    // repair never reissues a dropped job id or fencing token. The
+    // prefix is replayed fresh: the probe state may hold partially
+    // applied snapshot records past valid_len.
+    let prefix = Queue.blank(path, queue_options())
+    let (_plen, prefix_text, _pstatus) =
+        prefix.replay(raw.slice(0, valid_len))
+    prefix.log = prefix_text
+    prefix.truncate_and_bump(raw, valid_len)?
     kept
 }
 
@@ -783,13 +1060,19 @@ priv fn Queue.open_body(mut q: Queue, options: QueueOptions) needs { std.sys.Fs 
             fail std.Malformed { at: valid_len }
         }
         if status == REPLAY_TORN {
-            // Crash mid-append: preserve the torn bytes, truncate
-            // them from the WAL so later appends stay readable, and
+            // Torn tail: preserve the torn bytes, truncate them
+            // from the WAL so later appends stay readable, and
             // report the count through quarantined_bytes().
             q.quarantined = quarantine_suffix(q.path, raw, valid_len)?
-            truncate_wal(q.path, valid_len)?
         }
         q.log = valid_text
+        if status == REPLAY_TORN {
+            // The dropped record may have been acknowledged before
+            // its checksum was damaged (byte-identical to an
+            // unacknowledged torn append): step the counters past
+            // it, persisted, so its id/token are never reissued.
+            q.truncate_and_bump(raw, valid_len)?
+        }
         q.refresh_stamp()
     }
     if options.recover_leases {
@@ -885,15 +1168,43 @@ priv fn Queue.apply_raw(mut q: Queue, raw: Vec<u8>, start: u64) -> (u64, u64, u6
             }
             return (offset, REPLAY_TORN, applied)
         }
-        let line = match try std.bytes.to_str(raw.slice(offset, end)) {
-            .Ok(text) => text,
-            .Err(_) => return (bad_offset, REPLAY_CORRUPT, applied),
+        let line_opt: Option<str> = match try std.bytes.to_str(raw.slice(offset, end)) {
+            .Ok(text) => .Some(text),
+            .Err(_) => .None,
         }
+        if line_opt is .None {
+            // Invalid UTF-8 with no shaped successor and no embedded
+            // successor pattern is a damaged tail, not middle
+            // corruption. Snapshot-internal and legacy-snapshot
+            // damage stays corrupt: dropping it would silently
+            // shrink the queue.
+            if !in_snapshot && !q.legacy_snapshot
+                && !suffix_has_record_shape(raw, end + 1)
+                && !suffix_has_embedded_successor(raw, offset) {
+                return (offset, REPLAY_TORN, applied)
+            }
+            return (bad_offset, REPLAY_CORRUPT, applied)
+        }
+        let line = line_opt ?? ""
         if line.is_empty() {
             return (bad_offset, REPLAY_CORRUPT, applied)
         }
         let fields = parse_record(line, q.chain_prev, q.seen_gen)
         if fields is .None {
+            // Checksum-damaged tail: torn suffix, quarantined whole,
+            // open on the valid prefix -- unless a shaped successor
+            // or an embedded successor pattern proves this record is
+            // middle, the damage is snapshot-internal, or the
+            // checksum is valid under a superseded generation (a
+            // downgrade, which torn bytes cannot mint).
+            // Reclassification is pre-apply only, so prefix state is
+            // never partially mutated by the damaged record.
+            if !in_snapshot && !q.legacy_snapshot
+                && !crc_valid_any_gen(line, q.chain_prev)
+                && !suffix_has_record_shape(raw, end + 1)
+                && !suffix_has_embedded_successor(raw, offset) {
+                return (offset, REPLAY_TORN, applied)
+            }
             return (bad_offset, REPLAY_CORRUPT, applied)
         }
         let (parsed, checksum, checksum_class) = fields
@@ -913,12 +1224,18 @@ priv fn Queue.apply_raw(mut q: Queue, raw: Vec<u8>, start: u64) -> (u64, u64, u6
             || (op0 == "N" && parsed.len() == 2)
         let current_shape = (op0 == "E" && parsed.len() == 7)
             || op0 == "K" || op0 == "G" || op0 == "P" || op0 == "T"
+            || op0 == "B"
             || (op0 == "N" && parsed.len() == 4)
             || (op0 == "S" && parsed.len() == 12)
         if legacy_shape && (checksum_class != 1 || q.seen_gen >= 2) {
             return (bad_offset, REPLAY_CORRUPT, applied)
         }
         if current_shape && checksum_class == 1 {
+            return (bad_offset, REPLAY_CORRUPT, applied)
+        }
+        // B counter-advance records are only ever written chained by
+        // recovery/repair; a plain-CRC or legacy B is forged.
+        if op0 == "B" && checksum_class != 3 {
             return (bad_offset, REPLAY_CORRUPT, applied)
         }
         if parsed.len() == 4 && parsed[0] == "N" {
@@ -958,22 +1275,66 @@ priv fn Queue.apply_raw(mut q: Queue, raw: Vec<u8>, start: u64) -> (u64, u64, u6
     (offset, REPLAY_OK, applied)
 }
 
+fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Flush the directory holding `path` so a just-created name (WAL,
+// lock sentinel) itself reaches stable storage, not only the file
+// contents. write_durable already does this for its rename
+// (compaction, quarantine); the append path creates the WAL name
+// directly and must do it explicitly on first creation.
+fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    let dir = if parent.is_empty() { "." } else { parent }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
 // Copy raw[offset..] to `<path>.quarantine` as an atomic, flushed
-// replacement, and return its length. The previous quarantine copy
-// is replaced; it is an inspection aid, not an archive.
+// replacement (write_durable: neighbour file, flush, rename,
+// directory flush), and return its length. A previous, different
+// quarantine copy is first archived to the first free
+// `<path>.quarantine.<n>` generation, also durably, so a second
+// incident never destroys the evidence of the first; re-quarantining
+// the identical suffix (open refuses, then repair) archives nothing.
+// If every generation slot is taken the copy fails closed instead
+// of overwriting.
 fn quarantine_suffix(path: str, raw: Vec<u8>, offset: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     if offset >= raw.len() { return 0 }
     let suffix = raw.slice(offset, raw.len())
-    std.sys.Fs.write_durable(quarantine_path(path), suffix, std.os.SyncMode.Stable)?
+    let qpath = quarantine_path(path)
+    if std.sys.Fs.exists(qpath)? {
+        let previous = std.sys.Fs.read(qpath)?
+        if !previous.is_empty() && !bytes_equal(previous, suffix) {
+            let gen: u64 = 1
+            let archived = false
+            loop {
+                if gen > 999 { break }
+                let slot = "${qpath}.${gen}"
+                if !std.sys.Fs.exists(slot)? {
+                    std.sys.Fs.write_durable(slot, previous,
+                        std.os.SyncMode.Stable)?
+                    archived = true
+                    break
+                }
+                gen = gen + 1
+            }
+            if !archived {
+                fail std.sys.io(.Other { code: 5 }, qpath)
+            }
+        }
+    }
+    std.sys.Fs.write_durable(qpath, suffix, std.os.SyncMode.Stable)?
     raw.len() - offset
 }
 
-fn truncate_wal(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.truncate(fd, len)?
-    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-}
 
 // Record the WAL file's stamp as last seen. Any failure leaves the
 // stamp unknown, which forces a re-read on the next operation.
@@ -1082,7 +1443,10 @@ priv fn Queue.refresh_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.
     if status != REPLAY_OK {
         q.quarantined = quarantine_suffix(q.path, raw, valid_len)?
         if status == REPLAY_TORN {
-            truncate_wal(q.path, valid_len)?
+            // Same counter guard as open: the retry that proceeds
+            // on the prefix must not reissue the dropped record's
+            // id or fencing token.
+            q.truncate_and_bump(raw, valid_len)?
             q.refresh_stamp()
         }
         fail std.Malformed { at: valid_len }
@@ -1209,6 +1573,8 @@ priv fn Queue.recover_expired_locked(mut q: Queue, now_ms: u64) -> u64 needs { s
 //   K  idempotency tombstone for a done job dropped by compaction
 //   G  forget an idempotency tombstone (job done or already dropped)
 //   P  purge a dead-lettered job permanently
+//   B  counter-advance by one id and/or token step, written by torn
+//      recovery / repair so dropped records' ids/tokens never reuse
 //   T  compaction snapshot trailer: S/K counts and counters must
 //      match the snapshot header (N with a 4th field), so a
 //      truncated snapshot is corrupt, never a smaller queue
@@ -1375,6 +1741,21 @@ priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
             || (attempts ?? 0) > (max_attempts ?? 0)
             || state_v == DONE || state_v > DEAD { return false }
         if q.find(id_v) is .Some(_) { return false }
+        // Snapshot ids strictly increase (compaction writes jobs in
+        // id order, E appends past them): jobs stay sorted by id,
+        // which find/mutate binary-search instead of scanning.
+        if !q.jobs.is_empty() && id_v <= q.jobs[q.jobs.len() - 1].id {
+            return false
+        }
+        // One job id carries at most one idempotency entry. A K
+        // tombstone for this id already in the snapshot (records may
+        // interleave) would otherwise coexist with the live job, and
+        // the next compaction would drop the tombstone because its
+        // job is no longer done -- silently losing the key and
+        // letting a producer retry duplicate the job.
+        for e in q.idem {
+            if e.id == id_v { return false }
+        }
         let token: u64 = 0
         let deadline: u64 = 0
         let key: str = ""
@@ -1404,6 +1785,14 @@ priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
             // The header counter is one past the last issued token;
             // a snapshot lease at or past it was never issued.
             if token >= q.next_token { return false }
+            // Fencing tokens are issued once: two snapshot leases
+            // carrying the same token would let one holder settle
+            // the other's job, so a duplicate is corruption.
+            if token != 0 {
+                for j in q.jobs {
+                    if j.lease_token == token { return false }
+                }
+            }
         } else if state_v == LEASED {
             // Legacy snapshot of a leased job: fresh token, no
             // deadline known, so it expires only via recovery.
@@ -1628,6 +2017,12 @@ priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
             || (max_attempts ?? 0) > MAX_JOB_ATTEMPTS
             || q.find(id_v) is .Some(_)
             || q.find_idem(key ?? "") is .Some(_) { return false }
+        // One job id carries at most one idempotency entry (see the
+        // S record check): two tombstones for one id would make the
+        // retained fingerprint for that id ambiguous.
+        for e in q.idem {
+            if e.id == id_v { return false }
+        }
         q.idem.push(IdemEntry {
             key: (key ?? "").clone(), id: id_v, kind: (kind ?? "").clone(),
             payload: (payload ?? "").clone(),
@@ -1665,6 +2060,30 @@ priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
         q.clear_job_key(entry_id)
         return true
     }
+    if op == "B" && f.len() == 3 {
+        // Counter-advance written by torn recovery / operator repair
+        // after truncating a quarantined suffix: step next_id and/or
+        // next_token by exactly one each, so a dropped record's id
+        // or fencing token is never reissued. Bounded to one step
+        // per record (recovery writes as many as the suffix needs),
+        // so an appended B cannot skip counters arbitrarily the way
+        // a mid-log N header could.
+        let id_step = parse_num(f[1])
+        let token_step = parse_num(f[2])
+        if id_step is .None || token_step is .None { return false }
+        let id_v = id_step ?? 0
+        let token_v = token_step ?? 0
+        if id_v > 1 || token_v > 1 || id_v + token_v == 0 { return false }
+        if id_v == 1 {
+            if q.next_id >= std.u64.MAX { return false }
+            q.next_id = q.next_id + 1
+        }
+        if token_v == 1 {
+            if q.next_token >= std.u64.MAX { return false }
+            q.next_token = q.next_token + 1
+        }
+        return true
+    }
     if op == "P" && f.len() == 2 {
         let id = parse_num(f[1])
         if id is .None { return false }
@@ -1696,13 +2115,10 @@ priv fn Queue.find_idem(q: Queue, key: str) -> Option<IdemEntry> {
 }
 
 priv fn Queue.clear_job_key(mut q: Queue, id: u64) {
-    let out = Vec.new<Job>()
-    for j in q.jobs {
-        let job = j.clone()
-        if job.id == id { job.idempotency_key = "" }
-        out.push(job)
+    let idx = q.find_index(id)
+    if idx is .Some(_) {
+        q.jobs[idx ?? 0].idempotency_key = ""
     }
-    q.jobs = out
 }
 
 // Record a clock reading and return it unchanged. u64::MAX is
@@ -1724,33 +2140,43 @@ priv fn Queue.fail_now(mut q: Queue, now_ms: u64) -> u64 {
     if q.clock_high_water > now_ms { q.clock_high_water } else { now_ms }
 }
 
-// Apply an already-validated transition in memory.
-priv fn Queue.mutate(mut q: Queue, id: u64, state: u64, token: u64, deadline: u64, bump_attempt: bool, run_at_ms: u64, set_run_at: bool, error: str, set_error: bool, reset_attempts: bool) -> bool {
-    let out = Vec.new<Job>()
-    let found = false
-    for j in q.jobs {
-        let job = j.clone()
-        if job.id == id && !found {
-            found = true
-            job.state = state
-            job.lease_token = token
-            job.lease_deadline_ms = deadline
-            if bump_attempt { job.attempts = job.attempts + 1 }
-            if reset_attempts { job.attempts = 0 }
-            if set_run_at { job.run_at_ms = run_at_ms }
-            if set_error { job.last_error = error.clone() }
-        }
-        out.push(job)
+// Index of job `id`, binary search: jobs are sorted by id (E ids
+// issue sequentially, snapshot S ids strictly increase, purge and
+// compaction preserve order). A linear scan here made replay and
+// settle O(n^2) in live jobs.
+priv fn Queue.find_index(q: Queue, id: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = q.jobs.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if q.jobs[mid].id == id { return .Some(mid) }
+        if q.jobs[mid].id < id { lo = mid + 1 } else { hi = mid }
     }
-    q.jobs = out
-    found
+    .None
+}
+
+// Apply an already-validated transition in memory, in place: the
+// old rebuild cloned every job (payload strings included) per
+// transition, O(n^2) clones over a replay or settle run.
+priv fn Queue.mutate(mut q: Queue, id: u64, state: u64, token: u64, deadline: u64, bump_attempt: bool, run_at_ms: u64, set_run_at: bool, error: str, set_error: bool, reset_attempts: bool) -> bool {
+    let idx = q.find_index(id)
+    if idx is .None { return false }
+    let i = idx ?? 0
+    q.jobs[i].state = state
+    q.jobs[i].lease_token = token
+    q.jobs[i].lease_deadline_ms = deadline
+    if bump_attempt { q.jobs[i].attempts = q.jobs[i].attempts + 1 }
+    if reset_attempts { q.jobs[i].attempts = 0 }
+    if set_run_at { q.jobs[i].run_at_ms = run_at_ms }
+    if set_error { q.jobs[i].last_error = error.clone() }
+    true
 }
 
 priv fn Queue.find(q: Queue, id: u64) -> Option<Job> {
-    for j in q.jobs {
-        if j.id == id { return .Some(j.clone()) }
-    }
-    .None
+    let idx = q.find_index(id)
+    if idx is .None { return .None }
+    .Some(q.jobs[idx ?? 0].clone())
 }
 
 // Append one record to the WAL before applying it in memory, so a
@@ -1771,6 +2197,75 @@ priv fn Queue.append_locked_uncapped(mut q: Queue, fields: Vec<str>) needs { std
     q.append_locked_capped(fields, false)?
 }
 
+// Truncate the WAL to its valid prefix (q.log, already set by the
+// caller from replay) and step the counters past anything the
+// quarantined suffix raw[start..] could have issued (see
+// suffix_counter_targets), as ONE atomic durable replacement:
+// prefix text plus the B counter-advance records. A crash before
+// the rename leaves the old WAL with its suffix intact, so
+// recovery/repair reruns and recomputes the full advance; after
+// the rename the complete B sequence is present. There is no
+// window with a truncated WAL and a partial advance, which would
+// reissue a dropped id/token. Uncapped by max_wal_bytes like the
+// quarantine write: refusing because the log is at its size cap
+// would brick recovery, and compaction remains the remedy for
+// size. The B-step count itself is capped
+// (MAX_COUNTER_ADVANCE_STEPS): beyond it this fails closed with
+// std.Malformed before writing anything, WAL untouched.
+// Caller holds the lock.
+priv fn Queue.truncate_and_bump(mut q: Queue, raw: Vec<u8>, start: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (target_id, target_t) =
+        suffix_counter_targets(raw, start, q.next_id, q.next_token)
+    let id_steps = if target_id > q.next_id {
+        target_id - q.next_id
+    } else {
+        0
+    }
+    let t_steps = if target_t > q.next_token {
+        target_t - q.next_token
+    } else {
+        0
+    }
+    let steps = if id_steps > t_steps { id_steps } else { t_steps }
+    if steps > MAX_COUNTER_ADVANCE_STEPS {
+        fail std.Malformed { at: start }
+    }
+    let out = q.log.clone()
+    let chain = q.chain_prev
+    let id_left = id_steps
+    let t_left = t_steps
+    loop {
+        if id_left == 0 && t_left == 0 { break }
+        let id_step: u64 = if id_left > 0 { 1 } else { 0 }
+        let t_step: u64 = if t_left > 0 { 1 } else { 0 }
+        let (line, crc) = chained_record(
+            ["B", "${id_step}", "${t_step}"], chain)
+        chain = crc
+        out.push(line)
+        id_left = id_left - id_step
+        t_left = t_left - t_step
+    }
+    if !q.path.is_empty() {
+        let _written = try {
+            std.sys.Fs.write_durable(
+                q.path, std.bytes.of_str(out), std.os.SyncMode.Stable)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                // The rename may or may not have landed; only a
+                // reopen can tell which WAL is authoritative.
+                q.poisoned = true
+                fail std.sys.IoError { kind: kind, path: path }
+            },
+        }
+    }
+    q.log = out
+    q.next_id = q.next_id + id_steps
+    q.next_token = q.next_token + t_steps
+    q.chain_prev = chain
+    if steps > 0 { q.seen_gen = 4 }
+    if !q.path.is_empty() { q.refresh_stamp() }
+}
+
 priv fn Queue.append_locked_capped(mut q: Queue, fields: Vec<str>, enforce_cap: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let (line, crc) = chained_record(fields, q.chain_prev)
     if enforce_cap && q.max_wal_bytes > 0 && q.log.len() + line.len() > q.max_wal_bytes {
@@ -1780,10 +2275,17 @@ priv fn Queue.append_locked_capped(mut q: Queue, fields: Vec<str>, enforce_cap: 
     }
     if !q.path.is_empty() {
         let _written = try {
+            let existed = std.sys.Fs.exists(q.path)?
             let fd = std.sys.Fs.open(q.path, std.sys.OpenHow.Append)?
             defer std.sys.Fs.close_quiet(move fd)
             std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
             if q.durable { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+            // First creation: the directory entry must reach stable
+            // storage too, or power loss can lose the whole WAL (and
+            // the lock sentinel beside it) after this operation was
+            // acknowledged. Done even when durable is off: it is a
+            // one-time name flush, not a per-record content flush.
+            if !existed { sync_parent_dir(q.path)? }
         } catch {
             std.sys.IoError { kind, path } => {
                 // The record may be partial, complete-but-unsynced,
@@ -1833,6 +2335,24 @@ priv fn Queue.enqueue_at_locked(mut q: Queue, kind: str, payload: str, max_attem
 }
 
 priv fn Queue.enqueue_keyed_locked(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Dedupe before validating the retry's own fields: a retry
+    // writes nothing, so its run_at_ms (the first write's schedule
+    // stands, even a retry stamped at u64::MAX) and the id counter
+    // (no new id is issued) must not refuse it. Same key, same job:
+    // return the original id, whatever state the job is in now.
+    // Same key, different job: a producer bug, rejected loudly
+    // instead of silently returning an unrelated job.
+    if !key.is_empty() {
+        let existing = q.find_idem(key)
+        if existing is .Some(_) {
+            let entry = existing ?? q.idem[0].clone()
+            if entry.kind == kind && entry.payload == payload
+                && entry.max_attempts == max_attempts {
+                return entry.id
+            }
+            fail std.Malformed { at: 0 }
+        }
+    }
     if q.next_id >= std.u64.MAX { fail std.Malformed { at: 0 } }
     if kind.is_empty() || kind.len() > MAX_JOB_KIND_BYTES
         || payload.len() > MAX_JOB_PAYLOAD_BYTES
@@ -1840,22 +2360,6 @@ priv fn Queue.enqueue_keyed_locked(mut q: Queue, kind: str, payload: str, max_at
         || max_attempts == 0 || max_attempts > MAX_JOB_ATTEMPTS
         || run_at_ms >= std.u64.MAX {
         fail std.Malformed { at: 0 }
-    }
-    if !key.is_empty() {
-        let existing = q.find_idem(key)
-        if existing is .Some(_) {
-            let entry = existing ?? q.idem[0].clone()
-            // Same key, same job: a producer retry. Return the
-            // original id and write nothing, whatever state the job
-            // is in now; the first write's schedule stands. Same key,
-            // different job: a producer bug, rejected loudly instead
-            // of silently returning an unrelated job.
-            if entry.kind == kind && entry.payload == payload
-                && entry.max_attempts == max_attempts {
-                return entry.id
-            }
-            fail std.Malformed { at: 0 }
-        }
     }
     // New kinds and keys must be printable, composed identifiers
     // (see identifier_ok). The check sits after the dedupe lookup
@@ -1997,7 +2501,7 @@ pub fn Queue.dequeue_with_lease(mut q: Queue, now_ms: u64, lease_timeout_ms: u64
     let now_ms = q.observe_now(now_ms)
     if now_ms >= std.u64.MAX { fail std.Malformed { at: 0 } }
     let held = q.begin()?
-    let result = try { q.dequeue_locked(now_ms, lease_timeout_ms, Vec.new<u64>())? } catch {
+    let (result, _exhausted) = try { q.dequeue_locked(now_ms, lease_timeout_ms, Vec.new<u64>())? } catch {
         std.sys.IoError { kind, path } => {
             Queue.end(move held)
             fail std.sys.IoError { kind: kind, path: path }
@@ -2011,7 +2515,11 @@ pub fn Queue.dequeue_with_lease(mut q: Queue, now_ms: u64, lease_timeout_ms: u64
     result
 }
 
-priv fn Queue.dequeue_locked(mut q: Queue, now_ms: u64, lease_timeout_ms: u64, exclude: Vec<u64>) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn Queue.dequeue_locked(mut q: Queue, now_ms: u64, lease_timeout_ms: u64, exclude: Vec<u64>) -> (Option<Job>, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Jobs dead-lettered here because their attempt budget was
+    // already exhausted before redelivery; work() reports them in
+    // Stats.dead_lettered even though no handler ran for them.
+    let exhausted_dead: u64 = 0
     let timeout = if lease_timeout_ms == 0 { q.lease_timeout_ms } else { lease_timeout_ms }
     loop {
         let best = 0
@@ -2053,12 +2561,13 @@ priv fn Queue.dequeue_locked(mut q: Queue, now_ms: u64, lease_timeout_ms: u64, e
             }
             i = i + 1
         }
-        if !found { return .None }
+        if !found { return (.None, exhausted_dead) }
         let candidate = q.jobs[best].clone()
         if candidate.attempts >= candidate.max_attempts {
             let token_field = if candidate.state == LEASED { candidate.lease_token } else { 0 }
             q.append_locked(["D", "${candidate.id}", "${token_field}", escape("attempt budget exhausted before redelivery")])?
             let _ = q.mutate(candidate.id, DEAD, 0, 0, false, 0, false, "attempt budget exhausted before redelivery", true, false)
+            exhausted_dead = exhausted_dead + 1
             continue
         }
         if q.next_token == std.u64.MAX { fail std.Malformed { at: 0 } }
@@ -2067,7 +2576,7 @@ priv fn Queue.dequeue_locked(mut q: Queue, now_ms: u64, lease_timeout_ms: u64, e
         q.append_locked(["L", "${candidate.id}", "${token}", "${deadline}"])?
         q.next_token = token + 1
         let _ = q.mutate(candidate.id, LEASED, token, deadline, true, 0, false, "", false, false)
-        return q.find(candidate.id)
+        return (q.find(candidate.id), exhausted_dead)
     }
 }
 
@@ -2407,7 +2916,7 @@ pub fn Queue.work(mut q: Queue, now_ms: u64, max_jobs: u64, handler: (Job) -> st
     loop {
         if stats.processed >= max_jobs { break }
         let held = q.begin()?
-        let next = try { q.dequeue_locked(now_ms, 0, processed_ids)? } catch {
+        let (next, exhausted_dead) = try { q.dequeue_locked(now_ms, 0, processed_ids)? } catch {
             std.sys.IoError { kind, path } => {
                 Queue.end(move held)
                 fail std.sys.IoError { kind: kind, path: path }
@@ -2418,6 +2927,7 @@ pub fn Queue.work(mut q: Queue, now_ms: u64, max_jobs: u64, handler: (Job) -> st
             },
         }
         Queue.end(move held)
+        stats.dead_lettered = stats.dead_lettered + exhausted_dead
         if next is .None { break }
         let job = next ?? q.jobs[0].clone()
         processed_ids.push(job.id)

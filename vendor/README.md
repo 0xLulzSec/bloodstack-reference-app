@@ -34,8 +34,10 @@ Notes on the selection:
   Packages were still being fixed in parallel at sync time, so
   this is the latest available snapshot, not a guarantee against
   further drift — re-copy and re-run `blood test` after those
-  fixes land.
-- `bloodstack-auth/` and `blood-security/` are at 0.4.0: both carry
+  fixes land. (r8: the auth manifest label was realigned to the
+  sibling's 0.5.0 bump; the copied modules were already
+  byte-identical to the sibling checkout.)
+- `bloodstack-auth/` is at 0.5.0 and `blood-security/` at 0.4.0: both carry
   the canonical v1 session/CSRF primitives (`primitives.blood` plus
   the session/CSRF sections of `auth.blood` / `security2.blood`), so
   a session or CSRF token minted through one package verifies
@@ -54,3 +56,18 @@ Notes on the selection:
   security 58b9784, otel 504d28a, orm b7fd776 -- full commits
   in `vendor.lock`. Source packages were still being fixed in
   parallel, so re-sync once their hardening branches land.
+- r10: `bloodstack-template` and `bloodstack-queue` re-copied
+  verbatim from the landed siblings (both 0.4.0, wave23 template
+  url-assembly/context-lint fixes and queue differential WAL-tail
+  classification with counter-advance fencing); the r9 in-flight
+  note above is closed.
+- r11: `blood-security` (`argon2.blood`, `security2.blood`),
+  `bloodstack-i18n` (`i18n.blood`), `bloodstack-queue`
+  (`queue.blood`), and `bloodstack-template` (`template.blood`)
+  re-copied verbatim from the landed siblings (versions
+  unchanged: security 0.4.0, i18n 0.3.0, queue 0.4.0, template
+  0.4.0); all other vendored files were already byte-identical.
+- Updating a vendored package means re-copying its modules,
+  regenerating `../vendor.lock.json` (SHA-256 pin of every
+  vendored file; modules/LICENSE verbatim, narrowed manifests
+  pinned as-is), and re-running `blood test` at the root.
