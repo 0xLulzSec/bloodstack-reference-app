@@ -1,7 +1,7 @@
 /// Reference end-to-end application composed from the vendored packages in vendor/.
 Package {
     name: "bloodstack_reference_app"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "bloodstack_reference_app.main"
     caps: [.Stdio, .Fs, .Random]
     test_caps: [.Fs, .Random]

@@ -2,12 +2,12 @@
   "lockfile_version": 1,
   "kind": "bloodstack-vendor-pin",
   "note": "SHA-256 pin for every vendored file. Modules and LICENSE are verbatim copies of the same-named source package; vendor package.blood files are narrowed locally (caps/entry) and pinned as-is. Regenerate on every re-vendor; verify before trusting a copy.",
-  "toolchain": "0.0.29",
+  "toolchain": "0.0.30",
   "packages": [
     {
       "dir": "blood-security",
       "name": "blood_security",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "source_package": "blood-security",
       "files": [
         {
@@ -25,7 +25,7 @@
         {
           "path": "vendor/blood-security/package.blood",
           "size": 93,
-          "sha256": "f280ec49baf3e86aeadbb41108a527c6f072537e6ee8e9be4999774f6c5fe274",
+          "sha256": "026627eaef0f2775444fec0da7805daec8acbdd6261778d46cbed0b85b13bb4c",
           "verbatim_from_source": false
         },
         {
@@ -57,7 +57,7 @@
     {
       "dir": "bloodstack-auth",
       "name": "bloodstack_auth",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "source_package": "bloodstack-auth",
       "files": [
         {
@@ -81,7 +81,7 @@
         {
           "path": "vendor/bloodstack-auth/package.blood",
           "size": 94,
-          "sha256": "5b0bec802779c598e31f87e5de170d118e9b059d7c02ee415674dd70bea639a3",
+          "sha256": "3f30c1c6558ab5d965aa3ea555c6ff404637cd3d9f9410dad305fbd614871edd",
           "verbatim_from_source": false
         },
         {
@@ -101,7 +101,7 @@
     {
       "dir": "bloodstack-i18n",
       "name": "bloodstack_i18n",
-      "version": "0.3.2",
+      "version": "0.3.3",
       "source_package": "bloodstack-i18n",
       "files": [
         {
@@ -125,7 +125,7 @@
         {
           "path": "vendor/bloodstack-i18n/package.blood",
           "size": 87,
-          "sha256": "85dbcba2c0ee08b8553e6457d13e56ef025c20078f6a3bf4b2a2224d6565729d",
+          "sha256": "a29e0af5c373322ad78a4d125518fd95791ea8af107cb4d02a0f28e3cad702fd",
           "verbatim_from_source": false
         }
       ]
@@ -133,7 +133,7 @@
     {
       "dir": "bloodstack-orm",
       "name": "bloodstack_orm",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "source_package": "bloodstack-orm",
       "files": [
         {
@@ -145,7 +145,7 @@
         {
           "path": "vendor/bloodstack-orm/package.blood",
           "size": 86,
-          "sha256": "f775dee23e5e7ba10577f52bb4976cecb9f43e618436add67911b1dc4fe6ffbc",
+          "sha256": "880b40bd758829069a93a0d1e3a60b4a7528d78dd9fc17ffe88a43a834f3ee56",
           "verbatim_from_source": false
         },
         {
@@ -159,7 +159,7 @@
     {
       "dir": "bloodstack-otel",
       "name": "bloodstack_otel",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "source_package": "bloodstack-otel",
       "files": [
         {
@@ -189,7 +189,7 @@
         {
           "path": "vendor/bloodstack-otel/package.blood",
           "size": 87,
-          "sha256": "4b48afa3b288b2ef75a07cf84b5945c38f1345df381f0d98f9eb6ee8ff4358a1",
+          "sha256": "a02023700bd41cf64b774c25a29ea679a1e23c5e7128d78cf285e34a8163f0fa",
           "verbatim_from_source": false
         },
         {
@@ -215,7 +215,7 @@
     {
       "dir": "bloodstack-queue",
       "name": "bloodstack_queue",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "source_package": "bloodstack-queue",
       "files": [
         {
@@ -227,7 +227,7 @@
         {
           "path": "vendor/bloodstack-queue/package.blood",
           "size": 91,
-          "sha256": "08a8a912035439b00131ef07f8f8f61c4d0cf994abf41a90e41c383c88b1ca42",
+          "sha256": "09d7f3dee2373f670f2c35b04b598dc061778a60bc8e28331ec2f705e6ce4b0b",
           "verbatim_from_source": false
         },
         {
@@ -241,7 +241,7 @@
     {
       "dir": "bloodstack-template",
       "name": "bloodstack_template",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "source_package": "bloodstack-template",
       "files": [
         {
@@ -253,7 +253,7 @@
         {
           "path": "vendor/bloodstack-template/package.blood",
           "size": 91,
-          "sha256": "e8b843eb64ce7f03fd1b570d831587e6c18402d5b35e470d14c0a304ac95e579",
+          "sha256": "18cb5fffc19613a2df592bc418d1806ab9bb3f75be912fef7f9eb4607a44349c",
           "verbatim_from_source": false
         },
         {
